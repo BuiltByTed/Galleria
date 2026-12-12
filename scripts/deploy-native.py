@@ -3,6 +3,7 @@
 Run via restart.sh. Never print or persist PM2's process list (contains secrets).
 Only touch processes with matching numeric IDs, names and installation paths.
 """
+import hashlib
 import http.client
 import json
 import os
@@ -185,14 +186,30 @@ class Deployment:
             result[name] = (app['pm_id'], meta.get('status'), meta.get('DATA_DIR'))
         return result
 
-    def build(self):
-        command(['npm', 'ci', '--include=dev', '--no-audit', '--no-fund'])
-        command(['npm', 'run', 'build'])
+    def server_binary(self):
+        prebuilt = os.environ.get('GALLERIA_BINARY')
+        if prebuilt:
+            artifact = Path(prebuilt)
+            expected = os.environ.get('GALLERIA_SHA256', '')
+            require(artifact.is_file() and not artifact.is_symlink() and
+                    re.fullmatch(r'[a-f0-9]{64}', expected) and
+                    hashlib.sha256(artifact.read_bytes()).hexdigest() == expected,
+                    'Unverified Galleria executable')
+            return artifact
         command(['cargo', 'build', '--manifest-path', 'backend/Cargo.toml',
                  '--locked', '--release', '--bin', 'galleria'])
+        return Path('backend/target/release/galleria')
+
+    def build(self):
+        binary = self.server_binary()
+        command(['npm', 'ci', '--include=dev', '--no-audit', '--no-fund'])
+        command(['npm', 'run', 'build'])
         require(not self.releases.is_symlink(), 'Refusing a symlinked release directory')
         self.release.mkdir(mode=0o700, parents=True)
-        shutil.copy('backend/target/release/galleria', self.binary)
+        shutil.copyfile(binary, self.binary)
+        self.binary.chmod(0o700)
+        # Catch an incompatible architecture or glibc before touching the active processes.
+        command([self.binary, '--version'], self.env)
         shutil.copy('ecosystem.local.cjs', self.release / 'ecosystem.config.cjs')
         for item in ('frontend/dist', 'backend/public', 'config/icons'):
             shutil.copytree(item, self.release / item)

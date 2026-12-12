@@ -47,6 +47,20 @@ class DeploymentTests(unittest.TestCase):
         for sig in (signal.SIGTERM, signal.SIGINT):
             self.addCleanup(signal.signal, sig, signal.getsignal(sig))
 
+    def test_prebuilt_binary_requires_same_run_digest(self):
+        artifact = self.root / 'galleria'
+        artifact.write_bytes(b'built binary')
+        expected = deploy.hashlib.sha256(artifact.read_bytes()).hexdigest()
+        with patch.dict(os.environ, dict(GALLERIA_BINARY=str(artifact), GALLERIA_SHA256=expected)):
+            self.assertEqual(self.runbook.server_binary(), artifact)
+            artifact.write_bytes(b'changed')
+            with self.assertRaisesRegex(RuntimeError, 'Unverified'):
+                self.runbook.server_binary()
+            artifact.unlink()
+            artifact.symlink_to(self.db)
+            with self.assertRaisesRegex(RuntimeError, 'Unverified'):
+                self.runbook.server_binary()
+
     def build(self):
         self.events.append('build')
         self.runbook.release.mkdir(parents=True)

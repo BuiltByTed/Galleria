@@ -6,7 +6,9 @@ set -euo pipefail
 umask 077
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 
-for tool in python3 cargo cc node npm pm2 ffmpeg ffprobe flock; do
+tools=(python3 node npm pm2 ffmpeg ffprobe flock)
+if [[ -z "${GALLERIA_BINARY:-}" ]]; then tools+=(cargo cc); fi
+for tool in "${tools[@]}"; do
     command -v "$tool" >/dev/null || { echo "Missing deployment tool: $tool" >&2; exit 1; }
 done
 export GALLERIA_INSTALL_DIR="${GALLERIA_INSTALL_DIR:-$PWD}"
