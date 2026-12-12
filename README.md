@@ -36,7 +36,7 @@ docker run -d \
   tedcharles/galleria:latest
 ```
 
-Open `http://YOUR-SERVER-IP:3000` and create a username and password. No email address, DNS setup, or second exposed port is required. Email is requested only when you choose Google sign-in. Local accounts can use MFA and passkeys; email password recovery requires an email-based account.
+Keep the server on a trusted network until you create the first admin account. Open `http://YOUR-SERVER-IP:3000` and create a username and password. No email address, DNS setup, or second exposed port is required. Email is requested only when you choose Google sign-in. Local accounts can use MFA and passkeys; email password recovery requires an email-based account.
 
 For Nginx Proxy Manager, create one proxy host pointing to your server's WebUI port, using HTTP upstream, and enable SSL. No custom API location is needed. For plain nginx:
 
@@ -70,6 +70,8 @@ server {
 | `BACKEND_INTERNAL_URL` | Internal proxy target; defaults to `http://127.0.0.1:3001` |
 | `DATA_DIR` | `/app/data` in Docker unless explicitly set, e.g. `/data` |
 | `ALLOWED_ORIGINS` | Optional additional allowed browser origins |
+| `TRUSTED_PROXIES` | Comma-separated addresses or subnets. Defaults to loopback, link-local and private networks. Narrow this to your actual proxy, e.g. `loopback,192.0.2.1`. Keep loopback for the internal web proxy. |
+| `GALLERIA_INSTALL_ANALYTICS` | Defaults to false. Set to true to send the event type and timestamp for installation and setup to galleria.website. This is independent of gallery analytics. |
 
 **Available tags:**
 
@@ -98,7 +100,7 @@ server {
 1. **Clone the repository:**
 
 ```bash
-git clone https://github.com/theodorecharles/Galleria.git
+git clone https://github.com/BuiltByTed/Galleria.git
 cd Galleria
 ```
 
@@ -121,7 +123,7 @@ volumes:
 4. **Build and start:**
 
 ```bash
-docker-compose up -d --build
+docker compose up -d --build
 ```
 
 5. **Access the application:**
@@ -136,12 +138,9 @@ docker-compose up -d --build
 1. **Clone and install dependencies:**
 
 ```bash
-git clone https://github.com/theodorecharles/Galleria.git
+git clone https://github.com/BuiltByTed/Galleria.git
 cd Galleria
-npm install
-cd backend && npm install
-cd ../frontend && npm install
-cd ..
+npm ci --include=dev
 ```
 
 2. **Start the development server:**
@@ -159,18 +158,14 @@ npm run dev
 
 ### Using PM2
 
+Use Node.js 22 with npm, FFmpeg, curl and gzip. From the repository root, install PM2 once and run the local deployment script.
+
 ```bash
-# Build both frontend and backend
-npm run build
-
-# Install PM2 globally
 npm install -g pm2
-
-# Start services
-pm2 start ecosystem.config.cjs
-pm2 save
-pm2 startup
+./restart.sh
 ```
+
+The script installs workspace dependencies, applies migrations, builds the frontend, checks backend types and verifies the proxy before saving the PM2 process list. It stops if the names `backend` or `frontend` already belong to another checkout. Run `pm2 startup` once and follow the command it prints if you want startup on boot.
 
 ### Using Docker
 
@@ -300,7 +295,8 @@ Google OAuth is completely optional. You can use password-based authentication w
 **View logs (PM2):**
 
 ```bash
-pm2 logs
+pm2 logs backend
+pm2 logs frontend
 ```
 
 **View logs (Docker):**
@@ -312,9 +308,10 @@ docker exec galleria pm2 logs
 **Restart services:**
 
 ```bash
-pm2 restart all
-# or
-docker-compose restart
+pm2 restart backend
+pm2 restart frontend
+# or for Docker
+docker compose restart app
 ```
 
 **Optimize images:**
@@ -351,6 +348,20 @@ galleria/
 
 ---
 
+## Upgrading and protecting your data
+
+Back up the entire data directory before upgrading. Stop writes while snapshotting the media and configuration. For a consistent SQLite backup, run `node scripts/backup-database.js` from an installed checkout with the correct `DATA_DIR`. This command retains 30 database snapshots and does not back up photos or videos.
+
+- Review legacy links to private videos. Older versions recorded those as access to the entire album. Revoke them and create new video-only links from the updated sharing dialog.
+- Review who could read old logs and analytics. If a VAPID private key was logged, rotate the key pair in push settings and resubscribe devices. Revoke any private share or invitation links exposed in old logs.
+- Managers and administrators can view location metadata. Downloads of original files can include embedded metadata.
+- Authenticated SMTP requires TLS. Test delivery after upgrading.
+- Filename normalization and duplicate repair now preview changes. Pass `--apply` only after reviewing the preview. Bulk album deletion requires `--confirm-delete-all-albums`.
+
+## Checks
+
+With the development dependencies installed, run `npm test`, `npm run lint --workspace frontend`, and `npm run validate-translations`. Deployment tests use disposable storage. To test a local combined container image, set `GALLERIA_TEST_IMAGE` when running `node --test scripts/test-deployment.mjs`.
+
 ## 🔒 Security
 
 - ✅ CSRF protection on all mutations
@@ -358,7 +369,7 @@ galleria/
 - ✅ Input validation and sanitization
 - ✅ Path traversal protection
 - ✅ Security headers (Helmet)
-- ✅ HTTPS enforcement in production
+- Terminate HTTPS at your reverse proxy and forward the original scheme and host
 - ✅ Multiple auth methods (OAuth, password, passkey)
 - ✅ Role-based access control (viewer, manager, admin)
 
@@ -423,8 +434,8 @@ The selected language applies to:
 
 ## 🔗 Links
 
-- **📦 Repository:** [github.com/theodorecharles/Galleria](https://github.com/theodorecharles/Galleria)
-- **🐛 Issues:** [GitHub Issues](https://github.com/theodorecharles/Galleria/issues)
+- **📦 Repository:** [github.com/BuiltByTed/Galleria](https://github.com/BuiltByTed/Galleria)
+- **🐛 Issues:** [GitHub Issues](https://github.com/BuiltByTed/Galleria/issues)
 - **📧 Contact:** [me@tedcharles.net](mailto:me@tedcharles.net)
 
 ---

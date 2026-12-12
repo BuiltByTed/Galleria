@@ -5,34 +5,20 @@
 
 import { Router, Request, Response } from "express";
 import sharp from "sharp";
-import fs from "fs";
 import path from "path";
-import { getShareLinkBySecret, isShareLinkExpired, getImagesForHomepage } from "../database.js";
-import { DATA_DIR } from "../config.js";
-import { getAlbumAccess } from '../utils/album-access.js';
-import { error, warn, info, debug, verbose } from '../utils/logger.js';
+import { getAlbumState, getShareLinkBySecret, isShareLinkExpired, getImagesForHomepage, getImagesInAlbum } from "../database.js";
+import { getCurrentConfig } from "../config.js";
+import { getAlbumAccess, getSharedVideo, hasUniquePoster, videoPosterName } from '../utils/album-access.js';
+import { mediaFile } from '../utils/media-file.js';
+import { error } from '../utils/logger.js';
+import { notifyShareEvent } from '../utils/share-notifications.js';
 
 const router = Router();
 
-function resolveAlbumPath(photosDir: string, albumName: string): string | null {
-  const root = path.resolve(photosDir);
-  const candidate = path.resolve(root, albumName);
-
-  if (candidate === root || !candidate.startsWith(root + path.sep)) {
-    return null;
-  }
-
-  return candidate;
-}
-
-function sendAlbumAccessDenied(res: Response, access: { exists: boolean }): void {
-  if (!access.exists) {
-    res.status(404).json({ error: "Album not found" });
-    return;
-  }
-
-  res.status(403).json({ error: "Access denied" });
-}
+router.use((_req, res, next) => {
+  res.set('Cache-Control', 'private, no-store');
+  next();
+});
 
 /**
  * Create a circular avatar with white border
@@ -77,306 +63,72 @@ async function createCircularAvatar(avatarPath: string, size: number): Promise<B
   return avatarWithBorder;
 }
 
-/**
- * Get avatar path from config
- */
-function getAvatarPath(photosDir: string): string | null {
-  try {
-    const configPath = path.join(DATA_DIR, 'config.json');
-    const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
-    const avatarPath = config.branding?.avatarPath || '/photos/avatar.png';
-    
-    // Convert /photos/avatar.png to actual filesystem path
-    const fsAvatarPath = path.join(photosDir, avatarPath.replace('/photos/', ''));
-    
-    if (fs.existsSync(fsAvatarPath)) {
-      return fsAvatarPath;
-    }
-  } catch (err) {
-    error('[PreviewGrid] Failed to get avatar path:', err);
+type PreviewMedia = { album: string; filename: string; media_type: 'photo' | 'video' };
+
+function previewFile(photosDir: string, optimizedDir: string, media: PreviewMedia) {
+  const isVideo = media.media_type === 'video';
+  const filename = isVideo ? videoPosterName(media.filename) : media.filename;
+  return mediaFile(optimizedDir, 'thumbnail', media.album, filename)
+    ?? mediaFile(optimizedDir, 'modal', media.album, filename)
+    ?? (isVideo ? undefined : mediaFile(photosDir, media.album, filename));
+}
+
+// Use indexed media in gallery order, never arbitrary files in a directory.
+// One image fills the preview. With three images, the first spans both rows.
+async function sendPreview(req: Request, res: Response, media: PreviewMedia[]) {
+  const photosDir = req.app.get('photosDir');
+  const optimizedDir = req.app.get('optimizedDir') ?? path.resolve(photosDir, '../optimized');
+  const files: string[] = [];
+  for (const item of media.slice(0, 4)) {
+    const file = previewFile(photosDir, optimizedDir, item);
+    if (file) files.push(file);
   }
-  
-  return null;
-}
-
-interface PhotoGridOptions {
-  photosDir: string;
-  albumName: string;
-  photos: Array<{ filename: string }>;
-}
-
-/**
- * Load and resize a single photo for grid cell
- */
-async function loadPhotoForGrid(
-  photosDir: string,
-  albumName: string,
-  filename: string,
-  cellWidth: number,
-  cellHeight: number
-): Promise<Buffer> {
-  const thumbnailPath = path.join(photosDir, "../optimized/thumbnail", albumName, filename);
-  const modalPath = path.join(photosDir, "../optimized/modal", albumName, filename);
-  const originalPath = path.join(photosDir, albumName, filename);
-  
-  // Try thumbnail first, fall back to modal, then original
-  let imagePath = thumbnailPath;
-  if (!fs.existsSync(thumbnailPath)) {
-    imagePath = fs.existsSync(modalPath) ? modalPath : originalPath;
-  }
-  
-  if (!fs.existsSync(imagePath)) {
-    // Return a blank image if file doesn't exist
-    return (sharp as any)({
-      create: {
-        width: cellWidth,
-        height: cellHeight,
-        channels: 3,
-        background: { r: 40, g: 40, b: 40 }
-      }
-    }).jpeg().toBuffer();
-  }
-  
-  // Resize and crop to fit cell
-  return sharp(imagePath)
-    .resize(cellWidth, cellHeight, {
-      fit: 'cover',
-      position: 'center'
-    })
-    .jpeg({ quality: 85 })
-    .toBuffer();
-}
-
-/**
- * Create a blank cell for grid
- */
-async function createBlankCell(cellWidth: number, cellHeight: number): Promise<Buffer> {
-  return (sharp as any)({
-    create: {
-      width: cellWidth,
-      height: cellHeight,
-      channels: 3,
-      background: { r: 20, g: 20, b: 20 }
-    }
-  }).jpeg().toBuffer();
-}
-
-/**
- * Add avatar overlay to composite inputs
- */
-async function addAvatarOverlay(
-  compositeInputs: Array<{ input: Buffer; left: number; top: number }>,
-  photosDir: string,
-  gridWidth: number,
-  gridHeight: number
-): Promise<void> {
-  const avatarPath = getAvatarPath(photosDir);
-  if (!avatarPath) {
+  if (!files.length) {
+    res.status(404).json({ error: 'No preview available' });
     return;
   }
-  
-  try {
-    const avatarSize = 120;
-    const avatarBuffer = await createCircularAvatar(avatarPath, avatarSize);
-    
-    // Position in bottom-left corner with 20px padding
-    compositeInputs.push({
-      input: avatarBuffer,
-      left: 20,
-      top: gridHeight - avatarSize - 20
-    });
-  } catch (err) {
-    error('[PreviewGrid] Failed to add avatar overlay:', err);
-    // Continue without avatar
+  const width = 1200;
+  const height = 630;
+  const layers: Array<{ input: Buffer; left: number; top: number }> = await Promise.all(files.map(async (file, index) => {
+    const cellWidth = files.length === 1 ? width : width / 2;
+    const tall = files.length < 3 || (files.length === 3 && index === 0);
+    const cellHeight = tall ? height : height / 2;
+    const input = await sharp(file).rotate().resize(cellWidth, cellHeight, { fit: 'cover' }).toBuffer();
+    return {
+      input,
+      left: files.length === 3 && index === 2 ? cellWidth : (index % 2) * cellWidth,
+      top: index > 1 ? cellHeight : 0
+    };
+  }));
+
+  const avatar = getCurrentConfig().branding?.avatarPath || '/photos/avatar.png';
+  if (typeof avatar === 'string' && avatar.startsWith('/photos/')) {
+    const file = mediaFile(photosDir, avatar.slice('/photos/'.length));
+    if (file) {
+      try {
+        layers.push({ input: await createCircularAvatar(file, 120), left: 20, top: height - 140 });
+      } catch (err) {
+        error('[PreviewGrid] Failed to add avatar overlay:', err);
+      }
+    }
   }
+  const grid = await sharp({ create: { width, height, channels: 3, background: '#141414' } })
+    .composite(layers).jpeg({ quality: 90 }).toBuffer();
+  res.type('image/jpeg').send(grid);
 }
 
-/**
- * Generate a 2x2 grid image from up to 4 photos
- */
-async function generatePhotoGrid(options: PhotoGridOptions): Promise<Buffer> {
-  const { photosDir, albumName, photos } = options;
-  
-  // Take first 4 photos
-  const photoCount = Math.min(photos.length, 4);
-  const selectedPhotos = photos.slice(0, photoCount);
-  
-  // Grid dimensions: 1200x630 for OG image (standard social media size)
-  const gridWidth = 1200;
-  const gridHeight = 630;
-  const cellWidth = gridWidth / 2;
-  const cellHeight = gridHeight / 2;
-  
-  // Load and resize photos
-  const photoBuffers = await Promise.all(
-    selectedPhotos.map(photo => 
-      loadPhotoForGrid(photosDir, albumName, photo.filename, cellWidth, cellHeight)
-    )
-  );
-  
-  // If less than 4 photos, fill remaining cells with black
-  while (photoBuffers.length < 4) {
-    photoBuffers.push(await createBlankCell(cellWidth, cellHeight));
+router.get('/album/:albumName', async (req, res) => {
+  const { albumName } = req.params;
+  const access = getAlbumAccess(req, albumName);
+  if (!access.allowed) {
+    res.status(access.exists ? 403 : 404).json({ error: access.exists ? 'Access denied' : 'Album not found' });
+    return;
   }
-  
-  // Create composite layers
-  const compositeInputs = [
-    { input: photoBuffers[0], left: 0, top: 0 },
-    { input: photoBuffers[1], left: cellWidth, top: 0 },
-    { input: photoBuffers[2], left: 0, top: cellHeight },
-    { input: photoBuffers[3], left: cellWidth, top: cellHeight },
-  ];
-  
-  // Add avatar overlay
-  await addAvatarOverlay(compositeInputs, photosDir, gridWidth, gridHeight);
-  
-  // Create 2x2 grid using sharp composite
-  const grid = await (sharp as any)({
-    create: {
-      width: gridWidth,
-      height: gridHeight,
-      channels: 3,
-      background: { r: 0, g: 0, b: 0 }
-    }
-  })
-    .composite(compositeInputs)
-    .jpeg({ quality: 90 })
-    .toBuffer();
-  
-  return grid;
-}
-
-/**
- * GET /api/preview-grid/album/:albumName
- * Generate a 2x2 grid preview for a regular album
- */
-router.get("/album/:albumName", async (req: Request, res: Response): Promise<void> => {
-  try {
-    const { albumName } = req.params;
-    const photosDir = req.app.get("photosDir");
-    const albumPath = resolveAlbumPath(photosDir, albumName);
-
-    if (!albumPath) {
-      res.status(400).json({ error: "Invalid album name" });
-      return;
-    }
-
-    const access = getAlbumAccess(req, albumName);
-
-    if (!access.allowed) {
-      sendAlbumAccessDenied(res, access);
-      return;
-    }
-    
-    if (!fs.existsSync(albumPath) || !fs.statSync(albumPath).isDirectory()) {
-      res.status(404).json({ error: "Album not found" });
-      return;
-    }
-    
-    // Get photos from album
-    const files = fs.readdirSync(albumPath)
-      .filter(file => /\.(jpg|jpeg|png|gif)$/i.test(file))
-      .map(filename => ({ filename }));
-    
-    if (files.length === 0) {
-      res.status(404).json({ error: "No photos in album" });
-      return;
-    }
-    
-    // Generate grid
-    const gridBuffer = await generatePhotoGrid({
-      photosDir,
-      albumName,
-      photos: files
-    });
-    
-    // Set cache headers (cache for 1 hour)
-    res.set({
-      'Content-Type': 'image/jpeg',
-      'Cache-Control': 'public, max-age=3600',
-      'ETag': `"grid-${albumName}-${files.length}"`,
-    });
-    
-    res.send(gridBuffer);
-  } catch (err) {
-    error("[PreviewGrid] Failed to generate album preview grid:", err);
-    res.status(500).json({ error: "Failed to generate preview grid" });
-  }
+  await sendPreview(req, res, getImagesInAlbum(albumName));
 });
 
-/**
- * GET /api/preview-grid/homepage
- * Generate a 2x2 grid preview for the homepage
- */
-router.get("/homepage", async (req: Request, res: Response): Promise<void> => {
-  try {
-    const photosDir = req.app.get("photosDir");
-    
-    // Get images from homepage (from published albums that show on homepage)
-    const images = getImagesForHomepage();
-    
-    if (images.length === 0) {
-      res.status(404).json({ error: "No photos available for homepage" });
-      return;
-    }
-    
-    // Take first 4 photos
-    const selectedPhotos = images.slice(0, 4);
-    
-    // Grid dimensions: 1200x630 for OG image (standard social media size)
-    const gridWidth = 1200;
-    const gridHeight = 630;
-    const cellWidth = gridWidth / 2;
-    const cellHeight = gridHeight / 2;
-    
-    // Load photos from different albums
-    const photoBuffers = await Promise.all(
-      selectedPhotos.map(img => 
-        loadPhotoForGrid(photosDir, img.album, img.filename, cellWidth, cellHeight)
-      )
-    );
-    
-    // If less than 4 photos, fill remaining cells with black
-    while (photoBuffers.length < 4) {
-      photoBuffers.push(await createBlankCell(cellWidth, cellHeight));
-    }
-    
-    // Create composite layers
-    const compositeInputs = [
-      { input: photoBuffers[0], left: 0, top: 0 },
-      { input: photoBuffers[1], left: cellWidth, top: 0 },
-      { input: photoBuffers[2], left: 0, top: cellHeight },
-      { input: photoBuffers[3], left: cellWidth, top: cellHeight },
-    ];
-    
-    // Add avatar overlay
-    await addAvatarOverlay(compositeInputs, photosDir, gridWidth, gridHeight);
-    
-    // Create 2x2 grid
-    const grid = await (sharp as any)({
-      create: {
-        width: gridWidth,
-        height: gridHeight,
-        channels: 3,
-        background: { r: 0, g: 0, b: 0 }
-      }
-    })
-      .composite(compositeInputs)
-      .jpeg({ quality: 90 })
-      .toBuffer();
-    
-    // Set cache headers (cache for 1 hour)
-    res.set({
-      'Content-Type': 'image/jpeg',
-      'Cache-Control': 'public, max-age=3600',
-      'ETag': `"grid-homepage-${images.length}"`,
-    });
-    
-    res.send(grid);
-  } catch (err) {
-    error("[PreviewGrid] Failed to generate homepage preview grid:", err);
-    res.status(500).json({ error: "Failed to generate preview grid" });
-  }
+router.get('/homepage', async (req, res) => {
+  await sendPreview(req, res, getImagesForHomepage().filter(item => item.album !== 'homepage'));
 });
 
 /**
@@ -407,70 +159,15 @@ router.get("/shared/:secretKey", async (req: Request, res: Response): Promise<vo
       return;
     }
     
-    // Notify admins that someone is sharing the link (preview fetched by social media/messaging apps)
-    // Only notify if not from our own server (check X-Meta-Injection header)
-    const isMetaInjection = req.headers['x-meta-injection'] === 'true';
-    if (!isMetaInjection) {
-      try {
-        const { sendNotificationToUser } = await import('../push-notifications.js');
-        const { translateNotification } = await import('../i18n-backend.js');
-        const { getAllUsers } = await import('../database-users.js');
-        
-        const admins = getAllUsers().filter(u => u.role === 'admin');
-        for (const admin of admins) {
-          const title = await translateNotification('notifications.backend.shareLinkSharedTitle', { albumName: shareLink.album });
-          const body = await translateNotification('notifications.backend.shareLinkSharedBody', { albumName: shareLink.album });
-          
-          sendNotificationToUser(admin.id, {
-            title,
-            body,
-            tag: 'share-link-shared'
-          }, 'shareLinkShared');
-        }
-      } catch (err) {
-        error('[PreviewGrid] Failed to send link shared notification:', err);
-      }
+    if (req.headers['x-meta-injection'] !== 'true' && req.method === 'GET') {
+      void notifyShareEvent('shareLinkShared', shareLink.album);
     }
-    
-    const albumName = shareLink.album;
-    const photosDir = req.app.get("photosDir");
-    const albumPath = resolveAlbumPath(photosDir, albumName);
-
-    if (!albumPath) {
-      res.status(404).json({ error: "Album not found" });
+    const video = getSharedVideo(shareLink);
+    if (!getAlbumState(shareLink.album) || (shareLink.video_id !== null && (!video || !hasUniquePoster(video)))) {
+      res.status(404).json({ error: 'No preview available' });
       return;
     }
-    
-    if (!fs.existsSync(albumPath) || !fs.statSync(albumPath).isDirectory()) {
-      res.status(404).json({ error: "Album not found" });
-      return;
-    }
-    
-    // Get photos from album
-    const files = fs.readdirSync(albumPath)
-      .filter(file => /\.(jpg|jpeg|png|gif)$/i.test(file))
-      .map(filename => ({ filename }));
-    
-    if (files.length === 0) {
-      res.status(404).json({ error: "No photos in album" });
-      return;
-    }
-    
-    // Generate grid
-    const gridBuffer = await generatePhotoGrid({
-      photosDir,
-      albumName,
-      photos: files
-    });
-    
-    // Set cache headers (cache for 1 hour)
-    res.set({
-      'Content-Type': 'image/jpeg',
-      'Cache-Control': 'public, max-age=3600',
-      'ETag': `"grid-shared-${secretKey}"`,
-    });
-    
-    res.send(gridBuffer);
+    await sendPreview(req, res, video ? [video] : getImagesInAlbum(shareLink.album));
   } catch (err) {
     error("[PreviewGrid] Failed to generate shared album preview grid:", err);
     res.status(500).json({ error: "Failed to generate preview grid" });

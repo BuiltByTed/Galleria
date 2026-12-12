@@ -8,15 +8,11 @@
  */
 
 import Database from 'better-sqlite3';
-import { fileURLToPath } from 'url';
-import { dirname, join } from 'path';
+import { dataDir } from './lib/files.js';
+import { join } from 'path';
 import { existsSync } from 'fs';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = dirname(__filename);
-
-const DATA_DIR = process.env.DATA_DIR || join(__dirname, '..', 'data');
-const DB_PATH = join(DATA_DIR, 'gallery.db');
+const DB_PATH = join(dataDir, 'gallery.db');
 
 console.log('='.repeat(60));
 console.log('Album Downloads Enabled Migration');

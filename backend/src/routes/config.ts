@@ -4,26 +4,25 @@
  */
 
 import express from "express";
+import { streamLogs } from "../utils/log-stream.js";
 import { publicApiUrl } from "../../../shared/deployment.js";
 import fs from "fs";
 import path from "path";
-import { fileURLToPath } from "url";
 import { csrfProtection } from "../security.js";
 import { requireAdmin } from "../auth/middleware.js";
-import { error, warn, info, debug, verbose } from '../utils/logger.js';
+import { error, warn, info, initLogger } from '../utils/logger.js';
 import { sendNotificationToUser } from '../push-notifications.js';
 import { translateNotification } from '../i18n-backend.js';
 import { getAllUsers } from '../database-users.js';
 import { DATA_DIR, reloadConfig, getLogLevel } from "../config.js";
 import { sendTestEmail } from "../email.js";
-import { initLogger } from '../utils/logger.js';
 import {
   maskSensitiveFields,
-  restoreSensitiveFields,
+  SECRET_MASK,
 } from "../utils/config-secrets.js";
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
+import { ConfigInputError, updatedConfiguration } from "../utils/config-update.js";
+import { writeConfig } from "../utils/write-config.js";
 
 const router = express.Router();
 
@@ -83,6 +82,7 @@ router.get("/", requireAdmin, (req, res) => {
     const configData = fs.readFileSync(CONFIG_PATH, "utf8");
     const config = JSON.parse(configData);
 
+    res.setHeader("Cache-Control", "private, no-store");
     res.json(maskSensitiveFields(config));
   } catch (err) {
     error("[Config] Failed to read config:", err);
@@ -100,35 +100,35 @@ router.post(
   express.json(),
   async (req, res) => {
     try {
-      const { apiKey } = req.body;
+      const apiKey = req.body?.apiKey;
 
-      if (!apiKey || typeof apiKey !== "string" || apiKey.trim() === "") {
-        res.json({ valid: true }); // Empty key is considered valid (for removal)
+      if (typeof apiKey !== "string") {
+        res.status(400).json({ valid: false });
+        return;
+      }
+      if (!apiKey.trim()) {
+        res.json({ valid: true }); // Clearing a key needs no remote validation.
+        return;
+      }
+      const key = apiKey === SECRET_MASK
+        ? JSON.parse(fs.readFileSync(CONFIG_PATH, "utf8")).openai?.apiKey
+        : apiKey.trim();
+      if (!key || key === SECRET_MASK) {
+        res.json({ valid: false });
         return;
       }
 
-      info("[OpenAI Validation] Testing API key...");
-
-      // Test the API key by calling OpenAI's models endpoint
+      // The provider may echo parts of a submitted key in its error body.
+      // Keep both the key and the provider's body out of application logs.
       const response = await fetch("https://api.openai.com/v1/models", {
-        method: "GET",
-        headers: {
-          Authorization: `Bearer ${apiKey}`,
-        },
+        headers: { Authorization: `Bearer ${key}` },
+        redirect: "error",
+        signal: AbortSignal.timeout(10000),
       });
-
-      info("[OpenAI Validation] Response status:", response.status);
-      info("[OpenAI Validation] Response ok:", response.ok);
-
-      // If not ok, log the error details
-      if (!response.ok) {
-        const errorText = await response.text();
-        error("[OpenAI Validation] Error response:", errorText);
-      }
-
+      await response.body?.cancel();
       res.json({ valid: response.ok });
-    } catch (err) {
-      error("[OpenAI Validation] Exception:", err);
+    } catch {
+      warn("[OpenAI Validation] Provider request failed");
       res.json({ valid: false });
     }
   }
@@ -140,44 +140,20 @@ router.post(
  */
 router.put("/", requireAdmin, express.json(), async (req, res) => {
   try {
-    const newConfig = req.body;
-
-    // Validate that we have a valid config object
-    if (!newConfig || typeof newConfig !== "object") {
-      res.status(400).json({ error: "Invalid configuration data" });
-      return;
+    const currentConfig = JSON.parse(fs.readFileSync(CONFIG_PATH, "utf8"));
+    const updatedConfig = updatedConfiguration(currentConfig, req.body);
+    if (req.body?.environment?.auth) {
+      const auth = updatedConfig.environment.auth;
+      const allowed = new Set(auth.authorizedEmails.map((email: string) => email.trim().toLowerCase()));
+      const adminCanSignIn = getAllUsers().some(user => user.status === "active" && user.role === "admin" &&
+        (user.password_hash || user.passkeys?.length || (auth.google?.enabled === true && allowed.has(user.email.toLowerCase()))));
+      if (!adminCanSignIn) {
+        throw new ConfigInputError("Keep a sign-in method available for at least one administrator");
+      }
     }
-
-    // Read current config to preserve structure
-    const currentConfigData = fs.readFileSync(CONFIG_PATH, "utf8");
-    const currentConfig = JSON.parse(currentConfigData);
-
-    // Merge new config with current (preserving any fields not sent)
-    const updatedConfig = {
-      ...currentConfig,
-      ...newConfig,
-    };
-
-    // Do not wipe secrets when the client re-sends mask tokens from GET
-    restoreSensitiveFields(updatedConfig, currentConfig);
-
-    // Write updated config back to file
-    fs.writeFileSync(
-      CONFIG_PATH,
-      JSON.stringify(updatedConfig, null, 2),
-      "utf8"
-    );
-
-    // Reload configuration cache so changes take effect immediately
-    reloadConfig();
-
-    // If log level was changed, log it BEFORE changing (so it's always visible)
-    if (updatedConfig.environment?.logging?.level) {
-      info(`[Config] Changing log level to: ${updatedConfig.environment.logging.level}`);
-      initLogger(updatedConfig.environment.logging.level);
-    }
-
-    verbose("[Config] Configuration updated by:", req.user);
+    writeConfig(CONFIG_PATH, updatedConfig);
+    if (!reloadConfig().success) throw new Error("Could not reload configuration");
+    initLogger(getLogLevel());
 
     // Detect which settings changed for specific notifications
     const smtpChanged = JSON.stringify(currentConfig.email) !== JSON.stringify(updatedConfig.email);
@@ -209,104 +185,22 @@ router.put("/", requireAdmin, express.json(), async (req, res) => {
 
     // General config update notification if nothing specific matched
     if (!smtpChanged && !brandingChanged) {
-      // Detect which specific settings changed
-      const changedSettings: string[] = [];
-      
-      // Helper to format a value for display (hide sensitive data)
-      const formatValue = (value: any, isSensitive: boolean): string => {
-        if (value === undefined || value === null) return 'null';
-        if (typeof value === 'boolean') return value ? 'enabled' : 'disabled';
-        if (typeof value === 'number') return String(value);
-        if (typeof value === 'string') {
-          if (isSensitive) {
-            // For sensitive values like API keys, show last 4 chars only
-            return value.length > 4 ? `***${value.slice(-4)}` : '***';
-          }
-          // Truncate long strings
-          return value.length > 50 ? `${value.slice(0, 47)}...` : value;
-        }
-        if (Array.isArray(value)) return `[${value.length} items]`;
-        if (typeof value === 'object') return '[object]';
-        return String(value);
+      // Push messages can appear on a locked screen. Describe the affected
+      // sections only and never include credentials, endpoints or other values.
+      const sectionNames: Record<string, string> = {
+        environment: "Environment",
+        pushNotifications: "Push notifications",
+        openai: "OpenAI",
+        ai: "AI titles",
+        analytics: "Analytics",
+        externalLinks: "Links",
+        notificationPreferences: "Notification preferences",
       };
-      
-      // Helper function to find changed fields recursively
-      const findChangedFields = (oldObj: any, newObj: any, prefix = ''): Array<{path: string, oldVal: any, newVal: any}> => {
-        const changes: Array<{path: string, oldVal: any, newVal: any}> = [];
-        const allKeys = new Set([...Object.keys(oldObj || {}), ...Object.keys(newObj || {})]);
-        
-        for (const key of allKeys) {
-          const oldVal = oldObj?.[key];
-          const newVal = newObj?.[key];
-          const path = prefix ? `${prefix}.${key}` : key;
-          
-          // Skip if both are undefined
-          if (oldVal === undefined && newVal === undefined) continue;
-          
-          // If values are objects, recurse
-          if (typeof oldVal === 'object' && typeof newVal === 'object' && oldVal !== null && newVal !== null && !Array.isArray(oldVal) && !Array.isArray(newVal)) {
-            changes.push(...findChangedFields(oldVal, newVal, path));
-          } else if (JSON.stringify(oldVal) !== JSON.stringify(newVal)) {
-            changes.push({ path, oldVal, newVal });
-          }
-        }
-        
-        return changes;
-      };
-      
-      // Friendly names for config paths
-      const friendlyNames: Record<string, string> = {
-        'pushNotifications.vapidPublicKey': 'Push Notifications → Public Key',
-        'pushNotifications.vapidPrivateKey': 'Push Notifications → Private Key',
-        'openAI.apiKey': 'OpenAI → API Key',
-        'openAI.model': 'OpenAI → Model',
-        'environment.logging.level': 'Environment → Log Level',
-        'environment.timezone': 'Environment → Timezone',
-        'analytics.enabled': 'Analytics → Enabled',
-        'analytics.trackVisitors': 'Analytics → Track Visitors',
-        'analytics.trackDownloads': 'Analytics → Track Downloads',
-        'imageOptimization.quality': 'Image Optimization → Quality',
-        'imageOptimization.thumbnailSize': 'Image Optimization → Thumbnail Size',
-        'imageOptimization.modalSize': 'Image Optimization → Modal Size',
-        'imageOptimization.downloadSize': 'Image Optimization → Download Size',
-        'videoOptimization.enabled': 'Video Optimization → Enabled',
-        'videoOptimization.quality': 'Video Optimization → Quality',
-      };
-      
-      // Sensitive fields that should be partially hidden
-      const sensitiveFields = new Set([
-        'pushNotifications.vapidPublicKey',
-        'pushNotifications.vapidPrivateKey',
-        'openAI.apiKey',
-      ]);
-      
-      // Find all changed fields
-      const allChangedFields = findChangedFields(currentConfig, updatedConfig);
-      
-      // Convert to friendly names with old/new values
-      for (const change of allChangedFields) {
-        const isSensitive = sensitiveFields.has(change.path);
-        const oldDisplay = formatValue(change.oldVal, isSensitive);
-        const newDisplay = formatValue(change.newVal, isSensitive);
-        
-        let fieldName: string;
-        if (friendlyNames[change.path]) {
-          fieldName = friendlyNames[change.path];
-        } else {
-          // Fallback: capitalize and format the path
-          fieldName = change.path.split('.').map(part => 
-            part.replace(/([A-Z])/g, ' $1').replace(/^./, str => str.toUpperCase())
-          ).join(' → ');
-        }
-        
-        changedSettings.push(`${fieldName}: ${oldDisplay} → ${newDisplay}`);
-      }
-      
-      // Build descriptive message
-      const settingsDescription = changedSettings.length > 0 
-        ? changedSettings.join('; ')
-        : 'system configuration';
-      
+      const settingsDescription = Object.entries(sectionNames)
+        .filter(([key]) => JSON.stringify(currentConfig[key]) !== JSON.stringify(updatedConfig[key]))
+        .map(([, label]) => label)
+        .join(", ") || "system configuration";
+
       await notifyAllAdmins(
         'notifications.backend.configUpdatedTitle',
         'notifications.backend.configUpdatedBody',
@@ -324,6 +218,10 @@ router.put("/", requireAdmin, express.json(), async (req, res) => {
       message: "Configuration updated successfully",
     });
   } catch (err) {
+    if (err instanceof ConfigInputError) {
+      res.status(400).json({ error: err.message });
+      return;
+    }
     error("[Config] Failed to update config:", err);
     res.status(500).json({ error: "Failed to update configuration" });
   }
@@ -339,14 +237,14 @@ router.post(
   express.json(),
   async (req, res) => {
     try {
-      const { email } = req.body;
+      const email = req.body?.email;
 
-      if (!email || typeof email !== "string" || !email.includes("@")) {
+      if (typeof email !== "string" || email.length > 254 || !/^[^\s@,;<>]+@[^\s@,;<>]+\.[^\s@,;<>]+$/.test(email)) {
         res.status(400).json({ error: "Valid email address is required" });
         return;
       }
 
-      info(`[Test Email] Sending test email to ${email}...`);
+      info("[Test Email] Sending test email");
 
       // Reload config from disk to get latest language setting
       const { reloadConfig, getCurrentConfig } = await import('../config.js');
@@ -374,115 +272,7 @@ router.post(
   }
 );
 
-/**
- * GET /api/config/logs/stream
- * Stream logs via SSE (admin only) - combines frontend and backend logs (stdout + stderr)
- */
-router.get(
-  "/logs/stream",
-  requireAdmin,
-  (req, res) => {
-    const backendOutPath = path.join(LOGS_DIR, 'backend-out-0.log');
-    const backendErrPath = path.join(LOGS_DIR, 'backend-error-0.log');
-    const frontendOutPath = path.join(LOGS_DIR, 'frontend-out.log');
-    const frontendErrPath = path.join(LOGS_DIR, 'frontend-error.log');
-
-    // Set SSE headers
-    res.setHeader('Content-Type', 'text/event-stream');
-    res.setHeader('Cache-Control', 'no-cache');
-    res.setHeader('Connection', 'keep-alive');
-    res.setHeader('X-Accel-Buffering', 'no');
-    res.setTimeout(0);
-
-    info(`[Log Stream] Client connected - streaming combined logs`);
-
-    // Send initial logs (last 100 lines combined from all sources)
-    const allLogs: Array<{ timestamp: Date; line: string }> = [];
-    
-    // Helper to read and parse logs
-    const readLogs = (logPath: string, prefix: string) => {
-      if (fs.existsSync(logPath)) {
-        const logContent = fs.readFileSync(logPath, 'utf-8');
-        const lines = logContent.split('\n').filter(line => line.trim());
-        lines.forEach(line => {
-          const timestampMatch = line.match(/^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} [+-]\d{2}:\d{2}):/);
-          const timestamp = timestampMatch ? new Date(timestampMatch[1]) : new Date(0);
-          allLogs.push({ timestamp, line: `${prefix} ${line}` });
-        });
-      }
-    };
-
-    readLogs(backendOutPath, '[BE]');
-    readLogs(backendErrPath, '[BE-ERR]');
-    readLogs(frontendOutPath, '[FE]');
-    readLogs(frontendErrPath, '[FE-ERR]');
-
-    // Sort by timestamp and take last 100
-    allLogs.sort((a, b) => a.timestamp.getTime() - b.timestamp.getTime());
-    const lastLines = allLogs.slice(-100).map(log => log.line);
-    
-    res.write(`data: ${JSON.stringify({ type: 'init', logs: lastLines })}\n\n`);
-
-    // Track file sizes for all log files
-    const fileSizes = {
-      backendOut: fs.existsSync(backendOutPath) ? fs.statSync(backendOutPath).size : 0,
-      backendErr: fs.existsSync(backendErrPath) ? fs.statSync(backendErrPath).size : 0,
-      frontendOut: fs.existsSync(frontendOutPath) ? fs.statSync(frontendOutPath).size : 0,
-      frontendErr: fs.existsSync(frontendErrPath) ? fs.statSync(frontendErrPath).size : 0,
-    };
-
-    // Helper to watch a log file
-    const watchLogFile = (logPath: string, prefix: string, sizeKey: keyof typeof fileSizes) => {
-      fs.watchFile(logPath, { interval: 500 }, (curr, prev) => {
-        if (curr.size > fileSizes[sizeKey]) {
-          const stream = fs.createReadStream(logPath, {
-            start: fileSizes[sizeKey],
-            end: curr.size,
-            encoding: 'utf-8'
-          });
-
-          let buffer = '';
-          stream.on('data', (chunk) => {
-            buffer += chunk;
-            const lines = buffer.split('\n');
-            buffer = lines.pop() || '';
-
-            lines.forEach(line => {
-              if (line.trim()) {
-                res.write(`data: ${JSON.stringify({ type: 'log', line: `${prefix} ${line}` })}\n\n`);
-              }
-            });
-          });
-
-          stream.on('end', () => {
-            fileSizes[sizeKey] = curr.size;
-          });
-        }
-      });
-    };
-
-    // Watch all log files
-    watchLogFile(backendOutPath, '[BE]', 'backendOut');
-    watchLogFile(backendErrPath, '[BE-ERR]', 'backendErr');
-    watchLogFile(frontendOutPath, '[FE]', 'frontendOut');
-    watchLogFile(frontendErrPath, '[FE-ERR]', 'frontendErr');
-
-    // Heartbeat to keep connection alive
-    const heartbeat = setInterval(() => {
-      res.write(': heartbeat\n\n');
-    }, 30000);
-
-    // Cleanup on client disconnect
-    req.on('close', () => {
-      info(`[Log Stream] Client disconnected`);
-      fs.unwatchFile(backendOutPath);
-      fs.unwatchFile(backendErrPath);
-      fs.unwatchFile(frontendOutPath);
-      fs.unwatchFile(frontendErrPath);
-      clearInterval(heartbeat);
-      res.end();
-    });
-  }
-);
+// Stream only the tail of each log. Each viewer has an independent cursor.
+router.get("/logs/stream", requireAdmin, (_req, res) => streamLogs(LOGS_DIR, res));
 
 export default router;

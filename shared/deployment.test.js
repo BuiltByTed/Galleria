@@ -25,11 +25,27 @@ test('site URLs never invent a second hostname or change a mapped port', () => {
   assert.equal(publicSiteUrl(config, { DOMAIN: 'https://gallery.example.net' }), 'https://gallery.example.net');
   assert.equal(publicSiteUrl(config, { FRONTEND_DOMAIN: 'http://192.168.1.2:8765' }), 'http://192.168.1.2:8765');
   assert.equal(publicSiteUrl({}, {}, 'http://192.168.1.2:8765'), 'http://192.168.1.2:8765');
-  assert.equal(requestOrigin({ headers: { host: 'gallery.local:8765', 'x-forwarded-proto': 'https' } }), 'https://gallery.local:8765');
+  assert.equal(requestOrigin({
+    app: { get: () => () => true },
+    socket: { remoteAddress: '127.0.0.1' },
+    headers: { host: 'gallery.local:8765', 'x-forwarded-proto': 'https' },
+  }), 'https://gallery.local:8765');
 });
 
 test('invalid public origins cannot inject paths or script content', () => {
   for (const value of ['ftp://example.com', 'https://user:password@example.com', 'https://example.com/path', 'https://example.com?x=1']) {
     assert.throws(() => normalizeOrigin(value));
   }
+});
+
+test('request origins reject malformed hosts and ignore forwarded fields without proxy trust', () => {
+  const req = {
+    socket: { remoteAddress: '203.0.113.2' },
+    headers: { host: 'gallery.example:3000', 'x-forwarded-host': 'untrusted.example', 'x-forwarded-proto': 'https' },
+  };
+  assert.equal(requestOrigin(req), 'http://gallery.example:3000');
+  for (const host of ['', 'name@example.org', 'example.org/..', 'example.org;script', 'a,b']) {
+    assert.throws(() => requestOrigin({ ...req, headers: { host } }));
+  }
+  assert.throws(() => normalizeOrigin('https://gallery.example/path/..'));
 });

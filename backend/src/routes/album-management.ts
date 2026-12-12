@@ -7,51 +7,54 @@ import { Router, Request, Response, NextFunction } from "express";
 import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
-import { execFile, spawn } from "child_process";
+import { execFile } from "child_process";
 import { promisify } from "util";
 import multer from "multer";
 import os from "os";
 import crypto from "crypto";
 import sharp from "sharp";
+import pLimit from "p-limit";
+import { DATA_DIR } from "../config.js";
 import { csrfProtection } from "../security.js";
-import { requireAuth, requireAdmin, requireManager } from '../auth/middleware.js';
+import { requireAdmin, requireManager } from '../auth/middleware.js';
 import { sendNotificationToUser } from '../push-notifications.js';
 import { translateNotification } from '../i18n-backend.js';
-import { getAllUsers } from '../database-users.js';
+import { getActiveAdminIds } from '../database-users.js';
 import { 
-  deleteAlbumMetadata, 
   deleteImageMetadata, 
   saveAlbum, 
-  deleteAlbumState,
-  setAlbumPublished,
   setAlbumShowOnHomepage,
   setAlbumVisibility,
   updateImageSortOrder,
   saveImageMetadata,
   moveImageMetadata,
   getImageMetadata,
+  getImagesInAlbum,
   updateAlbumSortOrder,
   getAlbumState,
   getDatabase,
   setAlbumFolder,
-  getAlbumsInFolder,
-  setFolderPublished,
+  getFolderState,
+  getAllFolders,
   renameAlbum
 } from "../database.js";
-import { processVideo, VideoProcessingProgress } from "../utils/video-processor.js";
-import { removeMediaDiskAssets } from "../utils/media-disk-cleanup.js";
-import { moveMediaDiskAssets } from "../utils/move-media-disk.js";
+import { processVideo, VideoProcessingProgress, videoInputOptions } from "../utils/video-processor.js";
+import { assertMediaPaths, hasPosterCollision, isMediaFilename, isVideoFilename, removeMediaDiskAssets, videoPosterFilename } from "../utils/media-disk-cleanup.js";
+import { MediaPosterConflictError, moveMediaDiskAssets } from "../utils/move-media-disk.js";
 import { invalidateAlbumCache } from "./albums.js";
+import { deleteManagedAlbums, moveAlbumToFolder } from "./folder-management.js";
 import { generateStaticJSONFiles } from "./static-json.js";
 import { generateHomepageHTML } from "./homepage-html.js";
 import { broadcastOptimizationUpdate, queueOptimizationJob } from "./optimization-stream.js";
 import OpenAI from "openai";
-import { error, warn, info, debug, verbose } from '../utils/logger.js';
+import { error, warn, info } from '../utils/logger.js';
 import { rollbackRenamedPaths, type RenamedPath } from '../utils/rename-rollback.js';
 import { publishUploadWithoutOverwrite } from '../utils/publish-upload.js';
 
 const router = Router();
 const execFileAsync = promisify(execFile);
+// A batch can finish transferring much faster than FFmpeg can transcode it.
+const queueVideoUpload = pLimit(2);
 
 // Apply CSRF protection to all routes in this router
 router.use(csrfProtection);
@@ -61,13 +64,13 @@ router.use(csrfProtection);
  */
 async function notifyAllAdmins(title: string, body: string, tag: string, notificationType?: any, variables?: Record<string, any>): Promise<void> {
   try {
-    const admins = getAllUsers().filter(u => u.role === 'admin');
+    const admins = getActiveAdminIds();
     
-    for (const admin of admins) {
+    for (const adminId of admins) {
       const translatedTitle = await translateNotification(title, variables);
       const translatedBody = await translateNotification(body, variables);
       
-      await sendNotificationToUser(admin.id, {
+      await sendNotificationToUser(adminId, {
         title: translatedTitle,
         body: translatedBody,
         icon: '/icon-192.png',
@@ -82,6 +85,7 @@ async function notifyAllAdmins(title: string, body: string, tag: string, notific
 }
 
 async function regenerateAlbumVisibilityAssets(appRoot: string, logPrefix: string): Promise<void> {
+  invalidateAlbumCache();
   info(`[${logPrefix}] Regenerating static JSON files...`);
   const result = await generateStaticJSONFiles(appRoot);
   if (result.success) {
@@ -96,8 +100,6 @@ async function regenerateAlbumVisibilityAssets(appRoot: string, logPrefix: strin
   } else {
     error(`[${logPrefix}] Failed to regenerate homepage HTML:`, htmlResult.error);
   }
-
-  invalidateAlbumCache();
 }
 
 /**
@@ -105,7 +107,7 @@ async function regenerateAlbumVisibilityAssets(appRoot: string, logPrefix: strin
  */
 interface UploadBatch {
   album: string;
-  uploads: Array<{ timestamp: number; user: string }>;
+  uploads: number[];
   notified: boolean;
 }
 
@@ -117,12 +119,12 @@ const BATCH_WINDOW = 5 * 60 * 1000; // 5 minutes
 setInterval(() => {
   const now = Date.now();
   for (const [album, batch] of uploadBatches.entries()) {
-    const lastUpload = batch.uploads[batch.uploads.length - 1]?.timestamp || 0;
+    const lastUpload = batch.uploads[batch.uploads.length - 1] || 0;
     if (now - lastUpload > BATCH_WINDOW) {
       uploadBatches.delete(album);
     }
   }
-}, 10 * 60 * 1000);
+}, 10 * 60 * 1000).unref();
 
 /**
  * Track upload and send notification if batch threshold reached
@@ -137,10 +139,13 @@ async function trackPhotoUpload(album: string, userName: string): Promise<void> 
   }
   
   // Remove old uploads outside the time window
-  batch.uploads = batch.uploads.filter(u => now - u.timestamp < BATCH_WINDOW);
+  batch.uploads = batch.uploads.filter(timestamp => now - timestamp < BATCH_WINDOW);
   
+  if (batch.uploads.length === 0) batch.notified = false;
+
   // Add current upload
-  batch.uploads.push({ timestamp: now, user: userName });
+  batch.uploads.push(now);
+  if (batch.uploads.length > LARGE_UPLOAD_THRESHOLD) batch.uploads.shift();
   
   // Send notification if threshold reached and not already notified
   if (batch.uploads.length >= LARGE_UPLOAD_THRESHOLD && !batch.notified) {
@@ -194,203 +199,89 @@ function toTitleCase(str: string): string {
 }
 
 /**
- * Generate AI title for a single image (async, broadcasts to optimization stream)
+ * Generate a title for an uploaded image without exposing the full original.
  */
 async function generateAITitleForImageAsync(
   apiKey: string,
   album: string,
   filename: string,
-  projectRoot: string,
-  jobId: string,
   language: string = 'en'
-): Promise<void> {
-  try {
-    const openai = new OpenAI({ apiKey });
-    const dataDir = process.env.DATA_DIR || path.join(projectRoot, 'data');
-    const photosDir = path.join(dataDir, 'photos');
-    const imagePath = path.join(photosDir, album, filename);
+): Promise<string | undefined> {
+  const openai = new OpenAI({ apiKey });
+  const thumbnail = path.join(DATA_DIR, 'optimized', 'thumbnail', album, filename);
+  const metadata = getImageMetadata(album, filename);
+  if (!metadata || metadata.title) return metadata?.title || undefined;
 
-    if (!fs.existsSync(imagePath)) {
-      throw new Error('Image not found');
-    }
+  // Send only a reduced, metadata-free thumbnail to the external title service.
+  const imageBuffer = await sharp(thumbnail)
+    .resize(512, 512, { fit: 'inside', withoutEnlargement: true })
+    .jpeg({ quality: 80 })
+    .toBuffer();
+  const base64Image = imageBuffer.toString('base64');
 
-    const imageBuffer = fs.readFileSync(imagePath);
-    const base64Image = imageBuffer.toString('base64');
-    const extension = path.extname(filename).toLowerCase().substring(1);
-    const mimeType = extension === 'jpg' || extension === 'jpeg' ? 'image/jpeg' : `image/${extension}`;
+  // Language names for prompt
+  const languageNames: Record<string, string> = {
+    en: 'English',
+    ja: 'Japanese',
+    es: 'Spanish',
+    fr: 'French',
+    de: 'German',
+    it: 'Italian',
+    pt: 'Portuguese',
+    ru: 'Russian',
+    zh: 'Chinese',
+    ko: 'Korean',
+    nl: 'Dutch',
+    pl: 'Polish',
+    tr: 'Turkish',
+    sv: 'Swedish',
+    no: 'Norwegian',
+    ro: 'Romanian',
+    vi: 'Vietnamese',
+    id: 'Indonesian',
+    tl: 'Tagalog'
+  };
 
-    // Language names for prompt
-    const languageNames: Record<string, string> = {
-      en: 'English',
-      ja: 'Japanese',
-      es: 'Spanish',
-      fr: 'French',
-      de: 'German',
-      it: 'Italian',
-      pt: 'Portuguese',
-      ru: 'Russian',
-      zh: 'Chinese',
-      ko: 'Korean',
-      nl: 'Dutch',
-      pl: 'Polish',
-      tr: 'Turkish',
-      sv: 'Swedish',
-      no: 'Norwegian',
-      ro: 'Romanian',
-      vi: 'Vietnamese',
-      id: 'Indonesian',
-      tl: 'Tagalog'
-    };
-    
-    const languageName = languageNames[language] || 'English';
-    const promptText = `Generate a concise, descriptive title for this image in ${languageName}. The title should be 3-8 words and capture the essence of the image. Output ONLY the title in ${languageName}, nothing else.`;
+  const languageName = typeof language === 'string' && Object.prototype.hasOwnProperty.call(languageNames, language) ? languageNames[language] : 'English';
+  const promptText = `Generate a concise, descriptive title for this image in ${languageName}. The title should be 3-8 words and capture the essence of the image. Output ONLY the title in ${languageName}, nothing else.`;
 
-    const response = await openai.chat.completions.create({
-      model: "gpt-4o-mini",
-      messages: [
-        {
-          role: "user",
-          content: [
-            {
-              type: "text",
-              text: promptText
-            },
-            {
-              type: "image_url",
-              image_url: {
-                url: `data:${mimeType};base64,${base64Image}`,
-                detail: "low"
-              }
+  const response = await openai.chat.completions.create({
+    model: "gpt-4o-mini",
+    messages: [
+      {
+        role: "user",
+        content: [
+          {
+            type: "text",
+            text: promptText
+          },
+          {
+            type: "image_url",
+            image_url: {
+              url: `data:image/jpeg;base64,${base64Image}`,
+              detail: "low"
             }
-          ]
-        }
-      ],
-      max_tokens: 50
-    });
+          }
+        ]
+      }
+    ],
+    max_tokens: 50
+  });
 
-    let title = response.choices[0]?.message?.content?.trim() || '';
+  let title = response.choices[0]?.message?.content?.trim() || '';
 
-    // Clean the title: remove quotes and convert to title case
-    title = title.replace(/^["']|["']$/g, '');
-    title = title.trim();
-    title = toTitleCase(title);
+  // Clean the title: remove quotes and convert to title case
+  title = title.replace(/^["']|["']$/g, '');
+  title = title.trim();
+  title = toTitleCase(title);
 
-    // Update database
-    saveImageMetadata(album, filename, title, null);
-
-    // Broadcast success
-    broadcastOptimizationUpdate(jobId, {
-      album,
-      filename,
-      progress: 100,
-      state: 'complete',
-      title
-    });
-
-    // info(`AI title generated for ${album}/${filename}: "${title}"`);
-  } catch (err: any) {
-    error(`AI title generation failed for ${album}/${filename}:`, err);
-    broadcastOptimizationUpdate(jobId, {
-      album,
-      filename,
-      progress: 100,
-      state: 'complete',
-      error: `AI error: ${err.message}`
-    });
-  }
-}
-
-/**
- * Generate AI title for a single image (legacy SSE version)
- */
-async function generateAITitleForImage(
-  apiKey: string,
-  album: string,
-  filename: string,
-  projectRoot: string,
-  res: Response
-): Promise<void> {
-  try {
-    const openai = new OpenAI({ apiKey });
-    
-    // Path to the thumbnail image
-    const thumbnailPath = path.join(projectRoot, 'optimized', 'thumbnail', album, filename);
-    
-    if (!fs.existsSync(thumbnailPath)) {
-      res.write(`data: ${JSON.stringify({ 
-        type: 'ai-error', 
-        filename,
-        error: 'Thumbnail not found' 
-      })}\n\n`);
-      return;
-    }
-    
-    // Read the thumbnail image and convert to base64
-    const imageBuffer = fs.readFileSync(thumbnailPath);
-    const base64Image = imageBuffer.toString('base64');
-    const mimeType = thumbnailPath.endsWith('.png') ? 'image/png' : 'image/jpeg';
-    
-    res.write(`data: ${JSON.stringify({ 
-      type: 'ai-processing', 
-      filename 
-    })}\n\n`);
-    
-    // Call OpenAI Vision API
-    const response = await openai.chat.completions.create({
-      model: "gpt-4o-mini",
-      messages: [
-        {
-          role: "user",
-          content: [
-            {
-              type: "text",
-              text: "Generate a short, descriptive title for this photograph (maximum 8 words). Be specific and descriptive, capturing the key subject and mood. Return only the title, no quotes or extra text."
-            },
-            {
-              type: "image_url",
-              image_url: {
-                url: `data:${mimeType};base64,${base64Image}`,
-                detail: "low"
-              }
-            }
-          ]
-        }
-      ],
-      max_tokens: 50
-    });
-    
-    let title = response.choices[0]?.message?.content?.trim();
-    
-    if (!title) {
-      res.write(`data: ${JSON.stringify({ 
-        type: 'ai-error', 
-        filename,
-        error: 'Empty response from OpenAI' 
-      })}\n\n`);
-      return;
-    }
-    
-    // Remove surrounding quotes if present
-    title = title.replace(/^["']|["']$/g, '');
-    title = title.trim();
-    
-    // Save to database
-    saveImageMetadata(album, filename, title, null);
-    
-    res.write(`data: ${JSON.stringify({ 
-      type: 'ai-complete', 
-      filename,
-      title 
-    })}\n\n`);
-    
-  } catch (err: any) {
-    error(`Error generating AI title for ${album}/${filename}:`, err);
-    res.write(`data: ${JSON.stringify({ 
-      type: 'ai-error', 
-      filename,
-      error: err.message || 'Failed to generate AI title' 
-    })}\n\n`);
-  }
+  if (!title) throw new Error('Empty title');
+  // A user may edit, move or delete the image while generation is running.
+  const current = getImageMetadata(album, filename);
+  if (!current || current.id !== metadata.id) return;
+  if (current.title) return current.title;
+  saveImageMetadata(album, filename, title, current.description);
+  return title;
 }
 
 // Configure multer for file uploads
@@ -414,7 +305,7 @@ const upload = multer({
   },
   fileFilter: (req, file, cb) => {
     // Allow image and video files
-    if (file.mimetype.match(/^image\/(jpeg|jpg|png|gif)$/) || file.mimetype.match(/^video\/(mp4|quicktime|x-msvideo|x-matroska|webm)$/)) {
+    if (file.mimetype.match(/^image\/(jpeg|jpg|png|gif|webp)$/) || file.mimetype.match(/^video\/(mp4|quicktime|x-msvideo|x-matroska|webm)$/)) {
       cb(null, true);
     } else {
       cb(new Error('Only image and video files are allowed'));
@@ -430,7 +321,7 @@ const __dirname = path.dirname(__filename);
  * Sanitize album/photo name - allows letters, numbers, spaces, hyphens, and underscores
  */
 const sanitizeName = (name: string): string | null => {
-  if (!name || name.includes("..") || name.includes("/") || name.includes("\\")) {
+  if (typeof name !== "string" || name.length > 240 || name.includes("..") || name.includes("/") || name.includes("\\")) {
     return null;
   }
   // Allow alphanumeric characters, spaces, hyphens, and underscores
@@ -474,7 +365,7 @@ const sanitizePhotoName = (name: string): string | null => {
   }
   
   const extension = name.substring(lastDotIndex + 1).toLowerCase();
-  const validExtensions = ['jpg', 'jpeg', 'png', 'gif', 'mp4', 'mov', 'avi', 'mkv', 'webm'];
+  const validExtensions = ['jpg', 'jpeg', 'png', 'gif', 'webp', 'mp4', 'mov', 'avi', 'mkv', 'webm'];
   
   if (!validExtensions.includes(extension)) {
     return null; // Invalid extension
@@ -502,22 +393,24 @@ const sanitizePhotoName = (name: string): string | null => {
     .map(word => word.charAt(0).toUpperCase() + word.slice(1).toLowerCase())
     .join(' ');
   
-  return `${baseName}.${extension}`;
+  return `${baseName.slice(0, 230).trimEnd()}.${extension}`;
 };
 
-/**
- * Check if a file is a video based on extension
- */
-const isVideoFile = (filename: string): boolean => {
-  return /\.(mp4|mov|avi|mkv|webm)$/i.test(filename);
-};
+function isInPrivateFolder(album: string): boolean {
+  const folderId = getAlbumState(album)?.folder_id;
+  return folderId != null &&
+    !getDatabase().prepare('SELECT 1 FROM album_folders WHERE id = ? AND published = 1').get(folderId);
+}
+
+// These names map to generated files, not individual album listings.
+const reservedAlbumNames = new Set(['homepage', 'albums-list', '_metadata']);
 
 /**
  * Create a new album
  */
 router.post("/", requireManager, async (req: Request, res: Response): Promise<void> => {
   try {
-    const { name, folder_id } = req.body;
+    const { name, folder_id } = req.body ?? {};
     
     if (!name) {
       res.status(400).json({ error: 'Album name is required' });
@@ -530,11 +423,10 @@ router.post("/", requireManager, async (req: Request, res: Response): Promise<vo
       return;
     }
 
-    // Prevent "homepage" as an album name (reserved for homepage feature)
-    if (sanitizedName.toLowerCase() === 'homepage') {
+    if (reservedAlbumNames.has(sanitizedName.toLowerCase())) {
       res.status(400).json({ 
         error: 'RESERVED_NAME',
-        message: 'The name "homepage" is reserved for the homepage feature. Use the homepage toggle on individual albums instead.' 
+        message: 'This album name is reserved for generated gallery data.'
       });
       return;
     }
@@ -542,23 +434,33 @@ router.post("/", requireManager, async (req: Request, res: Response): Promise<vo
     const photosDir = req.app.get("photosDir");
     const albumPath = path.join(photosDir, sanitizedName);
 
-    if (fs.existsSync(albumPath)) {
-      res.status(400).json({ error: 'Album already exists' });
+    if (fs.existsSync(albumPath) || getAlbumState(sanitizedName)) {
+      res.status(409).json({ error: 'Album already exists' });
       return;
     }
 
-    // Create album directory
-    fs.mkdirSync(albumPath, { recursive: true });
-
-    // Create album in database as unpublished by default
-    saveAlbum(sanitizedName, false);
-    info(`Created unpublished album: ${sanitizedName}`);
-    
-    // Set folder if provided
-    if (folder_id !== undefined && folder_id !== null) {
-      setAlbumFolder(sanitizedName, folder_id);
-      info(`Assigned album "${sanitizedName}" to folder ID: ${folder_id}`);
+    const db = getDatabase();
+    if (folder_id != null && (!Number.isSafeInteger(folder_id) ||
+        !db.prepare('SELECT 1 FROM album_folders WHERE id = ?').get(folder_id))) {
+      res.status(400).json({ error: 'Invalid folder' });
+      return;
     }
+
+    fs.mkdirSync(photosDir, { recursive: true });
+    fs.mkdirSync(albumPath);
+    try {
+      db.transaction(() => {
+        saveAlbum(sanitizedName, false);
+        if (folder_id != null && !setAlbumFolder(sanitizedName, folder_id)) {
+          throw new Error('Failed to assign album to folder');
+        }
+      })();
+    } catch (err) {
+      // Only remove the empty directory we created.
+      fs.rmdirSync(albumPath);
+      throw err;
+    }
+    info(`Created unpublished album: ${sanitizedName}`);
 
     // Send push notification to all admins
     await notifyAllAdmins(
@@ -574,7 +476,7 @@ router.post("/", requireManager, async (req: Request, res: Response): Promise<vo
 
     // Regenerate static JSON files
     const appRoot = req.app.get('appRoot');
-    generateStaticJSONFiles(appRoot);
+    await generateStaticJSONFiles(appRoot);
 
     res.json({ success: true, album: sanitizedName });
   } catch (err) {
@@ -596,7 +498,7 @@ async function handleRenameAlbum(req: Request, res: Response): Promise<void> {
 
   try {
     const { album } = req.params;
-    const { newName } = req.body;
+    const { newName } = req.body ?? {};
     
     const sanitizedOldName = sanitizeName(album);
     if (!sanitizedOldName) {
@@ -615,6 +517,11 @@ async function handleRenameAlbum(req: Request, res: Response): Promise<void> {
       return;
     }
     
+    if (reservedAlbumNames.has(sanitizedNewName.toLowerCase())) {
+      res.status(400).json({ errorCode: 'RESERVED_NAME', error: 'This album name is reserved' });
+      return;
+    }
+
     if (sanitizedOldName === sanitizedNewName) {
       res.status(400).json({ errorCode: 'NAME_UNCHANGED', error: 'New name is the same as old name' });
       return;
@@ -627,13 +534,13 @@ async function handleRenameAlbum(req: Request, res: Response): Promise<void> {
     const newAlbumPath = path.join(photosDir, sanitizedNewName);
     
     // Check if old album exists
-    if (!fs.existsSync(oldAlbumPath)) {
+    if (!fs.lstatSync(oldAlbumPath, { throwIfNoEntry: false })?.isDirectory()) {
       res.status(404).json({ errorCode: 'ALBUM_NOT_FOUND', error: 'Album not found' });
       return;
     }
     
     // Check if new name already exists
-    if (fs.existsSync(newAlbumPath)) {
+    if (fs.existsSync(newAlbumPath) || getAlbumState(sanitizedNewName)) {
       res.status(409).json({ errorCode: 'ALBUM_EXISTS', error: 'An album with that name already exists' });
       return;
     }
@@ -676,14 +583,8 @@ async function handleRenameAlbum(req: Request, res: Response): Promise<void> {
     
     info(`[AlbumManagement] Renamed album in database: ${sanitizedOldName} → ${sanitizedNewName}`);
     
-    // Invalidate cache for both old and new names
-    invalidateAlbumCache(sanitizedOldName);
-    invalidateAlbumCache(sanitizedNewName);
-    
-    // Regenerate static JSON files
-    const appRoot = req.app.get('appRoot');
-    generateStaticJSONFiles(appRoot);
-    
+    await regenerateAlbumVisibilityAssets(req.app.get('appRoot'), 'Rename');
+
     res.json({ success: true, newName: sanitizedNewName });
   } catch (err) {
     // Only reverse FS when DB still has the old name — never after a successful renameAlbum.
@@ -712,63 +613,17 @@ router.delete("/:album", requireManager, async (req: Request, res: Response): Pr
       return;
     }
 
-    const photosDir = req.app.get("photosDir");
-    const optimizedDir = req.app.get("optimizedDir");
-    
-    const albumPath = path.join(photosDir, sanitizedAlbum);
-    
-    // Delete from photos directory (if it exists)
-    if (fs.existsSync(albumPath)) {
-      fs.rmSync(albumPath, { recursive: true, force: true });
-      info(`[AlbumManagement] Deleted directory: ${sanitizedAlbum}`);
-    } else {
-      info(`[AlbumManagement] Directory not found (already deleted?): ${sanitizedAlbum}`);
+    if (!getAlbumState(sanitizedAlbum)) {
+      res.status(404).json({ error: 'Album not found' });
+      return;
     }
 
-    // Delete from optimized directory (if exists)
-    ['thumbnail', 'modal', 'download'].forEach(dir => {
-      const optimizedPath = path.join(optimizedDir, dir, sanitizedAlbum);
-      if (fs.existsSync(optimizedPath)) {
-        fs.rmSync(optimizedPath, { recursive: true, force: true });
-      }
+    deleteManagedAlbums([{ name: sanitizedAlbum }], {
+      photosDir: req.app.get('photosDir'),
+      optimizedDir: req.app.get('optimizedDir'),
+      videoDir: req.app.get('videoDir'),
     });
-
-    // Delete from video directory (if exists)
-    const videoDir = req.app.get("videoDir");
-    if (videoDir) {
-      const videoPath = path.join(videoDir, sanitizedAlbum);
-      if (fs.existsSync(videoPath)) {
-        fs.rmSync(videoPath, { recursive: true, force: true });
-        info(`[AlbumManagement] Deleted video directory: ${sanitizedAlbum}`);
-      }
-    }
-
-    // Cancel share link expiry timers before deleting (cascade delete will remove share links)
-    try {
-      const { getShareLinksForAlbum } = await import('../database.js');
-      const { cancelShareLinkExpiryTimer } = await import('../services/share-link-expiry-tracker.js');
-      const existingLinks = getShareLinksForAlbum(sanitizedAlbum);
-      for (const link of existingLinks) {
-        cancelShareLinkExpiryTimer(link.id);
-      }
-      if (existingLinks.length > 0) {
-        info(`[AlbumManagement] Cancelled ${existingLinks.length} share link expiry timer(s)`);
-      }
-    } catch (err) {
-      error('[AlbumManagement] Failed to cancel share link timers:', err);
-    }
-
-    // Delete all metadata for this album from database
-    const deletedCount = deleteAlbumMetadata(sanitizedAlbum);
-    info(`[AlbumManagement] Deleted ${deletedCount} metadata entries for album: ${sanitizedAlbum}`);
-
-    // Delete album state from database (cascade delete will also remove share_links)
-    const albumDeleted = deleteAlbumState(sanitizedAlbum);
-    if (albumDeleted) {
-      info(`[AlbumManagement] Deleted album state for: ${sanitizedAlbum}`);
-    } else {
-      info(`[AlbumManagement] Album state not found in database: ${sanitizedAlbum}`);
-    }
+    await regenerateAlbumVisibilityAssets(req.app.get('appRoot'), 'DeleteAlbum');
 
     // Send push notification to all admins
     await notifyAllAdmins(
@@ -781,17 +636,6 @@ router.delete("/:album", requireManager, async (req: Request, res: Response): Pr
         deletedBy: (req.user as any).name || (req.user as any).email
       }
     ).catch(err => error('[AlbumManagement] Failed to send album deletion notification:', err));
-
-    // Invalidate cache for this album
-    invalidateAlbumCache(sanitizedAlbum);
-
-    // Regenerate static JSON files
-    const appRoot = req.app.get('appRoot');
-    generateStaticJSONFiles(appRoot);
-    
-    // Regenerate homepage HTML (in case deleted album was on homepage)
-    generateHomepageHTML(appRoot);
-    info(`[AlbumManagement] Regenerated homepage HTML after album deletion`);
 
     res.json({ success: true });
   } catch (err) {
@@ -808,7 +652,7 @@ router.delete("/:album/photos/:photo", requireManager, async (req: Request, res:
     const { album, photo } = req.params;
     
     const sanitizedAlbum = sanitizeName(album);
-    const sanitizedPhoto = sanitizePhotoName(photo);
+    const sanitizedPhoto = isMediaFilename(photo) ? photo : null;
     
     if (!sanitizedAlbum || !sanitizedPhoto) {
       res.status(400).json({ error: 'Invalid album or photo name' });
@@ -826,14 +670,16 @@ router.delete("/:album/photos/:photo", requireManager, async (req: Request, res:
       return;
     }
 
-    // Original + optimized same-name; for videos also HLS tree and .jpg posters
-    const diskCleanup = removeMediaDiskAssets({
-      photosDir,
-      optimizedDir,
-      videoDir,
-      album: sanitizedAlbum,
-      filename: sanitizedPhoto,
-    });
+    const diskCleanup = getDatabase().transaction(() => {
+      deleteImageMetadata(sanitizedAlbum, sanitizedPhoto);
+      return removeMediaDiskAssets({
+        photosDir,
+        optimizedDir,
+        videoDir,
+        album: sanitizedAlbum,
+        filename: sanitizedPhoto,
+      });
+    })();
     if (diskCleanup.hlsRemoved) {
       info(`[AlbumManagement] Removed HLS assets for video: ${sanitizedAlbum}/${sanitizedPhoto}`);
     }
@@ -841,24 +687,18 @@ router.delete("/:album/photos/:photo", requireManager, async (req: Request, res:
       info(`[AlbumManagement] Removed video posters: ${diskCleanup.posterRemoved.join(', ')}`);
     }
 
-    // Delete metadata from database
-    const deleted = deleteImageMetadata(sanitizedAlbum, sanitizedPhoto);
-    if (deleted) {
-      info(`Deleted metadata for photo: ${sanitizedAlbum}/${sanitizedPhoto}`);
-    }
-
     // Invalidate cache for this album
     invalidateAlbumCache(sanitizedAlbum);
 
     // Regenerate static JSON files
     const appRoot = req.app.get('appRoot');
-    generateStaticJSONFiles(appRoot);
+    await generateStaticJSONFiles(appRoot);
     
     // Check if this album is on homepage and regenerate homepage HTML if needed
     const albumState = getAlbumState(sanitizedAlbum);
     if (albumState?.show_on_homepage) {
       info(`[AlbumManagement] Photo deleted from homepage album - regenerating homepage HTML`);
-      generateHomepageHTML(appRoot);
+      await generateHomepageHTML(appRoot);
     }
 
     res.json({ success: true });
@@ -884,7 +724,7 @@ router.post("/:album/photos/:photo/move", requireManager, async (req: Request, r
 
     const sanitizedSourceAlbum = sanitizeName(album);
     const sanitizedDestAlbum = sanitizeName(destinationAlbumRaw);
-    const sanitizedPhoto = sanitizePhotoName(photo);
+    const sanitizedPhoto = isMediaFilename(photo) ? photo : null;
 
     if (!sanitizedSourceAlbum || !sanitizedDestAlbum || !sanitizedPhoto) {
       res.status(400).json({ error: "Invalid album or photo name" });
@@ -907,15 +747,24 @@ router.post("/:album/photos/:photo/move", requireManager, async (req: Request, r
     }
 
     const destAlbumPath = path.join(photosDir, sanitizedDestAlbum);
-    if (!fs.existsSync(destAlbumPath)) {
-      // Album must already exist (created via admin); refuse silent create
-      const destState = getAlbumState(sanitizedDestAlbum);
-      if (!destState) {
-        res.status(404).json({ error: "Destination album not found" });
-        return;
-      }
-      fs.mkdirSync(destAlbumPath, { recursive: true });
+    const destination = getAlbumState(sanitizedDestAlbum);
+    if (!destination) {
+      res.status(404).json({ error: "Destination album not found" });
+      return;
     }
+    const expectedPublished = req.body?.expectedPublished;
+    if (expectedPublished !== undefined && typeof expectedPublished !== "boolean") {
+      res.status(400).json({ error: "Expected published state must be a boolean" });
+      return;
+    }
+    if (expectedPublished !== undefined && expectedPublished !== destination.published) {
+      res.status(409).json({
+        error: "Destination album visibility changed. Refresh before moving the photo.",
+        code: "DESTINATION_VISIBILITY_CHANGED",
+      });
+      return;
+    }
+    if (!fs.existsSync(destAlbumPath)) fs.mkdirSync(destAlbumPath, { recursive: true });
 
     const destPath = path.join(destAlbumPath, sanitizedPhoto);
     if (fs.existsSync(destPath) || getImageMetadata(sanitizedDestAlbum, sanitizedPhoto)) {
@@ -927,6 +776,7 @@ router.post("/:album/photos/:photo/move", requireManager, async (req: Request, r
     }
 
     // Disk first (with internal rollback on failure)
+    const sourceMeta = getImageMetadata(sanitizedSourceAlbum, sanitizedPhoto);
     const diskResult = moveMediaDiskAssets({
       photosDir,
       optimizedDir,
@@ -936,39 +786,31 @@ router.post("/:album/photos/:photo/move", requireManager, async (req: Request, r
       filename: sanitizedPhoto,
     });
 
-    // Metadata: move row if present; otherwise create a minimal destination row
-    const sourceMeta = getImageMetadata(sanitizedSourceAlbum, sanitizedPhoto);
-    if (sourceMeta) {
-      const moved = moveImageMetadata(
-        sanitizedSourceAlbum,
-        sanitizedDestAlbum,
-        sanitizedPhoto
-      );
-      if (!moved) {
-        // Roll back disk — destination metadata conflict or race
-        rollbackRenamedPaths(diskResult.movedPaths);
-        res.status(409).json({
-          error: "Failed to update metadata for destination album",
-          code: "METADATA_MOVE_FAILED",
-        });
-        return;
+    // A failed INSERT must roll back the same paths as a failed UPDATE.
+    try {
+      if (sourceMeta) {
+        if (!moveImageMetadata(sanitizedSourceAlbum, sanitizedDestAlbum, sanitizedPhoto)) {
+          rollbackRenamedPaths(diskResult.movedPaths);
+          res.status(409).json({
+            error: "Failed to update metadata for destination album",
+            code: "METADATA_MOVE_FAILED",
+          });
+          return;
+        }
+      } else {
+        const mediaType = isVideoFilename(sanitizedPhoto) ? "video" : "photo";
+        saveImageMetadata(sanitizedDestAlbum, sanitizedPhoto, null, null, mediaType);
       }
-    } else {
-      const mediaType = isVideoFile(sanitizedPhoto) ? "video" : "photo";
-      saveImageMetadata(
-        sanitizedDestAlbum,
-        sanitizedPhoto,
-        null,
-        null,
-        mediaType
-      );
+    } catch (err) {
+      rollbackRenamedPaths(diskResult.movedPaths);
+      throw err;
     }
 
     invalidateAlbumCache(sanitizedSourceAlbum);
     invalidateAlbumCache(sanitizedDestAlbum);
 
     const appRoot = req.app.get("appRoot");
-    generateStaticJSONFiles(appRoot);
+    await generateStaticJSONFiles(appRoot);
 
     const sourceState = getAlbumState(sanitizedSourceAlbum);
     const destState = getAlbumState(sanitizedDestAlbum);
@@ -976,7 +818,7 @@ router.post("/:album/photos/:photo/move", requireManager, async (req: Request, r
       info(
         `[AlbumManagement] Photo moved involving homepage album - regenerating homepage HTML`
       );
-      generateHomepageHTML(appRoot);
+      await generateHomepageHTML(appRoot);
     }
 
     info(
@@ -991,6 +833,10 @@ router.post("/:album/photos/:photo/move", requireManager, async (req: Request, r
       filename: sanitizedPhoto,
     });
   } catch (err) {
+    if (err instanceof MediaPosterConflictError) {
+      res.status(409).json({ error: err.message, code: 'POSTER_CONFLICT' });
+      return;
+    }
     error("[AlbumManagement] Failed to move photo:", err);
     res.status(500).json({ error: "Failed to move photo" });
   }
@@ -1031,7 +877,7 @@ router.post("/:album/upload", requireManager, (req: Request, res: Response, next
 }, async (req: Request, res: Response): Promise<void> => {
   try {
     const { album } = req.params;
-    const { language = 'en' } = req.body;
+    const { language = 'en' } = req.body ?? {};
     
     const sanitizedAlbum = sanitizeName(album);
     if (!sanitizedAlbum) {
@@ -1049,7 +895,7 @@ router.post("/:album/upload", requireManager, (req: Request, res: Response, next
 
     // SECURITY: Sanitize filename to prevent path traversal attacks
     const preferredFilename = sanitizePhotoName(file.originalname);
-    if (!preferredFilename) {
+    if (!preferredFilename || isVideoFilename(preferredFilename) !== file.mimetype.startsWith('video/')) {
       unlinkTempUpload(file.path);
       res.status(400).json({ error: 'Invalid filename. Use only alphanumeric characters, spaces, hyphens, underscores, and valid image/video extensions.' });
       return;
@@ -1058,13 +904,21 @@ router.post("/:album/upload", requireManager, (req: Request, res: Response, next
     const photosDir = req.app.get("photosDir");
     const albumPath = path.join(photosDir, sanitizedAlbum);
     
-    if (!fs.existsSync(albumPath)) {
+    if (!getAlbumState(sanitizedAlbum) ||
+        !fs.lstatSync(albumPath, { throwIfNoEntry: false })?.isDirectory()) {
       unlinkTempUpload(file.path);
       res.status(404).json({ error: 'Album not found' });
       return;
     }
 
-    const isVideo = isVideoFile(preferredFilename);
+    assertMediaPaths({
+      photosDir,
+      optimizedDir: req.app.get('optimizedDir'),
+      videoDir: req.app.get('videoDir'),
+      album: sanitizedAlbum,
+      filename: preferredFilename,
+    });
+    const isVideo = isVideoFilename(preferredFilename);
     const mediaType = isVideo ? 'video' : 'photo';
     const stagingDir = path.join(
       albumPath,
@@ -1087,17 +941,8 @@ router.post("/:album/upload", requireManager, (req: Request, res: Response, next
           fs.constants.COPYFILE_EXCL
         );
       } else {
-        // For images, use sharp to auto-rotate based on EXIF orientation.
-        const sharpTimeout = new Promise((_, reject) => 
-          setTimeout(() => reject(new Error('Sharp processing timeout')), 120000) // 2 minute timeout
-        );
-        
-        await Promise.race([
-          sharp(file.path)
-            .rotate() // Auto-rotate based on EXIF
-            .toFile(stagingPath),
-          sharpTimeout
-        ]);
+        // Abort the actual operation on timeout, not just its JS wrapper.
+        await sharp(file.path).timeout({ seconds: 120 }).rotate().toFile(stagingPath);
       }
 
       publishedUpload = await publishUploadWithoutOverwrite(
@@ -1108,53 +953,74 @@ router.post("/:album/upload", requireManager, (req: Request, res: Response, next
     } catch (err: any) {
       const action = isVideo ? 'move video' : 'process';
       error(`[Upload] Failed to ${action} ${file.originalname}:`, err.message);
+      res.status(500).json({ error: 'Failed to save upload' });
+      return;
+    } finally {
       unlinkTempUpload(stagingPath);
       try {
         fs.rmdirSync(stagingDir);
       } catch {
-        // Ignore cleanup errors
+        // Directory may already be gone.
       }
       unlinkTempUpload(file.path);
-      const mediaLabel = isVideo ? 'video' : 'file';
-      res.status(500).json({ error: `Failed to save ${mediaLabel}: ${err.message}` });
-      return;
     }
-
-    unlinkTempUpload(stagingPath);
-    try {
-      fs.rmdirSync(stagingDir);
-    } catch {
-      // Ignore cleanup errors
-    }
-    unlinkTempUpload(file.path);
 
     const { filename: sanitizedFilename, destPath } = publishedUpload;
 
     // Track photo upload for large batch detection (photos only, not videos)
     if (!isVideo) {
-      const userName = (req.session as any)?.user?.name || 'Unknown User';
+      const userName = (req.user as any).name || (req.user as any).email;
       trackPhotoUpload(sanitizedAlbum, userName).catch(err => {
         error('[AlbumManagement] Failed to track photo upload:', err);
       });
     }
 
-    // Send success response immediately (don't keep connection open)
-    res.json({ success: true, filename: sanitizedFilename, mediaType });
-
     const projectRoot = path.resolve(__dirname, '../../../');
-    const jobId = `${sanitizedAlbum}/${sanitizedFilename}`;
+    const jobId = `${sanitizedAlbum}/${sanitizedFilename}:${crypto.randomUUID()}`;
+    const publishedFile = fs.statSync(destPath);
+    const assertOriginalUnchanged = () => {
+      // A queued job must not recreate metadata after deletion, rename or replacement.
+      const current = fs.lstatSync(destPath, { throwIfNoEntry: false });
+      if (!current || current.ino !== publishedFile.ino || current.dev !== publishedFile.dev) {
+        throw new Error('Original file changed while processing');
+      }
+    };
+    const saveProcessedMedia = () => {
+      assertOriginalUnchanged();
+      if (!getImageMetadata(sanitizedAlbum, sanitizedFilename)) {
+        saveImageMetadata(sanitizedAlbum, sanitizedFilename, null, null, mediaType);
+      }
+      invalidateAlbumCache(sanitizedAlbum);
+    };
+    const appRoot = req.app.get('appRoot');
+    const refreshAfterUpload = async () => {
+      try {
+        await generateStaticJSONFiles(appRoot);
+        if (getAlbumState(sanitizedAlbum)?.show_on_homepage) {
+          await generateHomepageHTML(appRoot);
+        }
+      } catch (err) {
+        error('[AlbumManagement] Failed to refresh gallery after upload:', err);
+      }
+    };
+    res.json({ success: true, filename: sanitizedFilename, mediaType, jobId });
 
     if (isVideo) {
+      broadcastOptimizationUpdate(jobId, {
+        album: sanitizedAlbum,
+        filename: sanitizedFilename,
+        progress: 0,
+        state: 'queued',
+      });
       // Process video: rotation, HLS encoding, thumbnails
-      (async () => {
+      void queueVideoUpload(async () => {
         try {
-          const dataDir = process.env.DATA_DIR || path.join(projectRoot, 'data');
-          
+          assertOriginalUnchanged();
           await processVideo(
             destPath,
             sanitizedAlbum,
             sanitizedFilename,
-            dataDir,
+            DATA_DIR,
             (update: VideoProcessingProgress) => {
               broadcastOptimizationUpdate(jobId, {
                 album: sanitizedAlbum,
@@ -1167,7 +1033,7 @@ router.post("/:album/upload", requireManager, (req: Request, res: Response, next
           );
 
           // Add video to database
-          saveImageMetadata(sanitizedAlbum, sanitizedFilename, null, null, 'video');
+          saveProcessedMedia();
 
           broadcastOptimizationUpdate(jobId, {
             album: sanitizedAlbum,
@@ -1176,22 +1042,7 @@ router.post("/:album/upload", requireManager, (req: Request, res: Response, next
             state: 'complete'
           });
 
-          // Regenerate static JSON
-          try {
-            info(`[AlbumManagement] Video uploaded to album "${sanitizedAlbum}" - regenerating static JSON`);
-            const appRoot = req.app.get('appRoot');
-            generateStaticJSONFiles(appRoot);
-            invalidateAlbumCache();
-            
-            // Check if this album is on homepage and regenerate homepage HTML if needed
-            const albumState = getAlbumState(sanitizedAlbum);
-            if (albumState?.show_on_homepage) {
-              info(`[AlbumManagement] Video uploaded to homepage album - regenerating homepage HTML`);
-              generateHomepageHTML(appRoot);
-            }
-          } catch (err) {
-            error('[AlbumManagement] Failed to regenerate static JSON after video upload:', err);
-          }
+          await refreshAfterUpload();
         } catch (err: any) {
           error('[AlbumManagement] Video processing failed:', err);
           broadcastOptimizationUpdate(jobId, {
@@ -1199,12 +1050,12 @@ router.post("/:album/upload", requireManager, (req: Request, res: Response, next
             filename: sanitizedFilename,
             progress: 0,
             state: 'error',
-            error: err.message || 'Video processing failed'
+            error: 'Video processing failed'
           });
         }
-      })();
+      });
     } else {
-      // Queue image optimization job (will process sequentially)
+      // Queue the image optimization job.
       const scriptPath = path.join(projectRoot, 'scripts', 'optimize_new_image.js');
 
       if (fs.existsSync(scriptPath)) {
@@ -1225,20 +1076,12 @@ router.post("/:album/upload", requireManager, (req: Request, res: Response, next
           },
           // onComplete callback
           async () => {
-            // Add image to database (with null title initially)
-            saveImageMetadata(sanitizedAlbum, sanitizedFilename, null, null, 'photo');
-            
-            broadcastOptimizationUpdate(jobId, {
-              album: sanitizedAlbum,
-              filename: sanitizedFilename,
-              progress: 100,
-              state: 'complete'
-            });
-            
+            saveProcessedMedia();
+            let title: string | undefined;
+            let titleError: string | undefined;
             // Check if auto-generate AI titles is enabled (only for photos)
             try {
-              const dataDir = process.env.DATA_DIR || path.join(projectRoot, 'data');
-              const configPath = path.join(dataDir, 'config.json');
+              const configPath = path.join(DATA_DIR, 'config.json');
               const configData = fs.readFileSync(configPath, 'utf8');
               const config = JSON.parse(configData);
               
@@ -1250,35 +1093,31 @@ router.post("/:album/upload", requireManager, (req: Request, res: Response, next
                   state: 'generating-title'
                 });
                 
-                await generateAITitleForImageAsync(
+                title = await generateAITitleForImageAsync(
                   config.openai.apiKey,
                   sanitizedAlbum,
                   sanitizedFilename,
-                  projectRoot,
-                  jobId,
                   language
                 );
               }
             } catch (err) {
-              error('[AlbumManagement] Failed with AI title generation:', err);
+              titleError = 'AI title generation failed';
+              warn('[AlbumManagement] AI title generation failed');
             }
-            
-            // Regenerate static JSON
-            try {
-              info(`[AlbumManagement] Photo uploaded to album "${sanitizedAlbum}" - regenerating static JSON`);
-              const appRoot = req.app.get('appRoot');
-              generateStaticJSONFiles(appRoot);
-              invalidateAlbumCache();
-              
-              // Check if this album is on homepage and regenerate homepage HTML if needed
-              const albumState = getAlbumState(sanitizedAlbum);
-              if (albumState?.show_on_homepage) {
-                info(`[AlbumManagement] Photo uploaded to homepage album - regenerating homepage HTML`);
-                generateHomepageHTML(appRoot);
-              }
-            } catch (err) {
-              error('[AlbumManagement] Failed to regenerate static JSON after photo upload:', err);
+
+            broadcastOptimizationUpdate(jobId, {
+              album: sanitizedAlbum,
+              filename: sanitizedFilename,
+              progress: 100,
+              state: 'complete',
+              title,
+              error: titleError,
+            });
+            if (title) {
+              invalidateAlbumCache(sanitizedAlbum);
             }
+
+            await refreshAfterUpload();
           },
           // onError callback
           (error: string) => {
@@ -1305,20 +1144,17 @@ router.post("/:album/upload", requireManager, (req: Request, res: Response, next
     // Drop multer temp file on any unexpected failure path
     unlinkTempUpload(req.file?.path);
     error('[AlbumManagement] Failed to upload file:', err);
-    res.status(500).json({ error: 'Failed to upload file' });
+    if (!res.headersSent) res.status(500).json({ error: 'Failed to upload file' });
   }
 });
 
-/**
- * Rename an album (updates database and moves directories)
- */
 /**
  * Toggle album published state
  */
 router.patch("/:album/publish", requireManager, async (req: Request, res: Response): Promise<void> => {
   try {
     const { album } = req.params;
-    const { published } = req.body;
+    const { published } = req.body ?? {};
     
     const sanitizedAlbum = sanitizeName(album);
     if (!sanitizedAlbum) {
@@ -1334,11 +1170,15 @@ router.patch("/:album/publish", requireManager, async (req: Request, res: Respon
     const photosDir = req.app.get("photosDir");
     const albumPath = path.join(photosDir, sanitizedAlbum);
     
-    if (!fs.existsSync(albumPath)) {
+    if (!fs.lstatSync(albumPath, { throwIfNoEntry: false })?.isDirectory()) {
       res.status(404).json({ error: 'Album not found' });
       return;
     }
 
+    if (published && isInPrivateFolder(sanitizedAlbum)) {
+      res.status(409).json({ error: 'Publish the containing folder first' });
+      return;
+    }
     // Update or create album state
     saveAlbum(sanitizedAlbum, published);
     info(`[AlbumManagement] Set album "${sanitizedAlbum}" published state to: ${published}`);
@@ -1350,7 +1190,7 @@ router.patch("/:album/publish", requireManager, async (req: Request, res: Respon
       res.status(500).json({ error: 'Failed to save album state' });
       return;
     }
-    info(`[AlbumManagement] Verified album state in DB: published=${albumState.published}`);
+    await regenerateAlbumVisibilityAssets(req.app.get('appRoot'), 'Publish');
 
     // Send push notification to all admins
     const userName = (req.user as any).name || (req.user as any).email;
@@ -1378,24 +1218,6 @@ router.patch("/:album/publish", requireManager, async (req: Request, res: Respon
       ).catch(err => error('[AlbumManagement] Failed to send album unpublish notification:', err));
     }
 
-    // Regenerate static JSON files
-    info(`[Publish] Regenerating static JSON files...`);
-    const appRoot = req.app.get('appRoot');
-    const result = await generateStaticJSONFiles(appRoot);
-    if (result.success) {
-      info(`[Publish] Static JSON regenerated (${result.albumCount} albums)`);
-    } else {
-      error(`[Publish] Failed to regenerate static JSON:`, result.error);
-    }
-
-    // Regenerate pre-rendered homepage HTML
-    const htmlResult = await generateHomepageHTML(appRoot);
-    if (htmlResult.success) {
-      info(`[Publish] Homepage HTML regenerated`);
-    } else {
-      error(`[Publish] Failed to regenerate homepage HTML:`, htmlResult.error);
-    }
-
     res.json({ 
       success: true, 
       album: sanitizedAlbum,
@@ -1413,7 +1235,7 @@ router.patch("/:album/publish", requireManager, async (req: Request, res: Respon
 router.patch("/:album/visibility", requireManager, async (req: Request, res: Response): Promise<void> => {
   try {
     const { album } = req.params;
-    const { published, showOnHomepage, downloadsEnabled } = req.body;
+    const { published, showOnHomepage, downloadsEnabled } = req.body ?? {};
 
     const sanitizedAlbum = sanitizeName(album);
     if (!sanitizedAlbum) {
@@ -1439,8 +1261,13 @@ router.patch("/:album/visibility", requireManager, async (req: Request, res: Res
     const photosDir = req.app.get("photosDir");
     const albumPath = path.join(photosDir, sanitizedAlbum);
 
-    if (!fs.existsSync(albumPath)) {
+    if (!fs.lstatSync(albumPath, { throwIfNoEntry: false })?.isDirectory()) {
       res.status(404).json({ error: 'Album not found' });
+      return;
+    }
+
+    if (published && isInPrivateFolder(sanitizedAlbum)) {
+      res.status(409).json({ error: 'Publish the containing folder first' });
       return;
     }
 
@@ -1479,6 +1306,10 @@ router.patch("/:album/visibility", requireManager, async (req: Request, res: Res
     );
 
     const userName = (req.user as any).name || (req.user as any).email;
+
+    if (changed) {
+      await regenerateAlbumVisibilityAssets(req.app.get('appRoot'), 'Visibility');
+    }
 
     if (albumState.published !== published) {
       if (published) {
@@ -1523,11 +1354,6 @@ router.patch("/:album/visibility", requireManager, async (req: Request, res: Res
       ).catch(err => error('[AlbumManagement] Failed to send homepage update notification:', err));
     }
 
-    if (changed) {
-      const appRoot = req.app.get('appRoot');
-      await regenerateAlbumVisibilityAssets(appRoot, 'Visibility');
-    }
-
     res.json({
       success: true,
       album: sanitizedAlbum,
@@ -1547,7 +1373,7 @@ router.patch("/:album/visibility", requireManager, async (req: Request, res: Res
 router.patch("/:album/show-on-homepage", requireManager, async (req: Request, res: Response): Promise<void> => {
   try {
     const { album } = req.params;
-    const { showOnHomepage } = req.body;
+    const { showOnHomepage } = req.body ?? {};
     
     const sanitizedAlbum = sanitizeName(album);
     if (!sanitizedAlbum) {
@@ -1563,7 +1389,7 @@ router.patch("/:album/show-on-homepage", requireManager, async (req: Request, re
     const photosDir = req.app.get("photosDir");
     const albumPath = path.join(photosDir, sanitizedAlbum);
     
-    if (!fs.existsSync(albumPath)) {
+    if (!fs.lstatSync(albumPath, { throwIfNoEntry: false })?.isDirectory()) {
       res.status(404).json({ error: 'Album not found' });
       return;
     }
@@ -1588,7 +1414,7 @@ router.patch("/:album/show-on-homepage", requireManager, async (req: Request, re
       return;
     }
     
-    info(`[AlbumManagement] Set album "${sanitizedAlbum}" show_on_homepage state to: ${showOnHomepage}`);
+    await regenerateAlbumVisibilityAssets(req.app.get('appRoot'), 'Homepage');
 
     // Send push notification to all admins
     const userName = (req.user as any).name || (req.user as any).email;
@@ -1607,24 +1433,6 @@ router.patch("/:album/show-on-homepage", requireManager, async (req: Request, re
       }
     ).catch(err => error('[AlbumManagement] Failed to send homepage update notification:', err));
 
-    // Regenerate static JSON files (specifically homepage.json)
-    info(`[Homepage] Regenerating static JSON files...`);
-    const appRoot = req.app.get('appRoot');
-    const result = await generateStaticJSONFiles(appRoot);
-    if (result.success) {
-      info(`[Homepage] Static JSON regenerated (${result.albumCount} albums)`);
-    } else {
-      error(`[Homepage] Failed to regenerate static JSON:`, result.error);
-    }
-
-    // Regenerate pre-rendered homepage HTML
-    const htmlResult = await generateHomepageHTML(appRoot);
-    if (htmlResult.success) {
-      info(`[Homepage] Homepage HTML regenerated`);
-    } else {
-      error(`[Homepage] Failed to regenerate homepage HTML:`, htmlResult.error);
-    }
-
     res.json({ 
       success: true, 
       album: sanitizedAlbum,
@@ -1637,7 +1445,7 @@ router.patch("/:album/show-on-homepage", requireManager, async (req: Request, re
 });
 
 /**
- * Trigger optimization for all albums
+ * Trigger optimization for a single album
  */
 router.post("/:album/optimize", requireAdmin, async (req: Request, res: Response): Promise<void> => {
   try {
@@ -1649,7 +1457,6 @@ router.post("/:album/optimize", requireAdmin, async (req: Request, res: Response
       return;
     }
 
-    // Get project root (two levels up from backend/src)
     const projectRoot = path.resolve(__dirname, '../../../');
     const scriptPath = path.join(projectRoot, 'scripts', 'optimize_all_images.js');
 
@@ -1663,7 +1470,14 @@ router.post("/:album/optimize", requireAdmin, async (req: Request, res: Response
     const photosDir = req.app.get("photosDir");
     const albumPath = path.join(photosDir, sanitizedAlbum);
     
-    execFile('node', [scriptPath, albumPath], (err, stdout, stderr) => {
+    if (!fs.lstatSync(albumPath, { throwIfNoEntry: false })?.isDirectory()) {
+      res.status(404).json({ error: 'Album not found' });
+      return;
+    }
+    execFile(process.execPath, [scriptPath, '--album', sanitizedAlbum], {
+      cwd: projectRoot,
+      env: { ...process.env, DATA_DIR },
+    }, (err) => {
       if (err) {
         error('[AlbumManagement] Optimization error:', err);
       } else {
@@ -1687,7 +1501,7 @@ router.post("/:album/optimize", requireAdmin, async (req: Request, res: Response
 router.post("/:album/photo-order", requireManager, async (req: Request, res: Response): Promise<void> => {
   try {
     const { album } = req.params;
-    const { photoOrder } = req.body;
+    const { photoOrder, prepend = false } = req.body ?? {};
     
     const sanitizedAlbum = sanitizeName(album);
     if (!sanitizedAlbum) {
@@ -1696,31 +1510,32 @@ router.post("/:album/photo-order", requireManager, async (req: Request, res: Res
     }
 
     // Validate photoOrder array
-    if (!Array.isArray(photoOrder)) {
+    if (!Array.isArray(photoOrder) || typeof prepend !== 'boolean') {
       res.status(400).json({ error: 'photoOrder must be an array' });
       return;
     }
 
-    // Validate photo filenames - DON'T sanitize, use exact names from database
-    const imageOrders = photoOrder.map((item, index) => {
-      const filename = item.filename;
-      
-      // Basic security validation only
-      if (!filename || filename.includes('..') || filename.includes('/') || filename.includes('\\')) {
-        throw new Error(`Invalid photo filename: ${filename}`);
+    // Use exact disk names. Reject malformed entries before updating anything.
+    if (photoOrder.some(item => !isMediaFilename(item?.filename))) {
+      res.status(400).json({ error: 'Invalid photo filename' });
+      return;
+    }
+    const filenames: string[] = photoOrder.map(item => item.filename);
+    if (prepend) {
+      // Upload batches finish out of order. Pin just this batch without
+      // dropping items uploaded concurrently by another manager.
+      const selected = new Set(filenames);
+      for (const { filename } of getImagesInAlbum(sanitizedAlbum)) {
+        if (!selected.has(filename)) filenames.push(filename);
       }
-      
-      return {
-        filename: filename,  // Use EXACT filename, no modifications
-        sort_order: index
-      };
-    });
+    }
+    const imageOrders = filenames.map((filename, sort_order) => ({ filename, sort_order }));
 
     // Update the sort order in the database
     const success = updateImageSortOrder(sanitizedAlbum, imageOrders);
     
     if (!success) {
-      res.status(500).json({ error: 'Failed to update photo order' });
+      res.status(409).json({ error: 'Failed to update photo order' });
       return;
     }
 
@@ -1729,7 +1544,7 @@ router.post("/:album/photo-order", requireManager, async (req: Request, res: Res
     
     // Regenerate static JSON files
     const appRoot = req.app.get('appRoot');
-    generateStaticJSONFiles(appRoot);
+    await generateStaticJSONFiles(appRoot);
     
     info(`[AlbumManagement] Updated photo order for album: ${sanitizedAlbum} (${imageOrders.length} photos)`);
 
@@ -1745,7 +1560,7 @@ router.post("/:album/photo-order", requireManager, async (req: Request, res: Res
  */
 router.put('/sort-order', requireManager, async (req: Request, res: Response): Promise<void> => {
   try {
-    const { albumOrders } = req.body;
+    const { albumOrders } = req.body ?? {};
     
     if (!Array.isArray(albumOrders)) {
       res.status(400).json({ error: 'Invalid album orders data' });
@@ -1754,7 +1569,7 @@ router.put('/sort-order', requireManager, async (req: Request, res: Response): P
     
     // Validate each entry has name and sort_order
     for (const entry of albumOrders) {
-      if (typeof entry.name !== 'string' || typeof entry.sort_order !== 'number') {
+      if (typeof entry?.name !== 'string' || !Number.isSafeInteger(entry.sort_order) || entry.sort_order < 0) {
         res.status(400).json({ error: 'Each album must have name and sort_order' });
         return;
       }
@@ -1767,11 +1582,11 @@ router.put('/sort-order', requireManager, async (req: Request, res: Response): P
       
       // Regenerate static JSON files
       const appRoot = req.app.get('appRoot');
-      generateStaticJSONFiles(appRoot);
+      await generateStaticJSONFiles(appRoot);
       
       res.json({ success: true });
     } else {
-      res.status(500).json({ error: 'Failed to update album order' });
+      res.status(409).json({ error: 'Failed to update album order' });
     }
   } catch (err) {
     error('[AlbumManagement] Failed to update album order:', err);
@@ -1785,77 +1600,37 @@ router.put('/sort-order', requireManager, async (req: Request, res: Response): P
 router.put('/:albumName/move', requireManager, async (req: Request, res: Response): Promise<void> => {
   try {
     const { albumName } = req.params;
-    const { folderName, published } = req.body;
-    
-    if (!albumName) {
-      res.status(400).json({ error: 'Album name is required' });
+    const { folderName, folder_id, published, expectedPublished } = req.body ?? {};
+    if ((folderName === undefined) === (folder_id === undefined) ||
+        (folderName != null && typeof folderName !== 'string') ||
+        (folder_id != null && !Number.isSafeInteger(folder_id)) ||
+        (published !== undefined && typeof published !== 'boolean') ||
+        (expectedPublished !== undefined && typeof expectedPublished !== 'boolean')) {
+      res.status(400).json({ error: 'Invalid move destination' });
       return;
     }
-    
-    // Get the album's current state to track which folder it's being moved FROM
-    const albumState = getAlbumState(albumName);
-    if (!albumState) {
+
+    const album = getAlbumState(albumName);
+    if (!album) {
       res.status(404).json({ error: 'Album not found' });
       return;
     }
-    
-    const oldFolderId = (albumState as any).folder_id;
-    
-    // Get folder ID and published state if folderName is provided
-    let folderId: number | null = null;
-    let folderPublishedState: boolean | null = null;
-    
-    if (folderName) {
-      const db = getDatabase();
-      const folder = db.prepare('SELECT id, published FROM album_folders WHERE name = ?').get(folderName) as { id: number; published: number } | undefined;
-      if (!folder) {
-        res.status(404).json({ error: 'Folder not found' });
-        return;
-      }
-      folderId = folder.id;
-      folderPublishedState = folder.published === 1;
-    }
-    
-    // Move album to folder (or remove from folder if folderId is null)
-    const success = setAlbumFolder(albumName, folderId);
-    
-    if (!success) {
-      res.status(500).json({ error: 'Failed to move album' });
+
+    const target = folder_id != null
+      ? getAllFolders().find(folder => folder.id === folder_id)
+      : folderName != null ? getFolderState(folderName) : null;
+    if (target === undefined) {
+      res.status(404).json({ error: 'Folder not found' });
       return;
     }
-    
-    // Sync published state with folder
-    if (folderId !== null && folderPublishedState !== null) {
-      // Moving into a folder - sync album's published state with folder's published state
-      setAlbumPublished(albumName, folderPublishedState);
-      info(`Set album "${albumName}" published state to ${folderPublishedState} (synced with folder)`);
-    } else if (typeof published === 'boolean') {
-      // Moving to uncategorized - use provided published state
-      setAlbumPublished(albumName, published);
+    if (target && expectedPublished !== undefined && expectedPublished !== target.published) {
+      res.status(409).json({ error: 'Folder visibility changed. Refresh before moving the album.' });
+      return;
     }
-    // If moving to uncategorized and no published state provided, keep current state
-    
-    info(`Moved album "${albumName}" to folder ${folderName || 'none'}`);
-    
-    // If the album was moved OUT of a folder, check if that old folder is now empty
-    // If so, automatically unpublish it
-    if (oldFolderId !== null && oldFolderId !== folderId) {
-      const albumsInOldFolder = getAlbumsInFolder(oldFolderId);
-      if (albumsInOldFolder.length === 0) {
-        // Get the old folder's name to unpublish it
-        const db = getDatabase();
-        const oldFolder = db.prepare('SELECT name FROM album_folders WHERE id = ?').get(oldFolderId) as { name: string } | undefined;
-        if (oldFolder) {
-          setFolderPublished(oldFolder.name, false);
-          info(`Auto-unpublished empty folder: ${oldFolder.name}`);
-        }
-      }
-    }
-    
-    // Regenerate static JSON files
-    const appRoot = req.app.get('appRoot');
-    generateStaticJSONFiles(appRoot);
-    
+
+    moveAlbumToFolder(album, target, target?.published ?? published ?? album.published);
+    await regenerateAlbumVisibilityAssets(req.app.get('appRoot'), 'MoveAlbum');
+
     res.json({ success: true });
   } catch (err) {
     error('[AlbumManagement] Failed to move album:', err);
@@ -1864,294 +1639,100 @@ router.put('/:albumName/move', requireManager, async (req: Request, res: Respons
 });
 
 /**
- * POST /api/albums/:albumName/video/:filename/upload-thumbnail
- * Upload a custom thumbnail image for a video
+ * Both thumbnail routes operate on an existing video. Render to temporary
+ * siblings so a failed decode or out-of-range seek leaves both previews intact.
  */
-router.post('/:albumName/video/:filename/upload-thumbnail', requireManager, upload.single('thumbnail'), async (req: Request, res: Response): Promise<void> => {
+async function setVideoThumbnail(req: Request, res: Response, custom: boolean): Promise<void> {
+  const staged: Array<{ temp: string; output: string }> = [];
   try {
-    const { albumName, filename } = req.params;
-    
-    if (!albumName || !filename) {
-      // Multer may already have written the file to os.tmpdir()
-      unlinkTempUpload(req.file?.path);
-      res.status(400).json({ error: 'Album name and filename are required' });
-      return;
-    }
-    
-    // Check if file was uploaded
-    if (!req.file) {
-      res.status(400).json({ error: 'No thumbnail file uploaded' });
+    const album = sanitizeName(req.params.albumName);
+    const { filename } = req.params;
+    if (!album || !isMediaFilename(filename) || !isVideoFilename(filename)) {
+      res.status(400).json({ error: 'Invalid album or video name' });
       return;
     }
 
-    // Validate inputs to prevent directory traversal (mirror update-thumbnail)
-    const sanitizedAlbumName = sanitizeName(albumName);
-    if (!sanitizedAlbumName) {
-      unlinkTempUpload(req.file.path);
-      res.status(400).json({ error: 'Invalid album name' });
+    const photosDir: string = req.app.get('photosDir');
+    const optimizedDir: string = req.app.get('optimizedDir');
+    const videoDir: string = req.app.get('videoDir');
+    const paths = { photosDir, optimizedDir, videoDir, album, filename };
+    assertMediaPaths(paths);
+    const original = path.join(photosDir, album, filename);
+    const source = fs.lstatSync(original, { throwIfNoEntry: false });
+    if (!source?.isFile()) {
+      res.status(404).json({ error: 'Video not found' });
+      return;
+    }
+    if (hasPosterCollision(path.dirname(original), filename)) {
+      res.status(409).json({ error: 'Another file shares this video poster' });
       return;
     }
 
-    // Basic security check for filename - no transformation (exact disk name)
-    if (filename.includes('..') || filename.includes('/') || filename.includes('\\')) {
-      unlinkTempUpload(req.file.path);
-      res.status(400).json({ error: 'Invalid filename' });
-      return;
-    }
-    const sanitizedFilename = filename;
-    
-    const appRoot = req.app.get('appRoot');
-    const dataDir = process.env.DATA_DIR || path.join(appRoot, 'data');
-    const optimizedDir = path.resolve(path.join(dataDir, 'optimized'));
-    const jpgName = sanitizedFilename.replace(/\.[^.]+$/, '.jpg');
-
-    const thumbnailPath = path.resolve(optimizedDir, 'thumbnail', sanitizedAlbumName, jpgName);
-    const modalPath = path.resolve(optimizedDir, 'modal', sanitizedAlbumName, jpgName);
-
-    // Reject if resolved paths escape optimizedDir
-    for (const resolved of [thumbnailPath, modalPath]) {
-      const relative = path.relative(optimizedDir, resolved);
-      if (relative.startsWith('..') || path.isAbsolute(relative)) {
-        unlinkTempUpload(req.file.path);
-        res.status(400).json({ error: 'Invalid path' });
+    let input: string | Buffer;
+    let timeString: string | undefined;
+    if (custom) {
+      if (!req.file?.mimetype.startsWith('image/')) {
+        res.status(400).json({ error: 'A thumbnail image is required' });
         return;
       }
-    }
-
-    // Ensure output directories exist (same as update-thumbnail)
-    const thumbnailDir = path.dirname(thumbnailPath);
-    const modalDir = path.dirname(modalPath);
-    if (!fs.existsSync(thumbnailDir)) {
-      fs.mkdirSync(thumbnailDir, { recursive: true });
-    }
-    if (!fs.existsSync(modalDir)) {
-      fs.mkdirSync(modalDir, { recursive: true });
-    }
-    
-    // Generate thumbnail (512px)
-    await sharp(req.file.path)
-      .resize(512, 512, { 
-        fit: 'inside',
-        withoutEnlargement: true 
-      })
-      .jpeg({ quality: 80 })
-      .toFile(thumbnailPath);
-    
-    // Generate modal preview (2048px)
-    await sharp(req.file.path)
-      .resize(2048, 2048, { 
-        fit: 'inside',
-        withoutEnlargement: true 
-      })
-      .jpeg({ quality: 90 })
-      .toFile(modalPath);
-    
-    // Clean up temporary file
-    unlinkTempUpload(req.file.path);
-    
-    info(`[VideoThumbnail] Uploaded custom thumbnail for ${sanitizedAlbumName}/${sanitizedFilename}`);
-    
-    // Regenerate static JSON to reflect thumbnail update
-    try {
-      info(`[VideoThumbnail] Regenerating static JSON after thumbnail upload`);
-      generateStaticJSONFiles(appRoot);
-      invalidateAlbumCache(sanitizedAlbumName);
-    } catch (err) {
-      error('[VideoThumbnail] Failed to regenerate static JSON:', err);
-    }
-    
-    res.json({ 
-      success: true,
-      message: 'Custom thumbnail uploaded successfully'
-    });
-  } catch (err) {
-    // Always remove multer diskStorage temp on sharp/IO failure
-    unlinkTempUpload(req.file?.path);
-    error('[VideoThumbnail] Failed to upload custom thumbnail:', err);
-    res.status(500).json({ error: 'Failed to upload custom thumbnail' });
-  }
-});
-
-/**
- * POST /api/albums/:albumName/video/:filename/update-thumbnail
- * Update video thumbnail by extracting a frame at a specific timestamp
- */
-router.post('/:albumName/video/:filename/update-thumbnail', requireManager, async (req: Request, res: Response): Promise<void> => {
-  try {
-    const { albumName, filename } = req.params;
-    const { timestamp } = req.body; // timestamp in seconds
-    
-    info(`[VideoThumbnail] Request received - album: "${albumName}", filename: "${filename}", timestamp: ${timestamp}`);
-    
-    if (!albumName || !filename) {
-      res.status(400).json({ error: 'Album name and filename are required' });
-      return;
-    }
-    
-    // Validate inputs to prevent shell injection and directory traversal
-    // DON'T transform the names - use exact names from database
-    const sanitizedAlbumName = sanitizeName(albumName);
-    
-    if (!sanitizedAlbumName) {
-      res.status(400).json({ error: 'Invalid album name' });
-      return;
-    }
-    
-    // Basic security check for filename - no transformation
-    if (!filename || filename.includes('..') || filename.includes('/') || filename.includes('\\')) {
-      res.status(400).json({ error: 'Invalid filename' });
-      return;
-    }
-    
-    const sanitizedFilename = filename; // Use exact filename, no transformation
-    
-    if (typeof timestamp !== 'number' || timestamp < 0) {
-      res.status(400).json({ error: 'Valid timestamp is required' });
-      return;
-    }
-    
-    const appRoot = req.app.get('appRoot');
-    const dataDir = process.env.DATA_DIR || path.join(appRoot, 'data');
-    const videoDir = path.join(dataDir, 'video', sanitizedAlbumName, sanitizedFilename);
-    const optimizedDir = path.join(dataDir, 'optimized');
-    const rotatedVideoPath = path.join(videoDir, 'original.mp4');
-    
-    info(`[VideoThumbnail] Looking for rotated video at: ${rotatedVideoPath}`);
-    
-    // Check if rotated video exists
-    if (!fs.existsSync(rotatedVideoPath)) {
-      // Log what files DO exist in the directory
-      const parentDir = path.join(dataDir, 'video', sanitizedAlbumName);
-      info(`[VideoThumbnail] Rotated video not found. Checking parent dir: ${parentDir}`);
-      try {
-        if (fs.existsSync(parentDir)) {
-          const files = fs.readdirSync(parentDir);
-          info(`[VideoThumbnail] Files in parent directory: ${JSON.stringify(files)}`);
-        } else {
-          info(`[VideoThumbnail] Parent directory does not exist`);
-        }
-      } catch (err) {
-        error(`[VideoThumbnail] Error checking directory:`, err);
+      input = req.file.path;
+    } else {
+      const timestamp: unknown = req.body?.timestamp;
+      if (typeof timestamp !== 'number' || !Number.isFinite(timestamp) || timestamp < 0) {
+        res.status(400).json({ error: 'Valid timestamp is required' });
+        return;
       }
-      res.status(404).json({ error: 'Video not found or not yet processed', path: rotatedVideoPath });
+      const videoPath = path.join(videoDir, album, filename);
+      const rotated = path.join(videoPath, 'original.mp4');
+      if (!fs.lstatSync(videoPath, { throwIfNoEntry: false })?.isDirectory() ||
+          !fs.lstatSync(rotated, { throwIfNoEntry: false })?.isFile()) {
+        res.status(404).json({ error: 'Video not found or not yet processed' });
+        return;
+      }
+
+      // Decode once at the selected sub-second timestamp. FFmpeg can exit
+      // successfully with no output if the seek is past the last frame.
+      timeString = timestamp.toFixed(3);
+      const frame = await execFileAsync('ffmpeg', [
+        '-nostdin', '-loglevel', 'error', '-ss', timeString, ...videoInputOptions, '-i', rotated,
+        '-frames:v', '1', '-vf', 'scale=2048:2048:force_original_aspect_ratio=decrease',
+        '-f', 'image2pipe', '-vcodec', 'mjpeg', '-pix_fmt', 'yuvj420p', '-threads', '1', '-q:v', '2', 'pipe:1',
+      ], { encoding: 'buffer', maxBuffer: 16 * 1024 * 1024, timeout: 60000 });
+      if (!frame.stdout.length) {
+        res.status(400).json({ error: 'No video frame at this timestamp' });
+        return;
+      }
+      input = frame.stdout;
+    }
+
+    for (const [variant, size, quality] of [['thumbnail', 512, 80], ['modal', 2048, 90]] as const) {
+      const dir = path.join(optimizedDir, variant, album);
+      fs.mkdirSync(dir, { recursive: true });
+      const temp = path.join(dir, `.thumbnail-${crypto.randomUUID()}.jpg`);
+      staged.push({ temp, output: path.join(dir, videoPosterFilename(filename)) });
+      await sharp(input).rotate().resize(size, size, { fit: 'inside', withoutEnlargement: true })
+        .jpeg({ quality }).toFile(temp);
+    }
+    const current = fs.lstatSync(original, { throwIfNoEntry: false });
+    if (!current || current.ino !== source.ino || current.dev !== source.dev) {
+      res.status(409).json({ error: 'Video changed during thumbnail generation' });
       return;
     }
-    
-    // Format timestamp as HH:MM:SS
-    const hours = Math.floor(timestamp / 3600);
-    const minutes = Math.floor((timestamp % 3600) / 60);
-    const seconds = Math.floor(timestamp % 60);
-    const timeString = `${hours.toString().padStart(2, '0')}:${minutes.toString().padStart(2, '0')}:${seconds.toString().padStart(2, '0')}`;
-    
-    info(`[VideoThumbnail] ✓ Rotated video found! Extracting frame at ${timeString} for ${sanitizedAlbumName}/${sanitizedFilename}`);
-    
-    // Ensure output directories exist
-    const thumbnailDir = path.join(optimizedDir, 'thumbnail', sanitizedAlbumName);
-    const modalDir = path.join(optimizedDir, 'modal', sanitizedAlbumName);
-    
-    if (!fs.existsSync(thumbnailDir)) {
-      info(`[VideoThumbnail] Creating thumbnail directory: ${thumbnailDir}`);
-      fs.mkdirSync(thumbnailDir, { recursive: true });
-    }
-    if (!fs.existsSync(modalDir)) {
-      info(`[VideoThumbnail] Creating modal directory: ${modalDir}`);
-      fs.mkdirSync(modalDir, { recursive: true });
-    }
-    
-    // Extract thumbnail (512px for thumbnail view)
-    const thumbnailPath = path.join(optimizedDir, 'thumbnail', sanitizedAlbumName, sanitizedFilename.replace(/\.[^.]+$/, '.jpg'));
-    info(`[VideoThumbnail] Starting ffmpeg extraction - output: ${thumbnailPath}`);
-    info(`[VideoThumbnail] ffmpeg args: -ss ${timeString} -i ${rotatedVideoPath} -vframes 1 -vf scale=512:-2 -y ${thumbnailPath}`);
-    
-    await new Promise<void>((resolve, reject) => {
-      const args = [
-        '-ss', timeString, // Seek to timestamp
-        '-i', rotatedVideoPath,
-        '-vframes', '1', // Extract 1 frame
-        '-vf', 'scale=512:-2', // Scale to 512px width, maintain aspect ratio
-        '-y', // Overwrite existing file
-        thumbnailPath
-      ];
-      
-      const ffmpeg = spawn('ffmpeg', args);
-      let stderr = '';
-      
-      ffmpeg.stderr.on('data', (data) => {
-        stderr += data.toString();
-      });
-      
-      ffmpeg.on('close', (code) => {
-        if (code !== 0) {
-          error('[VideoThumbnail] Thumbnail extraction FAILED with code', code);
-          error('[VideoThumbnail] ffmpeg stderr:', stderr);
-          reject(new Error(`Thumbnail extraction failed: ${stderr}`));
-        } else {
-          info('[VideoThumbnail] ✓ Thumbnail extracted successfully (512px)');
-          resolve();
-        }
-      });
-      
-      ffmpeg.on('error', (err) => {
-        error('[VideoThumbnail] ffmpeg process error:', err);
-        reject(err);
-      });
-    });
-    
-    // Extract modal preview (2048px for modal view)
-    const modalPath = path.join(optimizedDir, 'modal', sanitizedAlbumName, sanitizedFilename.replace(/\.[^.]+$/, '.jpg'));
-    info(`[VideoThumbnail] Modal preview output path: ${modalPath}`);
-    await new Promise<void>((resolve, reject) => {
-      const args = [
-        '-ss', timeString,
-        '-i', rotatedVideoPath,
-        '-vframes', '1',
-        '-vf', 'scale=2048:-2',
-        '-y',
-        modalPath
-      ];
-      
-      const ffmpeg = spawn('ffmpeg', args);
-      let stderr = '';
-      
-      ffmpeg.stderr.on('data', (data) => {
-        stderr += data.toString();
-      });
-      
-      ffmpeg.on('close', (code) => {
-        if (code !== 0) {
-          error('[VideoThumbnail] Modal preview extraction failed:', stderr);
-          reject(new Error(`Modal preview extraction failed: ${stderr}`));
-        } else {
-          info('[VideoThumbnail] Modal preview extracted successfully');
-          resolve();
-        }
-      });
-      
-      ffmpeg.on('error', (err) => {
-        reject(err);
-      });
-    });
-    
-    info(`[VideoThumbnail] Updated thumbnails for ${sanitizedAlbumName}/${sanitizedFilename} at ${timeString}`);
-    
-    // Regenerate static JSON to reflect thumbnail update
-    try {
-      info(`[VideoThumbnail] Regenerating static JSON after thumbnail update`);
-      generateStaticJSONFiles(appRoot);
-      invalidateAlbumCache(sanitizedAlbumName);
-    } catch (err) {
-      error('[VideoThumbnail] Failed to regenerate static JSON:', err);
-    }
-    
-    res.json({ 
-      success: true,
-      message: 'Thumbnail updated successfully',
-      timestamp: timeString
-    });
+    for (const { temp, output } of staged) fs.renameSync(temp, output);
+    invalidateAlbumCache(album);
+    res.json({ success: true, message: 'Thumbnail updated successfully', timestamp: timeString });
   } catch (err) {
     error('[VideoThumbnail] Failed to update video thumbnail:', err);
     res.status(500).json({ error: 'Failed to update video thumbnail' });
+  } finally {
+    for (const { temp } of staged) unlinkTempUpload(temp);
+    unlinkTempUpload(req.file?.path);
   }
-});
+}
+
+router.post('/:albumName/video/:filename/upload-thumbnail', requireManager, upload.single('thumbnail'),
+  (req, res) => setVideoThumbnail(req, res, true));
+router.post('/:albumName/video/:filename/update-thumbnail', requireManager,
+  (req, res) => setVideoThumbnail(req, res, false));
 
 export default router;

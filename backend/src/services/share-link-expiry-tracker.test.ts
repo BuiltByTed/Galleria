@@ -45,12 +45,12 @@ mock.module('../database.js', {
 
 mock.module('../database-users.js', {
   namedExports: {
-    getAllUsers: () => {
+    getActiveAdminIds: () => {
       if (failureStage === 'lookup') {
         throw new Error('user lookup failed');
       }
 
-      return [{ id: 7, role: 'admin' }];
+      return [7];
     },
   },
 });
@@ -165,5 +165,37 @@ test('successful expiry notification marks the link notified', async () => {
   scheduleNewShareLinkExpiry(currentLink.id);
 
   await waitFor(() => notifiedLinkIds.length > 0, 'the notified database update');
+  assert.deepEqual(notifiedLinkIds, [currentLink.id]);
+});
+
+test('a scheduled timer rechecks the database and skips a link already notified elsewhere', async () => {
+  resetTestState();
+  currentLink = {
+    id: 400,
+    album: 'other-worker',
+    secret_key: 'secret',
+    created_at: new Date().toISOString(),
+    expires_at: new Date(Date.now() + 20).toISOString(),
+    notified: 0,
+  };
+  scheduleNewShareLinkExpiry(currentLink.id);
+  currentLink = { ...currentLink, notified: 1 };
+  await new Promise(resolve => setTimeout(resolve, 50));
+  assert.deepEqual(notifiedLinkIds, []);
+});
+
+test('concurrent scheduling of one expired link triggers only one delivery', async () => {
+  resetTestState();
+  currentLink = {
+    id: 500,
+    album: 'duplicate',
+    secret_key: 'secret',
+    created_at: new Date(Date.now() - 2_000).toISOString(),
+    expires_at: new Date(Date.now() - 1_000).toISOString(),
+    notified: 0,
+  };
+  scheduleNewShareLinkExpiry(currentLink.id);
+  scheduleNewShareLinkExpiry(currentLink.id);
+  await waitFor(() => notifiedLinkIds.length > 0, 'the notification');
   assert.deepEqual(notifiedLinkIds, [currentLink.id]);
 });

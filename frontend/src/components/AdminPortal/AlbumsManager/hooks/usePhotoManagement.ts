@@ -1,171 +1,131 @@
-/**
- * usePhotoManagement Hook
- * Manages photo loading, editing, deletion, and reordering
- */
-
-import { useState, useCallback } from 'react';
+import { useState, useCallback, useEffect, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { API_URL } from '../../../../config';
-import { DragEndEvent } from '@dnd-kit/core';
+import type { DragEndEvent, DragStartEvent } from '@dnd-kit/core';
 import { arrayMove } from '@dnd-kit/sortable';
-import { Photo, ConfirmModalConfig } from '../types';
+import type { Photo } from '../types';
 import { fetchWithRateLimitCheck } from '../../../../utils/fetchWrapper';
-import { 
-  trackPhotoDeleted, 
-  trackPhotoOrderSaved, 
-  trackPhotoShuffle, 
-  trackPhotoTitleEdited 
-} from '../../../../utils/analytics';
-import { warn } from '../../../../utils/logger';
-
+import { trackPhotoOrderSaved, trackPhotoShuffle, trackPhotoTitleEdited } from '../../../../utils/analytics';
 
 interface UsePhotoManagementProps {
   setMessage: (message: { type: 'success' | 'error'; text: string }) => void;
-  showConfirmation: (config: ConfirmModalConfig) => void;
 }
 
-export const usePhotoManagement = ({ setMessage, showConfirmation }: UsePhotoManagementProps) => {
+export const usePhotoManagement = ({ setMessage }: UsePhotoManagementProps) => {
   const { t } = useTranslation();
   const [selectedAlbum, setSelectedAlbum] = useState<string | null>(null);
   const [albumPhotos, setAlbumPhotos] = useState<Photo[]>([]);
   const [loadingPhotos, setLoadingPhotos] = useState(false);
   const [originalPhotoOrder, setOriginalPhotoOrder] = useState<Photo[]>([]);
-  const [hasEverDragged, setHasEverDragged] = useState(false);
   const [savingOrder, setSavingOrder] = useState(false);
+  const activeRequest = useRef<AbortController | null>(null);
+  const previousSave = useRef(Promise.resolve(true));
+  const hasEverDragged = albumPhotos.some((p, i) => p.id !== originalPhotoOrder[i]?.id);
 
-  // Photo editing
   const [editingPhoto, setEditingPhoto] = useState<Photo | null>(null);
   const [editTitleValue, setEditTitleValue] = useState('');
   const [editDescriptionValue, setEditDescriptionValue] = useState('');
-  const [showEditModal, setShowEditModal] = useState(false);
 
-  const loadPhotos = useCallback(async (albumName: string) => {
+  const openEditModal = useCallback((photo: Photo) => {
+    setEditingPhoto(photo);
+    setEditTitleValue(photo.title || '');
+    setEditDescriptionValue(photo.description || '');
+  }, []);
+
+  const closeEditModal = useCallback(() => {
+    setEditingPhoto(null);
+    setEditTitleValue('');
+    setEditDescriptionValue('');
+  }, []);
+
+  useEffect(() => () => activeRequest.current?.abort(), []);
+
+  const deselectAlbum = useCallback(() => {
+    activeRequest.current?.abort();
+    closeEditModal();
+    setSelectedAlbum(null);
+    setAlbumPhotos([]);
+    setOriginalPhotoOrder([]);
+    setLoadingPhotos(false);
+    setSavingOrder(false);
+  }, [closeEditModal]);
+
+  const selectAlbum = useCallback(async (albumName: string) => {
+    deselectAlbum();
+    const request = new AbortController();
+    activeRequest.current = request;
+    setSelectedAlbum(albumName);
     setLoadingPhotos(true);
     try {
       const res = await fetchWithRateLimitCheck(
         `${API_URL}/api/albums/${encodeURIComponent(albumName)}/photos`,
-        { credentials: 'include' }
+        { signal: request.signal }
       );
-
-      if (!res.ok) {
-        throw new Error('Failed to load photos');
-      }
-
+      if (!res.ok) throw new Error();
       const data = await res.json();
-      // API returns { photos: [...], published: boolean }
-      const photos = Array.isArray(data) ? data : (data.photos || []);
+      if (request.signal.aborted) return;
+      const photos = Array.isArray(data) ? data : data.photos;
+      if (!Array.isArray(photos)) throw new Error();
       setAlbumPhotos(photos);
       setOriginalPhotoOrder(photos);
-      setHasEverDragged(false);
-    } catch (err) {
-      setMessage({ type: 'error', text: 'Failed to load photos' });
-      setAlbumPhotos([]);
-      setOriginalPhotoOrder([]);
+    } catch {
+      if (!request.signal.aborted) setMessage({ type: 'error', text: t('albumsManager.networkErrorOccurred') });
     } finally {
-      setLoadingPhotos(false);
+      if (!request.signal.aborted) setLoadingPhotos(false);
     }
-  }, [setMessage]);
+  }, [deselectAlbum, setMessage, t]);
 
-  const selectAlbum = useCallback(
-    (albumName: string) => {
-      setSelectedAlbum(albumName);
-      loadPhotos(albumName);
-    },
-    [loadPhotos]
-  );
-
-  const deselectAlbum = useCallback(() => {
-    setSelectedAlbum(null);
-    setAlbumPhotos([]);
-    setOriginalPhotoOrder([]);
-    setHasEverDragged(false);
-  }, []);
-
-  const deletePhoto = useCallback(
-    async (filename: string): Promise<boolean> => {
-      if (!selectedAlbum) return false;
-      
-      showConfirmation({
-        message: `Are you sure you want to delete "${filename}"?\n\nThis action cannot be undone.`,
-        confirmText: 'Delete Photo',
-        isDanger: true,
-        onConfirm: async () => {
-          try {
-            const res = await fetchWithRateLimitCheck(
-              `${API_URL}/api/albums/${encodeURIComponent(selectedAlbum)}/photos/${encodeURIComponent(filename)}`,
-              {
-                method: 'DELETE',
-                credentials: 'include',
-              }
-            );
-
-            if (!res.ok) {
-              throw new Error('Failed to delete photo');
-            }
-
-            // Remove photo from local state
-            setAlbumPhotos((prev) => prev.filter((p) => p.id.split('/').pop() !== filename));
-            setOriginalPhotoOrder((prev) => prev.filter((p) => p.id.split('/').pop() !== filename));
-            
-            setMessage({ type: 'success', text: `Photo "${filename}" deleted!` });
-            trackPhotoDeleted(selectedAlbum, filename, '');
-          } catch (err) {
-            setMessage({ type: 'error', text: 'Failed to delete photo' });
+  const persistOrder = useCallback((album: string, photos: Photo[], prepend = false) => {
+    // Batch completion and manual sorts can overlap. Submit them in UI order.
+    const save = previousSave.current.then(async () => {
+      try {
+        const res = await fetchWithRateLimitCheck(
+          `${API_URL}/api/albums/${encodeURIComponent(album)}/photo-order`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              prepend,
+              photoOrder: photos.map(p => ({ filename: p.id.split('/').pop() })),
+            }),
           }
-        },
-      });
-      return true; // Return immediately, actual deletion happens in onConfirm
-    },
-    [selectedAlbum, setMessage, showConfirmation]
-  );
-
-  const savePhotoOrder = useCallback(async (): Promise<boolean> => {
-    if (!selectedAlbum) return false;
-    
-    setSavingOrder(true);
-    try {
-      const res = await fetchWithRateLimitCheck(
-        `${API_URL}/api/albums/${encodeURIComponent(selectedAlbum)}/photo-order`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            photoOrder: albumPhotos.map((p) => ({
-              filename: p.id.split('/').pop() || p.id
-            })),
-          }),
-          credentials: 'include',
-        }
-      );
-
-      if (!res.ok) {
-        throw new Error('Failed to save photo order');
+        );
+        if (!res.ok) throw new Error();
+        return true;
+      } catch {
+        setMessage({ type: 'error', text: t('albumsManager.failedToSaveOrder') });
+        return false;
       }
+    });
+    previousSave.current = save;
+    return save;
+  }, [setMessage, t]);
 
-      trackPhotoOrderSaved(selectedAlbum, albumPhotos.length);
-      setOriginalPhotoOrder([...albumPhotos]);
-      setHasEverDragged(false);
-      setMessage({ type: 'success', text: 'Photo order saved!' });
-      return true;
-    } catch (err) {
-      setMessage({ type: 'error', text: 'Failed to save photo order' });
-      return false;
-    } finally {
-      setSavingOrder(false);
-    }
-  }, [selectedAlbum, albumPhotos, setMessage]);
+  const savePhotoOrder = useCallback(async () => {
+    if (!selectedAlbum || savingOrder) return;
+    const request = activeRequest.current;
+    setSavingOrder(true);
+    const ok = await persistOrder(selectedAlbum, albumPhotos);
+    if (request?.signal.aborted) return;
+    setSavingOrder(false);
+    if (!ok) return;
+    trackPhotoOrderSaved(selectedAlbum, albumPhotos.length);
+    // Preserve updated metadata, deletions and new uploads that arrived in flight.
+    const positions = new Map(albumPhotos.map((photo, i) => [photo.id, i]));
+    setOriginalPhotoOrder(prev => [...prev].sort((a, b) =>
+      (positions.get(a.id) ?? -1) - (positions.get(b.id) ?? -1)));
+    setMessage({ type: 'success', text: t('albumsManager.orderSaved') });
+  }, [selectedAlbum, albumPhotos, persistOrder, savingOrder, setMessage, t]);
 
   const cancelPhotoReorder = useCallback(() => {
-    setAlbumPhotos([...originalPhotoOrder]);
-    setHasEverDragged(false);
+    setAlbumPhotos(originalPhotoOrder);
     setMessage({ type: 'success', text: t('albumsManager.changesDiscarded') });
   }, [originalPhotoOrder, setMessage, t]);
 
   const shufflePhotos = useCallback(() => {
-    if (selectedAlbum) {
-      trackPhotoShuffle(selectedAlbum);
-    }
-    setAlbumPhotos((prev) => {
+    if (!selectedAlbum) return;
+    trackPhotoShuffle(selectedAlbum);
+    setAlbumPhotos(prev => {
       const shuffled = [...prev];
       for (let i = shuffled.length - 1; i > 0; i--) {
         const j = Math.floor(Math.random() * (i + 1));
@@ -173,160 +133,57 @@ export const usePhotoManagement = ({ setMessage, showConfirmation }: UsePhotoMan
       }
       return shuffled;
     });
-    setHasEverDragged(true);
-  }, []);
-
-  const updatePhotoMetadata = useCallback(
-    async (filename: string, newTitle: string, newDescription: string): Promise<boolean> => {
-      if (!selectedAlbum) return false;
-      
-      try {
-        const res = await fetchWithRateLimitCheck(
-          `${API_URL}/api/image-metadata/${encodeURIComponent(selectedAlbum)}/${encodeURIComponent(filename)}`,
-          {
-            method: 'PUT',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ title: newTitle, description: newDescription }),
-            credentials: 'include',
-          }
-        );
-
-        if (!res.ok) {
-          throw new Error('Failed to update metadata');
-        }
-
-        // Find the photo to get old title
-        const photo = albumPhotos.find((p) => (p.id.split('/').pop() || p.id) === filename);
-        const oldTitle = photo?.title || '';
-        
-        // Track title edit
-        if (selectedAlbum && photo) {
-          trackPhotoTitleEdited(selectedAlbum, photo.id, oldTitle, newTitle);
-        }
-        
-        // Update local state
-        setAlbumPhotos((prev) =>
-          prev.map((p) =>
-            (p.id.split('/').pop() || p.id) === filename 
-              ? { ...p, title: newTitle, description: newDescription } 
-              : p
-          )
-        );
-        setOriginalPhotoOrder((prev) =>
-          prev.map((p) =>
-            (p.id.split('/').pop() || p.id) === filename 
-              ? { ...p, title: newTitle, description: newDescription } 
-              : p
-          )
-        );
-        
-        setMessage({ type: 'success', text: 'Metadata updated!' });
-        return true;
-      } catch (err) {
-        setMessage({ type: 'error', text: 'Failed to update metadata' });
-        return false;
-      }
-    },
-    [selectedAlbum, albumPhotos, setMessage]
-  );
-
-  const openEditModal = useCallback((photo: Photo) => {
-    setEditingPhoto(photo);
-    setEditTitleValue(photo.title || '');
-    setEditDescriptionValue(photo.description || '');
-    setShowEditModal(true);
-  }, []);
-
-  const closeEditModal = useCallback(() => {
-    setShowEditModal(false);
-    setEditingPhoto(null);
-    setEditTitleValue('');
-    setEditDescriptionValue('');
-  }, []);
+  }, [selectedAlbum]);
 
   const handleEditSave = useCallback(async () => {
-    if (!editingPhoto) return;
-    
+    if (!editingPhoto || editingPhoto.album !== selectedAlbum) return false;
+    const request = activeRequest.current;
     const filename = editingPhoto.id.split('/').pop() || '';
-    const success = await updatePhotoMetadata(filename, editTitleValue, editDescriptionValue);
-    if (success) {
-      closeEditModal();
+    const metadata = { title: editTitleValue, description: editDescriptionValue };
+    try {
+      const res = await fetchWithRateLimitCheck(
+        `${API_URL}/api/image-metadata/${encodeURIComponent(selectedAlbum)}/${encodeURIComponent(filename)}`,
+        {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(metadata),
+        }
+      );
+      if (!res.ok) throw new Error();
+      if (request?.signal.aborted) return false;
+      trackPhotoTitleEdited(selectedAlbum, editingPhoto.id, editingPhoto.title, editTitleValue);
+      const apply = (photos: Photo[]) => photos.map(p => p.id === editingPhoto.id ? { ...p, ...metadata } : p);
+      setAlbumPhotos(apply);
+      setOriginalPhotoOrder(apply);
+      setEditingPhoto(current => current === editingPhoto ? null : current);
+      setMessage({ type: 'success', text: 'Metadata updated!' });
+      return true;
+    } catch {
+      setMessage({ type: 'error', text: 'Failed to update metadata' });
+      return false;
     }
-  }, [editingPhoto, editTitleValue, editDescriptionValue, updatePhotoMetadata, closeEditModal]);
+  }, [editingPhoto, selectedAlbum, editTitleValue, editDescriptionValue, setMessage]);
 
-  // Photo drag handlers
-  const handlePhotoDragStart = useCallback((event: DragEndEvent, setActiveId?: (id: string | null) => void) => {
-    setHasEverDragged(true);
-    // Set the active ID for the drag overlay
-    if (setActiveId) {
-      setActiveId(event.active.id as string);
-    }
-    // Note: touch-action is handled by CSS based on .dragging class
-    // No need to manually manipulate styles here
+  const handlePhotoDragStart = useCallback((event: DragStartEvent, setActiveId?: (id: string | null) => void) => {
+    setActiveId?.(String(event.active.id));
   }, []);
 
-  const handlePhotoDragEnd = useCallback((event: DragEndEvent, setActiveId?: (id: string | null) => void) => {
-    const { active, over } = event;
-
-    // Clear the active ID immediately
-    if (setActiveId) {
-      setActiveId(null);
-    }
-
-    // Note: touch-action is handled by CSS based on .dragging class
-    // The .dragging class will be removed automatically by dnd-kit
-
-    if (over && active.id !== over.id) {
-      setAlbumPhotos((photos) => {
-        const oldIndex = photos.findIndex((p) => p && p.id === active.id);
-        const newIndex = photos.findIndex((p) => p && p.id === over.id);
-        
-        // Only perform move if both indices are valid
-        if (oldIndex !== -1 && newIndex !== -1) {
-          return arrayMove(photos, oldIndex, newIndex);
-        }
-        
-        warn('Invalid drag: item not found in albumPhotos', { 
-          activeId: active.id, 
-          overId: over.id,
-          oldIndex,
-          newIndex
-        });
-        return photos;
-      });
-    }
+  const handlePhotoDragEnd = useCallback(({ active, over }: DragEndEvent, setActiveId?: (id: string | null) => void) => {
+    setActiveId?.(null);
+    if (!over || active.id === over.id) return;
+    setAlbumPhotos(photos => {
+      const from = photos.findIndex(p => p.id === active.id);
+      const to = photos.findIndex(p => p.id === over.id);
+      return from >= 0 && to >= 0 ? arrayMove(photos, from, to) : photos;
+    });
   }, []);
 
   return {
-    selectedAlbum,
-    setSelectedAlbum,
-    albumPhotos,
-    setAlbumPhotos,
-    setOriginalPhotoOrder,
-    loadingPhotos,
-    hasEverDragged,
-    setHasEverDragged,
-    savingOrder,
-    selectAlbum,
-    deselectAlbum,
-    loadPhotos,
-    deletePhoto,
-    savePhotoOrder,
-    cancelPhotoReorder,
-    shufflePhotos,
-    updatePhotoMetadata,
-    handlePhotoDragStart,
-    handlePhotoDragEnd,
-    // Edit modal
-    editingPhoto,
-    editTitleValue,
-    setEditTitleValue,
-    editDescriptionValue,
-    setEditDescriptionValue,
-    showEditModal,
-    openEditModal,
-    closeEditModal,
-    handleEditSave,
+    selectedAlbum, albumPhotos, setAlbumPhotos, setOriginalPhotoOrder,
+    loadingPhotos, hasEverDragged, savingOrder, selectAlbum, deselectAlbum,
+    savePhotoOrder, persistOrder, cancelPhotoReorder, shufflePhotos,
+    handlePhotoDragStart, handlePhotoDragEnd, editingPhoto,
+    editTitleValue, setEditTitleValue, editDescriptionValue, setEditDescriptionValue,
+    showEditModal: editingPhoto !== null, openEditModal, closeEditModal, handleEditSave,
   };
 };
-

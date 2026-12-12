@@ -5,11 +5,14 @@
 
 import { Router, Request, Response } from "express";
 import { csrfProtection } from "../security.js";
-import { error, warn, info, debug, verbose } from '../utils/logger.js';
+import { error, info } from '../utils/logger.js';
 import { sendNotificationToUser } from '../push-notifications.js';
 import { translateNotification } from '../i18n-backend.js';
-import { getAllUsers } from '../database-users.js';
+import { getActiveAdminIds } from '../database-users.js';
 import { 
+  getDatabase,
+  getShareLinksForAlbum,
+  getAlbumState,
   saveAlbumFolder,
   deleteFolderState,
   setFolderPublished,
@@ -24,10 +27,18 @@ import {
 } from "../database.js";
 import { generateStaticJSONFiles } from "./static-json.js";
 import fs from "fs";
-import { requireAuth, requireAdmin, requireManager } from '../auth/middleware.js';
+import path from "node:path";
+import { randomUUID } from "node:crypto";
+import { cancelShareLinkExpiryTimer } from "../services/share-link-expiry-tracker.js";
+import { rollbackRenamedPaths, type RenamedPath } from "../utils/rename-rollback.js";
+import { generateHomepageHTML } from "./homepage-html.js";
+import { invalidateAlbumCache } from "./albums.js";
+import { requireAuth, requireManager } from '../auth/middleware.js';
 import {
   deleteAlbumsFromFolder,
   FolderAlbumDeletionError,
+  type FolderAlbum,
+  type FolderAlbumDirectories,
 } from "../utils/folder-album-deletion.js";
 
 const router = Router();
@@ -35,17 +46,95 @@ const router = Router();
 // Apply CSRF protection to all routes in this router
 router.use(csrfProtection);
 
+async function refreshFolderAssets(appRoot: string): Promise<void> {
+  invalidateAlbumCache();
+  await generateStaticJSONFiles(appRoot);
+  await generateHomepageHTML(appRoot);
+}
+
+/** Update membership, visibility and the previous folder as one operation. */
+export function moveAlbumToFolder(
+  album: NonNullable<ReturnType<typeof getAlbumState>>,
+  target: { id: number; published: boolean } | null,
+  published: boolean,
+): void {
+  const db = getDatabase();
+  const folderId = target?.id ?? null;
+  db.transaction(() => {
+    if (!setAlbumFolder(album.name, folderId) || !setAlbumPublished(album.name, published)) {
+      throw new Error('Album changed during move');
+    }
+    if (album.folder_id != null && album.folder_id !== folderId &&
+        getAlbumsInFolder(album.folder_id).length === 0) {
+      db.prepare('UPDATE album_folders SET published = 0, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
+        .run(album.folder_id);
+    }
+  })();
+}
+
+
+/**
+ * Stage directories on their existing filesystems. A failed rename or SQLite
+ * transaction restores the complete batch, including earlier albums.
+ */
+export function deleteManagedAlbums(
+  albums: FolderAlbum[],
+  directories: FolderAlbumDirectories,
+  folder?: string,
+): void {
+  const staged: RenamedPath[] = [];
+  const timerIds: number[] = [];
+  try {
+    getDatabase().transaction(() => {
+      deleteAlbumsFromFolder(albums, directories, {
+        pathExists: target => !!fs.lstatSync(target, { throwIfNoEntry: false }),
+        removeDirectory: from => {
+          // Do not follow symlinked optimized variant directories.
+          const parent = path.dirname(from);
+          if (!fs.lstatSync(parent).isDirectory() || !fs.lstatSync(from).isDirectory()) {
+            throw new Error('Unexpected album directory');
+          }
+          const to = path.join(parent, `.galleria-delete-${randomUUID()}`);
+          fs.renameSync(from, to);
+          staged.push({ from, to });
+        },
+        collectShareLinkTimers: name => {
+          for (const link of getShareLinksForAlbum(name)) timerIds.push(link.id);
+        },
+        deleteAlbumMetadata,
+        deleteAlbumState,
+      });
+      if (folder !== undefined && !deleteFolderState(folder)) {
+        throw new Error('Folder state was not deleted');
+      }
+    })();
+  } catch (err) {
+    rollbackRenamedPaths(staged);
+    throw err;
+  }
+
+  for (const id of timerIds) cancelShareLinkExpiryTimer(id);
+  // After commit, never restore public paths containing deleted media.
+  for (const { to } of staged) {
+    try {
+      fs.rmSync(to, { recursive: true, force: true });
+    } catch (err) {
+      error('[AlbumManagement] Failed to purge staged directory:', to, err);
+    }
+  }
+}
+
 /**
  * Helper to send push notification to all admin users
  */
 async function notifyAllAdmins(title: string, body: string, tag: string, notificationType?: any, variables?: Record<string, any>): Promise<void> {
   try {
-    const admins = getAllUsers().filter(u => u.role === 'admin');
-    for (const admin of admins) {
+    const admins = getActiveAdminIds();
+    for (const adminId of admins) {
       const translatedTitle = await translateNotification(title, variables);
       const translatedBody = await translateNotification(body, variables);
       
-      sendNotificationToUser(admin.id, {
+      await sendNotificationToUser(adminId, {
         title: translatedTitle,
         body: translatedBody,
         tag,
@@ -61,7 +150,7 @@ async function notifyAllAdmins(title: string, body: string, tag: string, notific
  * Sanitize folder name - allows letters, numbers, spaces, hyphens, and underscores
  */
 const sanitizeName = (name: string): string | null => {
-  if (!name || name.includes("..") || name.includes("/") || name.includes("\\")) {
+  if (typeof name !== "string" || name.length > 240 || name.includes("..") || name.includes("/") || name.includes("\\")) {
     return null;
   }
   // Allow alphanumeric characters, spaces, hyphens, and underscores
@@ -89,7 +178,7 @@ router.get("/", requireAuth, async (req: Request, res: Response): Promise<void> 
  */
 router.post("/", requireManager, async (req: Request, res: Response): Promise<void> => {
   try {
-    const { name, published } = req.body;
+    const { name, published } = req.body ?? {};
     
     if (!name) {
       res.status(400).json({ error: 'Folder name is required' });
@@ -109,9 +198,14 @@ router.post("/", requireManager, async (req: Request, res: Response): Promise<vo
       return;
     }
 
-    // Create folder in database (unpublished by default unless specified)
-    saveAlbumFolder(sanitizedName, published === true);
-    info(`[FolderManagement] Created folder: ${sanitizedName} (${published ? 'published' : 'unpublished'})`);
+    if (published === true) {
+      res.status(400).json({ error: 'Cannot publish an empty folder' });
+      return;
+    }
+
+    // New folders are empty and must stay unpublished until albums are added.
+    saveAlbumFolder(sanitizedName, false);
+    info(`[FolderManagement] Created unpublished folder: ${sanitizedName}`);
 
     // Get the newly created folder to return full object
     const newFolder = getFolderState(sanitizedName);
@@ -135,7 +229,7 @@ router.post("/", requireManager, async (req: Request, res: Response): Promise<vo
 
     // Regenerate static JSON files
     const appRoot = req.app.get('appRoot');
-    generateStaticJSONFiles(appRoot);
+    await generateStaticJSONFiles(appRoot);
 
     res.json(newFolder);
   } catch (err) {
@@ -171,51 +265,24 @@ router.delete("/:folder", requireManager, async (req: Request, res: Response): P
     const albumsInFolder = getAlbumsInFolder(folderState.id);
     const albumNames = albumsInFolder.map(a => a.name).join(', ') || 'none';
 
-    // If deleteAlbums is true, delete all albums in the folder
     if (deleteAlbums) {
-      info(`[FolderManagement] Deleting ${albumsInFolder.length} albums in folder "${sanitizedFolder}"`);
-      
-      const photosDir = req.app.get('photosDir');
-      const optimizedDir = req.app.get('optimizedDir');
-      const videoDir = req.app.get('videoDir');
-
-      await deleteAlbumsFromFolder(
-        albumsInFolder,
-        { photosDir, optimizedDir, videoDir },
-        {
-          pathExists: targetPath => fs.existsSync(targetPath),
-          removeDirectory: targetPath => {
-            fs.rmSync(targetPath, { recursive: true, force: true });
-          },
-          cancelShareLinkTimers: async albumName => {
-            const { getShareLinksForAlbum } = await import('../database.js');
-            const { cancelShareLinkExpiryTimer } = await import('../services/share-link-expiry-tracker.js');
-            const existingLinks = getShareLinksForAlbum(albumName);
-            for (const link of existingLinks) {
-              cancelShareLinkExpiryTimer(link.id);
-            }
-          },
-          deleteAlbumMetadata,
-          deleteAlbumState,
-          onVideoDirectoryDeleted: albumName => {
-            info(`[FolderManagement] Deleted video directory: ${albumName}`);
-          },
-          onAlbumDeleted: albumName => {
-            info(`[FolderManagement] Deleted album: ${albumName}`);
-          },
-        }
-      );
-    }
-
-    // Delete folder state from database
-    const folderDeleted = deleteFolderState(sanitizedFolder);
-    if (folderDeleted) {
-      info(`[FolderManagement] Deleted folder: ${sanitizedFolder}`);
+      deleteManagedAlbums(albumsInFolder, {
+        photosDir: req.app.get('photosDir'),
+        optimizedDir: req.app.get('optimizedDir'),
+        videoDir: req.app.get('videoDir'),
+      }, sanitizedFolder);
     } else {
-      info(`[FolderManagement] Folder not found in database: ${sanitizedFolder}`);
-      res.status(404).json({ error: 'Folder not found' });
-      return;
+      // Never release hidden albums publicly if legacy rows retain a published flag.
+      getDatabase().transaction(() => {
+        if (!folderState.published) {
+          for (const album of albumsInFolder) {
+            if (!setAlbumPublished(album.name, false)) throw new Error('Folder contents changed');
+          }
+        }
+        if (!deleteFolderState(sanitizedFolder)) throw new Error('Folder state was not deleted');
+      })();
     }
+    await refreshFolderAssets(req.app.get('appRoot'));
 
     // Send push notification to all admins
     const userName = (req.user as any).name || (req.user as any).email;
@@ -248,12 +315,6 @@ router.delete("/:folder", requireManager, async (req: Request, res: Response): P
       }
     ).catch(err => error('[FolderManagement] Failed to send folder deletion notification:', err));
 
-    // Note: If deleteAlbums is false, albums will automatically have folder_id set to NULL (ON DELETE SET NULL)
-
-    // Regenerate static JSON files
-    const appRoot = req.app.get('appRoot');
-    generateStaticJSONFiles(appRoot);
-
     res.json({ success: true });
   } catch (err) {
     if (err instanceof FolderAlbumDeletionError) {
@@ -276,7 +337,7 @@ router.delete("/:folder", requireManager, async (req: Request, res: Response): P
 router.patch("/:folder/publish", requireManager, async (req: Request, res: Response): Promise<void> => {
   try {
     const { folder } = req.params;
-    const { published } = req.body;
+    const { published } = req.body ?? {};
     
     const sanitizedFolder = sanitizeName(folder);
     if (!sanitizedFolder) {
@@ -296,34 +357,20 @@ router.patch("/:folder/publish", requireManager, async (req: Request, res: Respo
       return;
     }
 
-    // Prevent publishing empty folders
-    if (published === true) {
-      const albumsInFolder = getAlbumsInFolder(folderState.id);
-      if (albumsInFolder.length === 0) {
-        res.status(400).json({ error: 'Cannot publish empty folder. Add albums to this folder first.' });
-        return;
-      }
-    }
-
-    // Update folder state
-    const success = setFolderPublished(sanitizedFolder, published);
-    
-    if (!success) {
-      res.status(500).json({ error: 'Failed to update folder' });
+    const albumsInFolder = getAlbumsInFolder(folderState.id);
+    if (published && albumsInFolder.length === 0) {
+      res.status(400).json({ error: 'Cannot publish empty folder. Add albums to this folder first.' });
       return;
     }
-    
-    info(`[FolderManagement] Set folder "${sanitizedFolder}" published state to: ${published}`);
-
-    // Cascade publish state to all albums in this folder
-    const albumsInFolder = getAlbumsInFolder(folderState.id);
     const albumNames = albumsInFolder.map(a => a.name).join(', ') || 'none';
-    let albumsUpdated = 0;
-    for (const album of albumsInFolder) {
-      setAlbumPublished(album.name, published);
-      albumsUpdated++;
-    }
-    info(`[FolderManagement] Updated ${albumsUpdated} album(s) in folder to published=${published}`);
+    const albumsUpdated = albumsInFolder.length;
+    getDatabase().transaction(() => {
+      if (!setFolderPublished(sanitizedFolder, published)) throw new Error('Folder changed');
+      for (const album of albumsInFolder) {
+        if (!setAlbumPublished(album.name, published)) throw new Error('Folder contents changed');
+      }
+    })();
+    await refreshFolderAssets(req.app.get('appRoot'));
 
     // Send push notification to all admins
     const userName = (req.user as any).name || (req.user as any).email;
@@ -345,10 +392,6 @@ router.patch("/:folder/publish", requireManager, async (req: Request, res: Respo
         albumNames
       }
     ).catch(err => error('[FolderManagement] Failed to send folder publish/unpublish notification:', err));
-
-    // Regenerate static JSON files
-    const appRoot = req.app.get('appRoot');
-    generateStaticJSONFiles(appRoot);
 
     res.json({ 
       success: true, 
@@ -375,39 +418,19 @@ router.patch("/:folder/albums/:album", requireManager, async (req: Request, res:
       return;
     }
 
-    let folderId: number | null = null;
-    
-    // If folder is "none", remove from folder
-    if (folder !== 'none') {
-      const sanitizedFolder = sanitizeName(folder);
-      if (!sanitizedFolder) {
-        res.status(400).json({ error: 'Invalid folder name' });
-        return;
-      }
-
-      // Get folder ID
-      const folderState = getFolderState(sanitizedFolder);
-      if (!folderState) {
-        res.status(404).json({ error: 'Folder not found' });
-        return;
-      }
-      
-      folderId = folderState.id;
-    }
-
-    // Update album's folder
-    const success = setAlbumFolder(sanitizedAlbum, folderId);
-    
-    if (!success) {
-      res.status(500).json({ error: 'Failed to move album' });
+    const state = getAlbumState(sanitizedAlbum);
+    if (!state) {
+      res.status(404).json({ error: 'Album not found' });
       return;
     }
-    
-    info(`[FolderManagement] Moved album "${sanitizedAlbum}" to folder ${folderId ? folder : 'none'}`);
-
-    // Regenerate static JSON files
-    const appRoot = req.app.get('appRoot');
-    generateStaticJSONFiles(appRoot);
+    const target = folder === 'none' ? null : getFolderState(folder);
+    if (target === undefined) {
+      res.status(404).json({ error: 'Folder not found' });
+      return;
+    }
+    // The legacy folder endpoint should never implicitly publish a private album.
+    moveAlbumToFolder(state, target, state.published && (target?.published ?? true));
+    await refreshFolderAssets(req.app.get('appRoot'));
 
     res.json({ success: true });
   } catch (err) {
@@ -421,7 +444,7 @@ router.patch("/:folder/albums/:album", requireManager, async (req: Request, res:
  */
 router.put('/sort-order', requireManager, async (req: Request, res: Response): Promise<void> => {
   try {
-    const { folderOrders } = req.body;
+    const { folderOrders } = req.body ?? {};
     
     if (!Array.isArray(folderOrders)) {
       res.status(400).json({ error: 'Invalid folder orders data' });
@@ -430,7 +453,7 @@ router.put('/sort-order', requireManager, async (req: Request, res: Response): P
     
     // Validate each entry has name and sort_order
     for (const entry of folderOrders) {
-      if (typeof entry.name !== 'string' || typeof entry.sort_order !== 'number') {
+      if (typeof entry?.name !== 'string' || !Number.isSafeInteger(entry.sort_order) || entry.sort_order < 0) {
         res.status(400).json({ error: 'Each folder must have name and sort_order' });
         return;
       }
@@ -443,11 +466,11 @@ router.put('/sort-order', requireManager, async (req: Request, res: Response): P
       
       // Regenerate static JSON files
       const appRoot = req.app.get('appRoot');
-      generateStaticJSONFiles(appRoot);
+      await generateStaticJSONFiles(appRoot);
       
       res.json({ success: true });
     } else {
-      res.status(500).json({ error: 'Failed to update folder order' });
+      res.status(409).json({ error: 'Failed to update folder order' });
     }
   } catch (err) {
     error('[FolderManagement] Failed to update folder order:', err);

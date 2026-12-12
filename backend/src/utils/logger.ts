@@ -11,6 +11,8 @@
  * - trace: Everything including framework internals (CORS, CSRF, auth middleware)
  */
 
+import { formatMessage } from '../../../shared/log-message.js';
+
 export enum LogLevel {
   SILENT = -1,
   ERROR = 0,
@@ -67,38 +69,7 @@ export function initLogger(logLevel?: string | LogLevel): void {
       currentLogLevel = logLevel;
     }
   } else {
-    // Check environment variable first, then default to INFO
-    const envLevel = process.env.LOG_LEVEL?.toLowerCase().trim();
-    if (envLevel) {
-      switch (envLevel) {
-        case 'silent':
-        case 'none':
-        case 'off':
-          currentLogLevel = LogLevel.SILENT;
-          break;
-        case 'error':
-          currentLogLevel = LogLevel.ERROR;
-          break;
-        case 'warn':
-          currentLogLevel = LogLevel.WARN;
-          break;
-        case 'info':
-          currentLogLevel = LogLevel.INFO;
-          break;
-        case 'debug':
-          currentLogLevel = LogLevel.DEBUG;
-          break;
-        case 'verbose':
-          currentLogLevel = LogLevel.VERBOSE;
-          break;
-        case 'trace':
-        case 'all':
-          currentLogLevel = LogLevel.TRACE;
-          break;
-        default:
-          currentLogLevel = LogLevel.INFO;
-      }
-    }
+    initLogger(process.env.LOG_LEVEL || 'error');
   }
 }
 
@@ -117,18 +88,9 @@ export function setLogLevel(level: LogLevel): void {
 }
 
 /**
- * Format log message with level (no timestamp)
- */
-function formatMessage(level: string, ...args: any[]): string {
-  return `[${level}] ${args.map(arg => 
-    typeof arg === 'object' ? JSON.stringify(arg, null, 2) : String(arg)
-  ).join(' ')}`;
-}
-
-/**
  * Log error (always shown)
  */
-export function error(...args: any[]): void {
+export function error(...args: unknown[]): void {
   if (currentLogLevel >= LogLevel.ERROR && currentLogLevel !== LogLevel.SILENT) {
     console.error(formatMessage('ERROR', ...args));
   }
@@ -137,7 +99,7 @@ export function error(...args: any[]): void {
 /**
  * Log warning (always shown)
  */
-export function warn(...args: any[]): void {
+export function warn(...args: unknown[]): void {
   if (currentLogLevel >= LogLevel.WARN && currentLogLevel !== LogLevel.SILENT) {
     console.warn(formatMessage('WARN', ...args));
   }
@@ -146,7 +108,7 @@ export function warn(...args: any[]): void {
 /**
  * Log info (default level and above)
  */
-export function info(...args: any[]): void {
+export function info(...args: unknown[]): void {
   if (currentLogLevel >= LogLevel.INFO && currentLogLevel !== LogLevel.SILENT) {
     console.log(formatMessage('INFO', ...args));
   }
@@ -155,7 +117,7 @@ export function info(...args: any[]): void {
 /**
  * Log debug (debug level and above)
  */
-export function debug(...args: any[]): void {
+export function debug(...args: unknown[]): void {
   if (currentLogLevel >= LogLevel.DEBUG && currentLogLevel !== LogLevel.SILENT) {
     console.log(formatMessage('DEBUG', ...args));
   }
@@ -164,7 +126,7 @@ export function debug(...args: any[]): void {
 /**
  * Log verbose (business logic details)
  */
-export function verbose(...args: any[]): void {
+export function verbose(...args: unknown[]): void {
   if (currentLogLevel >= LogLevel.VERBOSE && currentLogLevel !== LogLevel.SILENT) {
     console.log(formatMessage('VERBOSE', ...args));
   }
@@ -173,7 +135,7 @@ export function verbose(...args: any[]): void {
 /**
  * Log trace (everything including framework internals)
  */
-export function trace(...args: any[]): void {
+export function trace(...args: unknown[]): void {
   if (currentLogLevel >= LogLevel.TRACE && currentLogLevel !== LogLevel.SILENT) {
     console.log(formatMessage('TRACE', ...args));
   }
@@ -182,7 +144,7 @@ export function trace(...args: any[]): void {
 /**
  * Legacy console.log replacement - maps to info
  */
-export function log(...args: any[]): void {
+export function log(...args: unknown[]): void {
   info(...args);
 }
 

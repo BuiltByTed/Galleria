@@ -13,8 +13,16 @@ const SENSITIVE_KEYS = new Set([
   "password",
   "apiKey",
   "vapidPrivateKey",
+  "serviceToken",
+  "accessToken",
+  "refreshToken",
+  "privateKey",
   "pass",
 ]);
+
+export function isSensitiveKey(key: string): boolean {
+  return SENSITIVE_KEYS.has(key);
+}
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -23,7 +31,7 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 function maskObject(obj: Record<string, unknown>): void {
   for (const key of Object.keys(obj)) {
     const val = obj[key];
-    if (SENSITIVE_KEYS.has(key) && typeof val === "string" && val.length > 0) {
+    if (isSensitiveKey(key) && val != null && val !== "") {
       obj[key] = SECRET_MASK;
     } else if (isPlainObject(val)) {
       maskObject(val);
@@ -60,27 +68,27 @@ export function restoreSensitiveFields(
   incoming: unknown,
   current: unknown
 ): void {
-  if (!isPlainObject(incoming) || !isPlainObject(current)) {
+  if (!isPlainObject(incoming)) {
     return;
   }
 
   for (const key of Object.keys(incoming)) {
     const inVal = incoming[key];
-    const curVal = current[key];
+    const curVal = isPlainObject(current) ? current[key] : undefined;
 
-    if (SENSITIVE_KEYS.has(key) && typeof inVal === "string") {
-      if (inVal === SECRET_MASK && typeof curVal === "string") {
-        incoming[key] = curVal;
+    if (isSensitiveKey(key) && typeof inVal === "string") {
+      if (inVal === SECRET_MASK) {
+        incoming[key] = typeof curVal === "string" ? curVal : "";
       }
       continue;
     }
 
-    if (isPlainObject(inVal) && isPlainObject(curVal)) {
+    if (isPlainObject(inVal)) {
       restoreSensitiveFields(inVal, curVal);
-    } else if (Array.isArray(inVal) && Array.isArray(curVal)) {
+    } else if (Array.isArray(inVal)) {
       for (let i = 0; i < inVal.length; i++) {
-        if (isPlainObject(inVal[i]) && isPlainObject(curVal[i])) {
-          restoreSensitiveFields(inVal[i], curVal[i]);
+        if (isPlainObject(inVal[i])) {
+          restoreSensitiveFields(inVal[i], Array.isArray(curVal) ? curVal[i] : undefined);
         }
       }
     }

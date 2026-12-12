@@ -1,429 +1,227 @@
-<!DOCTYPE html>
-<html>
+<!doctype html>
+<html lang="en">
 <head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-  <title>Logs</title>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="referrer" content="no-referrer">
+  <meta name="robots" content="noindex, nofollow">
+  <title>Server logs · Galleria</title>
   <style>
-    @font-face {
-      font-family: 'Modern DOS';
-      src: url('https://www-dev.tedcharles.net/fonts/ModernDOS8x16.ttf') format('truetype');
-      font-weight: normal;
-      font-style: normal;
-    }
-
-    * {
-      margin: 0;
-      padding: 0;
-      box-sizing: border-box;
-    }
-
-    html, body {
-      width: 100%;
-      height: 100%;
-      overflow: hidden;
-    }
-
+    * { box-sizing: border-box; }
+    :root { color-scheme: dark; font: 100%/1.5 system-ui, sans-serif; }
     body {
-      background: #000;
-      color: #fff;
-      font-family: 'Modern DOS', 'Courier New', monospace;
-      font-size: 6px;
-      line-height: 1.1;
-    }
-
-    /* Bigger font on desktop */
-    @media (min-width: 512px) {
-      body {
-        font-size: 10pt;
-        line-height: 1.1;
-      }
-    }
-
-    #logs {
-      width: 100vw;
+      margin: 0;
       height: 100vh;
-      overflow-y: scroll;
-      overflow-x: auto;
-      padding: 4px;
-      /* Add safe area padding for mobile Safari to prevent content being hidden */
-      padding-top: calc(4px + env(safe-area-inset-top, 0px));
-      padding-bottom: calc(4px + env(safe-area-inset-bottom, 0px) + 20px);
-      padding-left: calc(4px + env(safe-area-inset-left, 0px));
-      padding-right: calc(4px + env(safe-area-inset-right, 0px));
-    }
-
-    .log-line {
-      white-space: pre-wrap;
-      word-break: break-all;
-    }
-
-    .log-line.hidden {
-      display: none;
-    }
-
-    .log-empty {
-      color: #999;
-    }
-
-    .error-msg {
-      color: #f88;
-      padding: 10px;
-    }
-
-    /* Floating controls */
-    .controls {
-      position: fixed;
-      top: 10px;
-      right: 10px;
+      height: 100dvh;
       display: flex;
-      gap: 8px;
       flex-direction: column;
-      align-items: flex-end;
-      z-index: 1000;
-      /* Add safe area padding for notch/dynamic island on iPhone */
-      top: calc(10px + env(safe-area-inset-top, 0px));
-      right: calc(10px + env(safe-area-inset-right, 0px));
+      padding: env(safe-area-inset-top, 0) env(safe-area-inset-right, 0) env(safe-area-inset-bottom, 0) env(safe-area-inset-left, 0);
+      background: #0e1116;
+      color: #edf3f9;
     }
-
-    .control-row {
-      display: flex;
-      gap: 8px;
-      align-items: center;
+    header { padding: 1rem clamp(.875rem, 2.5vw, 2rem); border-bottom: 1px solid #2d3643; background: #151a21; }
+    .heading, .controls { display: flex; gap: .75rem; align-items: center; flex-wrap: wrap; }
+    .heading { margin-bottom: .875rem; }
+    h1 { margin: 0; font-size: 1.25rem; letter-spacing: -.02em; }
+    #stats { margin-left: auto; font-variant-numeric: tabular-nums; }
+    #stats, #status, #empty, label { color: #acbdcf; font-size: .875rem; }
+    #status[data-state="live"] { color: #83e6b4; }
+    #status[data-state="offline"] { color: #ffb493; }
+    label { display: flex; gap: .5rem; align-items: center; flex: 1 1 15rem; max-width: 32rem; }
+    input, button {
+      font: inherit;
+      border: 1px solid #404d5e;
+      border-radius: .5rem;
+      min-height: 2.65rem;
+      padding: .45rem .8rem;
+      background: #222a36;
+      color: inherit;
     }
-
-    button {
-      background: #222;
-      color: #0f0;
-      border: 1px solid #0f0;
-      padding: 6px 12px;
-      font-family: 'Modern DOS', 'Courier New', monospace;
-      font-size: 9pt;
-      cursor: pointer;
-      transition: all 0.2s;
+    input { font-size: 1rem; flex: 1; min-width: 0; color: #edf3f9; background: #0e1116; }
+    input::placeholder { color: #91a1b2; }
+    button { cursor: pointer; font-size: .9375rem; }
+    button:hover { background: #344051; }
+    button[aria-pressed="true"] { background: #183b32; border-color: #428465; color: #9ef2c9; }
+    :focus-visible { outline: 2px solid #a2d2ff; outline-offset: 2px; }
+    #logs {
+      flex: 1;
+      overflow: auto;
+      overscroll-behavior: contain;
+      padding: 1rem clamp(.875rem, 2.5vw, 2rem);
+      font: .9375rem/1.6 ui-monospace, 'Cascadia Mono', monospace;
+      color: #dae2ee;
     }
-
-    button:hover {
-      background: #0f0;
-      color: #000;
-    }
-
-    button.active {
-      background: #0f0;
-      color: #000;
-    }
-
-    input[type="text"] {
-      background: #111;
-      color: #0f0;
-      border: 1px solid #0f0;
-      padding: 6px 12px;
-      font-family: 'Modern DOS', 'Courier New', monospace;
-      font-size: 9pt;
-      width: 250px;
-      outline: none;
-    }
-
-    input[type="text"]:focus {
-      border-color: #0ff;
-      color: #0ff;
-    }
-
-    input[type="text"]::placeholder {
-      color: #555;
-    }
-
-    .highlight {
-      background-color: #ff0;
-      color: #000;
-      font-weight: bold;
-    }
-
-    .stats {
-      background: #111;
-      color: #0f0;
-      border: 1px solid #0f0;
-      padding: 4px 10px;
-      font-size: 8pt;
-    }
-
-    @media (max-width: 768px) {
-      .controls {
-        top: calc(5px + env(safe-area-inset-top, 0px));
-        right: calc(5px + env(safe-area-inset-right, 0px));
-        gap: 6px;
-      }
-
-      button {
-        padding: 5px 10px;
-        font-size: 8pt;
-      }
-
-      input[type="text"] {
-        width: 180px;
-        padding: 5px 10px;
-        font-size: 8pt;
-      }
-
-      .stats {
-        font-size: 7pt;
-        padding: 3px 8px;
-      }
+    #logs:focus-visible { outline-offset: -2px; }
+    .log-line { white-space: pre-wrap; overflow-wrap: anywhere; padding-block: .15rem; }
+    .log-line:hover { background: #1b222b; }
+    .error { color: #ffa49e; }
+    .warning { color: #ffd58a; }
+    mark { background: #ffe395; color: #20242b; }
+    @media (max-width: 42rem) {
+      label { flex: 1 0 100%; max-width: none; }
+      label span { width: 3rem; }
+      .controls { gap: .5rem; }
+      #stats { margin: 0; }
+      #logs { font-size: .875rem; }
     }
   </style>
 </head>
 <body>
-  <!-- Floating controls -->
-  <div class="controls">
-    <div class="control-row">
-      <div class="stats" id="stats">Lines: 0 | Visible: 0</div>
+  <header>
+    <div class="heading">
+      <h1>Server logs</h1>
+      <span role="status" id="status">Connecting…</span>
+      <button id="retry" hidden>Retry</button>
+      <span id="stats">0 lines</span>
     </div>
-    <div class="control-row">
-      <input type="text" id="filterInput" placeholder="Filter logs..." style="display: none;">
-      <button id="filterBtn">Filter</button>
+    <div class="controls">
+      <label><span>Filter</span><input type="search" id="filter" placeholder="Show matching lines" maxlength="120" autocomplete="off"></label>
+      <label><span>Find</span><input type="search" id="search" placeholder="Highlight text" maxlength="120" autocomplete="off"></label>
+      <button id="follow" aria-pressed="true">Follow latest</button>
+      <button id="clear">Clear view</button>
     </div>
-    <div class="control-row">
-      <input type="text" id="searchInput" placeholder="Highlight text..." style="display: none;">
-      <button id="searchBtn">Search</button>
-    </div>
-  </div>
-
-  <div id="logs">
-    <div class="log-empty">Connecting to log stream...</div>
-  </div>
-
+  </header>
+  <main id="logs" tabindex="0" aria-label="Server log entries">
+    <span id="empty">Waiting for logs…</span>
+    <div id="lines"></div>
+  </main>
   <script>
-    const logsContainer = document.getElementById('logs');
-    const filterBtn = document.getElementById('filterBtn');
-    const searchBtn = document.getElementById('searchBtn');
-    const filterInput = document.getElementById('filterInput');
-    const searchInput = document.getElementById('searchInput');
-    const statsDiv = document.getElementById('stats');
-    
-    let userScrolledUp = false;
-    let eventSource = null;
-    let filterActive = false;
-    let searchActive = false;
-    let filterText = '';
-    let searchText = '';
+    const logs = document.getElementById('logs');
+    const lines = document.getElementById('lines');
+    const filter = document.getElementById('filter');
+    const search = document.getElementById('search');
+    const followButton = document.getElementById('follow');
+    const statusLabel = document.getElementById('status');
+    const retry = document.getElementById('retry');
+    const empty = document.getElementById('empty');
+    const stats = document.getElementById('stats');
+    const timeFormat = new Intl.DateTimeFormat(undefined, { timeStyle: 'medium' });
+    const maxLines = 1000;
+    let visible = 0;
+    let following = true;
+    let match = null;
+    let source;
 
-    function isAtBottom() {
-      const threshold = 100;
-      return logsContainer.scrollHeight - logsContainer.scrollTop - logsContainer.clientHeight < threshold;
-    }
-
-    function scrollToBottom() {
-      if (!userScrolledUp) {
-        logsContainer.scrollTop = logsContainer.scrollHeight;
-      }
-    }
-
-    logsContainer.addEventListener('scroll', () => {
-      userScrolledUp = !isAtBottom();
-    });
-
-    // Toggle filter
-    filterBtn.addEventListener('click', () => {
-      filterActive = !filterActive;
-      filterBtn.classList.toggle('active', filterActive);
-      filterInput.style.display = filterActive ? 'block' : 'none';
-      
-      if (filterActive) {
-        filterInput.focus();
-      } else {
-        filterText = '';
-        filterInput.value = '';
-        applyFilterAndSearch();
-      }
-    });
-
-    // Toggle search
-    searchBtn.addEventListener('click', () => {
-      searchActive = !searchActive;
-      searchBtn.classList.toggle('active', searchActive);
-      searchInput.style.display = searchActive ? 'block' : 'none';
-      
-      if (searchActive) {
-        searchInput.focus();
-      } else {
-        searchText = '';
-        searchInput.value = '';
-        applyFilterAndSearch();
-      }
-    });
-
-    // Handle filter input
-    filterInput.addEventListener('input', (e) => {
-      filterText = e.target.value.toLowerCase();
-      applyFilterAndSearch();
-    });
-
-    // Handle search input
-    searchInput.addEventListener('input', (e) => {
-      searchText = e.target.value;
-      applyFilterAndSearch();
-    });
-
-    // Escape key to clear both
-    document.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape') {
-        if (filterActive) {
-          filterBtn.click();
-        }
-        if (searchActive) {
-          searchBtn.click();
-        }
-      }
-    });
-
-    function escapeRegex(str) {
-      return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    }
-
-    /**
-     * Process log line to convert timestamps to local time
-     * Format: [BE] 2025-11-18 17:59:24 -05:00: [VERBOSE] ...
-     * Converts to: [BE] 17:59:24: [VERBOSE] ...
-     */
-    function processLogLine(line) {
-      // Regex to match timestamp format: YYYY-MM-DD HH:MM:SS ±HH:MM
-      const timestampRegex = /(\d{4}-\d{2}-\d{2}\s+)(\d{2}:\d{2}:\d{2})(\s+[+-]\d{2}:\d{2})/g;
-      
-      return line.replace(timestampRegex, (match, date, time, timezone) => {
-        try {
-          // Reconstruct full ISO timestamp for parsing
-          const isoTimestamp = `${date.trim()}T${time}${timezone.replace(' ', '')}`;
-          const dateObj = new Date(isoTimestamp);
-          
-          // Check if date is valid
-          if (isNaN(dateObj.getTime())) {
-            return match; // Return original if parsing fails
-          }
-          
-          // Format as local time (HH:MM:SS)
-          const localTime = dateObj.toLocaleTimeString('en-US', {
-            hour12: false,
-            hour: '2-digit',
-            minute: '2-digit',
-            second: '2-digit'
-          });
-          
-          return localTime;
-        } catch (err) {
-          console.error('Failed to parse timestamp:', match, err);
-          return match; // Return original if parsing fails
-        }
+    function localTime(line) {
+      return line.replace(/(\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\d) ([+-]\d\d:\d\d)/, (text, day, time, zone) => {
+        const date = new Date(day + 'T' + time + zone);
+        return Number.isNaN(date.getTime()) ? text : timeFormat.format(date);
       });
     }
 
-    function applyFilterAndSearch() {
-      const logLines = logsContainer.querySelectorAll('.log-line');
-      let visibleCount = 0;
-      
-      logLines.forEach(line => {
-        const originalText = line.getAttribute('data-original-text') || line.textContent;
-        
-        // Store original text if not already stored
-        if (!line.hasAttribute('data-original-text')) {
-          line.setAttribute('data-original-text', originalText);
-        }
-
-        // Apply filter (hide lines that don't match)
-        let shouldShow = true;
-        if (filterText) {
-          shouldShow = originalText.toLowerCase().includes(filterText);
-        }
-
-        if (shouldShow) {
-          line.classList.remove('hidden');
-          visibleCount++;
-
-          // Apply search highlighting
-          if (searchText) {
-            const escapedSearch = escapeRegex(searchText);
-            const regex = new RegExp(`(${escapedSearch})`, 'gi');
-            const highlightedText = originalText.replace(regex, '<span class="highlight">$1</span>');
-            line.innerHTML = highlightedText;
-          } else {
-            line.textContent = originalText;
-          }
-        } else {
-          line.classList.add('hidden');
-        }
-      });
-
-      // Update stats
-      const totalLines = logLines.length;
-      statsDiv.textContent = `Lines: ${totalLines} | Visible: ${visibleCount}`;
-    }
-
-    function connectToStream() {
-      if (eventSource) {
-        eventSource.close();
+    function renderLine(line) {
+      const text = line.dataset.text;
+      line.hidden = !text.toLowerCase().includes(filter.value.toLowerCase());
+      if (line.hidden) return;
+      visible++;
+      if (!match) {
+        line.textContent = text;
+        return;
       }
-
-      // Use relative URL since we're on the same domain
-      eventSource = new EventSource('/api/config/logs/stream', { 
-        withCredentials: true 
-      });
-
-      eventSource.onopen = () => {
-        console.log('SSE connection opened');
-      };
-
-      eventSource.onmessage = (event) => {
-        try {
-          const data = JSON.parse(event.data);
-          
-          if (data.type === 'init') {
-            logsContainer.innerHTML = '';
-            if (data.logs && data.logs.length > 0) {
-              data.logs.forEach(line => {
-                const processedLine = processLogLine(line);
-                const div = document.createElement('div');
-                div.className = 'log-line';
-                div.setAttribute('data-original-text', processedLine);
-                div.textContent = processedLine;
-                logsContainer.appendChild(div);
-              });
-              applyFilterAndSearch();
-            } else {
-              logsContainer.innerHTML = '<div class="log-empty">No logs yet...</div>';
-              statsDiv.textContent = 'Lines: 0 | Visible: 0';
-            }
-            scrollToBottom();
-          } else if (data.type === 'log') {
-            // Remove "no logs" message if present
-            const emptyMsg = logsContainer.querySelector('.log-empty');
-            if (emptyMsg) {
-              logsContainer.removeChild(emptyMsg);
-            }
-            
-            const processedLine = processLogLine(data.line);
-            const div = document.createElement('div');
-            div.className = 'log-line';
-            div.setAttribute('data-original-text', processedLine);
-            div.textContent = processedLine;
-            logsContainer.appendChild(div);
-            
-            // Apply filter and search to the new line
-            applyFilterAndSearch();
-            scrollToBottom();
-          }
-        } catch (err) {
-          console.error('Failed to parse log message:', err, event.data);
-        }
-      };
-
-      eventSource.onerror = (err) => {
-        console.error('SSE error:', err);
-        logsContainer.innerHTML = '<div class="error-msg">Connection lost. Reconnecting in 3 seconds...</div>';
-        eventSource.close();
-        setTimeout(connectToStream, 3000);
-      };
+      // Logs can contain arbitrary user input. Never interpret a match or its
+      // surrounding text as HTML, even when the search includes punctuation.
+      line.replaceChildren();
+      let offset = 0;
+      let highlights = 0;
+      for (const result of text.matchAll(match)) {
+        const mark = document.createElement('mark');
+        mark.textContent = result[0];
+        line.append(text.slice(offset, result.index), mark);
+        offset = result.index + result[0].length;
+        if (++highlights === 50) break;
+      }
+      line.append(text.slice(offset));
     }
 
-    connectToStream();
+    function appendLine(raw) {
+      const line = document.createElement('div');
+      line.className = 'log-line';
+      if (/\[(?:ERROR|BE-ERR|FE-ERR)\]/.test(raw)) line.classList.add('error');
+      else if (raw.includes('[WARN]')) line.classList.add('warning');
+      line.dataset.text = localTime(raw);
+      renderLine(line);
+      lines.append(line);
+      while (lines.childElementCount > maxLines) {
+        if (!lines.firstElementChild.hidden) visible--;
+        lines.firstElementChild.remove();
+      }
+    }
+
+    function refresh() {
+      const total = lines.childElementCount;
+      empty.hidden = visible > 0;
+      empty.textContent = total ? 'No lines match this filter.' : 'Waiting for logs…';
+      stats.textContent = visible + ' of ' + total + ' lines';
+      if (following) logs.scrollTop = logs.scrollHeight;
+    }
+
+    function applySearch() {
+      const pattern = search.value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      match = pattern ? new RegExp(pattern, 'gi') : null;
+      visible = 0;
+      for (const line of lines.children) renderLine(line);
+      refresh();
+    }
+
+    function setFollow(active) {
+      following = active;
+      followButton.setAttribute('aria-pressed', String(active));
+    }
+
+    function clearView() {
+      lines.replaceChildren();
+      visible = 0;
+      refresh();
+    }
+
+    logs.addEventListener('scroll', () => {
+      if (following && logs.scrollHeight - logs.scrollTop - logs.clientHeight > 40) setFollow(false);
+    });
+    followButton.addEventListener('click', () => {
+      setFollow(!following);
+      refresh();
+    });
+    document.getElementById('clear').addEventListener('click', clearView);
+    filter.addEventListener('input', applySearch);
+    search.addEventListener('input', applySearch);
+    document.addEventListener('keydown', event => {
+      if (event.key === 'Escape') {
+        search.value = filter.value = '';
+        applySearch();
+      }
+    });
+
+    function connect() {
+      source?.close();
+      retry.hidden = true;
+      statusLabel.textContent = 'Connecting…';
+      statusLabel.dataset.state = '';
+      source = new EventSource('/api/config/logs/stream');
+      source.onopen = () => {
+        statusLabel.textContent = 'Live';
+        statusLabel.dataset.state = 'live';
+      };
+      source.onmessage = event => {
+        const data = JSON.parse(event.data);
+        if (data.type === 'init') {
+          clearView();
+          data.logs.forEach(appendLine);
+        } else if (data.type === 'log') {
+          appendLine(data.line);
+        }
+        refresh();
+      };
+      source.onerror = () => {
+        const closed = source.readyState === EventSource.CLOSED;
+        statusLabel.dataset.state = 'offline';
+        statusLabel.textContent = closed ? 'Disconnected. Check your admin session.' : 'Reconnecting…';
+        retry.hidden = !closed;
+      };
+    }
+    retry.addEventListener('click', connect);
+    window.addEventListener('pagehide', () => source.close());
+    window.addEventListener('pageshow', event => { if (event.persisted) connect(); });
+    connect();
   </script>
 </body>
 </html>

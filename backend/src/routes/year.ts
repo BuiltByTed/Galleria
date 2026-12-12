@@ -12,6 +12,7 @@ const router = Router();
 // Get current year from server
 router.get('/api/current-year', (req, res) => {
   const currentYear = new Date().getFullYear();
+  res.set('Cache-Control', 'no-cache');
   res.json({ year: currentYear });
 });
 

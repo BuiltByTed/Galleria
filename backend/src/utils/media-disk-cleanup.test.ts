@@ -5,12 +5,14 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
+  isMediaFilename,
   isVideoFilename,
   removeMediaDiskAssets,
   videoPosterFilename,
@@ -27,6 +29,56 @@ test("isVideoFilename and videoPosterFilename", () => {
   assert.equal(isVideoFilename("shot.jpg"), false);
   assert.equal(videoPosterFilename("clip.mp4"), "clip.jpg");
   assert.equal(videoPosterFilename("my.video.webm"), "my.video.jpg");
+});
+
+test("existing media names are validated without rewriting punctuation or case", () => {
+  for (const filename of ["my_file.jpg", "My File.JPG", "naïve.webp", "My.trip-2026.mov"]) {
+    assert.equal(isMediaFilename(filename), true);
+  }
+  for (const filename of [null, 42, "", "../A.jpg", "folder\\A.jpg", ".jpg", "bad\0.jpg", "A.html"]) {
+    assert.equal(isMediaFilename(filename), false);
+  }
+});
+
+test("a failed cleanup never removes the original or follows an album symlink", () => {
+  const root = mkdtempSync(path.join(tmpdir(), "galleria-media-safety-"));
+  try {
+    const photosDir = path.join(root, "photos");
+    const optimizedDir = path.join(root, "optimized");
+    const album = "Trip";
+    const filename = "My Photo.jpg";
+    const opts = { photosDir, optimizedDir, album, filename };
+    touch(path.join(photosDir, album, filename), "orig");
+    touch(path.join(root, "other", filename), "untouched");
+    mkdirSync(path.join(optimizedDir, "thumbnail"), { recursive: true });
+    symlinkSync(path.join(root, "other"), path.join(optimizedDir, "thumbnail", album), "dir");
+    assert.throws(() => removeMediaDiskAssets(opts), /Invalid media directory/);
+    assert.equal(readFileSync(path.join(root, "other", filename), "utf8"), "untouched");
+    assert.equal(readFileSync(path.join(photosDir, album, filename), "utf8"), "orig");
+    assert.throws(() => removeMediaDiskAssets({ ...opts, album: ".." }));
+    assert.throws(() => removeMediaDiskAssets({ ...opts, filename: "../other.jpg" }));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("deleting a legacy video leaves a matching JPEG's variants intact", () => {
+  const root = mkdtempSync(path.join(tmpdir(), "galleria-media-shared-poster-"));
+  try {
+    const photosDir = path.join(root, "photos");
+    const optimizedDir = path.join(root, "optimized");
+    const album = "Trip";
+    touch(path.join(photosDir, album, "River.mp4"));
+    touch(path.join(photosDir, album, "River.jpg"));
+    const download = path.join(optimizedDir, "download", album, "River.jpg");
+    touch(download, "preserve");
+    const result = removeMediaDiskAssets({ photosDir, optimizedDir, album, filename: "River.mp4" });
+    assert.equal(result.originalDeleted, true);
+    assert.deepEqual(result.posterRemoved, []);
+    assert.equal(readFileSync(download, "utf8"), "preserve");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("removeMediaDiskAssets deletes photo original and same-name optimized only", () => {

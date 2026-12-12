@@ -1,3 +1,5 @@
+import { formatMessage } from '../shared/log-message.js';
+
 /**
  * Simple logger for server.js (plain JavaScript, not TypeScript)
  * Mirrors the functionality of src/utils/logger.ts
@@ -46,10 +48,6 @@ function initLogger(level) {
 // Initialize from environment variable
 const logLevel = process.env.LOG_LEVEL || 'info';
 initLogger(logLevel);
-
-function formatMessage(level, ...args) {
-  return `[${level}] ${args.join(' ')}`;
-}
 
 function error(...args) {
   if (currentLogLevel >= LogLevel.ERROR && currentLogLevel !== LogLevel.SILENT) {

@@ -1,147 +1,82 @@
-/**
- * Modal Controls Component
- * Renders the top control buttons: info, copy link, download, play/pause, fullscreen, close
- */
-
-import React from 'react';
 import { useTranslation } from 'react-i18next';
-import { Photo } from './types';
 import {
-  InfoIcon,
-  CheckmarkIcon,
-  LinkIcon,
-  DownloadIcon,
-  PlayIcon,
-  PauseIcon,
-  FullscreenIcon,
-  CloseIcon,
+  InfoIcon, CheckmarkIcon, LinkIcon, DownloadIcon, PlayIcon,
+  PauseIcon, FullscreenIcon, CloseIcon,
 } from '../icons/';
 
 interface ModalControlsProps {
-  show: boolean;
   showInfo: boolean;
   copiedLink: boolean;
   isFullscreen: boolean;
   isAutoplay: boolean;
+  downloading: boolean;
   onToggleInfo: () => void;
-  onCopyLink: (photo: Photo) => void;
-  onDownload: (photo: Photo) => void;
-  onToggleAutoplay: () => void;
-  onToggleFullscreen: () => void;
+  onCopyLink?: () => void;
+  onDownload?: () => void;
+  onToggleAutoplay?: () => void;
+  onToggleFullscreen?: () => void;
   onClose: () => void;
-  selectedPhoto: Photo;
-  isVideo?: boolean;
-  style?: React.CSSProperties;
 }
 
-const ModalControls: React.FC<ModalControlsProps> = ({
-  show,
-  showInfo,
-  copiedLink,
-  isFullscreen,
-  isAutoplay,
-  onToggleInfo,
-  onCopyLink,
-  onDownload,
-  onToggleAutoplay,
-  onToggleFullscreen,
-  onClose,
-  selectedPhoto,
-  isVideo = false,
-  style,
-}) => {
+export default function ModalControls({
+  showInfo, copiedLink, isFullscreen, isAutoplay, downloading,
+  onToggleInfo, onCopyLink, onDownload, onToggleAutoplay, onToggleFullscreen, onClose,
+}: ModalControlsProps) {
   const { t } = useTranslation();
-  const canDownload = !isVideo && selectedPhoto.downloads_enabled !== false && Boolean(selectedPhoto.download);
-  
+  const copy = copiedLink ? t('photo.copied') : t('photo.copyLink');
+  const slideshow = isAutoplay ? t('photo.pauseSlideshow') : t('photo.playSlideshow');
+  const fullscreen = isFullscreen ? t('photo.exitFullscreen') : t('photo.fullscreen');
+
   return (
-    <div
-      className="modal-controls-top"
-      style={{ opacity: show ? 1 : 0, ...style }}
-    >
+    <div className="modal-controls-top">
       <div className="modal-controls-left">
-        {/* Info button */}
         <button
           onClick={onToggleInfo}
-          className={showInfo ? 'active' : ''}
+          aria-expanded={showInfo}
+          aria-controls={showInfo ? 'viewer-info' : undefined}
           title={t('photo.photoInformation')}
+          aria-label={t('photo.photoInformation')}
         >
-          <InfoIcon width="20" height="20" />
+          <InfoIcon />
         </button>
-
-        {/* Copy link button */}
-        <button
-          onClick={(e) => {
-            e.stopPropagation();
-            onCopyLink(selectedPhoto);
-          }}
-          title={copiedLink ? t('photo.copied') : t('photo.copyLink')}
-          className={copiedLink ? "copied" : ""}
-        >
-          {copiedLink ? (
-            <CheckmarkIcon width="20" height="20" />
-          ) : (
-            <LinkIcon width="20" height="20" />
-          )}
-        </button>
-
-        {/* Download button - hidden for videos */}
-        {canDownload && (
+        {onCopyLink && (
+          <button onClick={onCopyLink} title={copy} aria-label={copy}>
+            {copiedLink ? <CheckmarkIcon /> : <LinkIcon />}
+          </button>
+        )}
+        {onDownload && (
           <button
-            onClick={(e) => {
-              e.stopPropagation();
-              onDownload(selectedPhoto);
-            }}
+            onClick={onDownload}
+            disabled={downloading}
+            aria-busy={downloading}
             title={t('photo.downloadPhoto')}
+            aria-label={t('photo.downloadPhoto')}
           >
-            <DownloadIcon width="20" height="20" />
+            <DownloadIcon />
           </button>
         )}
       </div>
 
       <div className="modal-controls-right">
-        {/* Slideshow play/pause — next to fullscreen */}
-        <button
-          className={`slideshow-autoplay-toggle${isAutoplay ? ' active' : ''}`}
-          onClick={(e) => {
-            e.stopPropagation();
-            onToggleAutoplay();
-          }}
-          title={isAutoplay ? t('photo.pauseSlideshow') : t('photo.playSlideshow')}
-          aria-pressed={isAutoplay}
-          aria-label={isAutoplay ? t('photo.pauseSlideshow') : t('photo.playSlideshow')}
-        >
-          {isAutoplay ? (
-            <PauseIcon width="20" height="20" />
-          ) : (
-            <PlayIcon width="20" height="20" />
-          )}
-        </button>
-
-        {/* Fullscreen button */}
-        <button
-          className="fullscreen-toggle"
-          onClick={(e) => {
-            e.stopPropagation();
-            onToggleFullscreen();
-          }}
-          title={isFullscreen ? t('photo.exitFullscreen') : t('photo.fullscreen')}
-        >
-          <FullscreenIcon width="24" height="24" isExit={isFullscreen} />
-        </button>
-
-        {/* Close button */}
-        <button
-          onClick={(e) => {
-            e.stopPropagation();
-            onClose();
-          }}
-          title={t('photo.close')}
-        >
-          <CloseIcon width="24" height="24" />
+        {onToggleAutoplay && (
+          <button
+            onClick={onToggleAutoplay}
+            title={slideshow}
+            aria-pressed={isAutoplay}
+            aria-label={slideshow}
+          >
+            {isAutoplay ? <PauseIcon /> : <PlayIcon />}
+          </button>
+        )}
+        {onToggleFullscreen && (
+          <button onClick={onToggleFullscreen} title={fullscreen} aria-label={fullscreen}>
+            <FullscreenIcon isExit={isFullscreen} />
+          </button>
+        )}
+        <button onClick={onClose} title={t('photo.close')} aria-label={t('photo.close')}>
+          <CloseIcon />
         </button>
       </div>
     </div>
   );
-};
-
-export default ModalControls;
+}

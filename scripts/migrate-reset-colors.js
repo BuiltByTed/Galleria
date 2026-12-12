@@ -11,20 +11,16 @@
  * the OOBE or through the admin portal, returning them to defaults.
  */
 
-import { fileURLToPath } from 'url';
-import { dirname, join } from 'path';
-import { readFileSync, writeFileSync, existsSync } from 'fs';
-
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = dirname(__filename);
+import { dataDir, writeAtomic } from './lib/files.js';
+import { join } from 'path';
+import { readFileSync, existsSync } from 'fs';
 
 // Default colors
 const DEFAULT_PRIMARY_COLOR = '#4ade80';
 const DEFAULT_SECONDARY_COLOR = '#22c55e';
 
 // Determine config path
-const DATA_DIR = process.env.DATA_DIR || join(__dirname, '../data');
-const CONFIG_PATH = join(DATA_DIR, 'config.json');
+const CONFIG_PATH = join(dataDir, 'config.json');
 
 function runMigration() {
   console.log('Starting color reset migration...');
@@ -70,7 +66,7 @@ function runMigration() {
     config.branding.secondaryColor = DEFAULT_SECONDARY_COLOR;
 
     // Write updated config
-    writeFileSync(CONFIG_PATH, JSON.stringify(config, null, 2), 'utf8');
+    writeAtomic(CONFIG_PATH, JSON.stringify(config, null, 2));
 
     console.log('\nNew colors:');
     console.log(`  Primary:   ${DEFAULT_PRIMARY_COLOR}`);

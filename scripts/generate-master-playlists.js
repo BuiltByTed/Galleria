@@ -6,15 +6,17 @@
  */
 
 import fs from 'fs';
+import { execFileSync } from 'node:child_process';
+import { dataDir, mediaPath, writeAtomic } from './lib/files.js';
 import path from 'path';
 import { fileURLToPath } from 'url';
 
+const force = process.argv.includes('--force');
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, '..', 'data');
-const VIDEO_DIR = path.join(DATA_DIR, 'video');
-const CONFIG_PATH = path.join(DATA_DIR, 'config.json');
+const VIDEO_DIR = mediaPath('video');
+const CONFIG_PATH = path.join(dataDir, 'config.json');
 const DEFAULTS_PATH = path.join(__dirname, '..', 'config', 'config.defaults.json');
 
 // Load resolution configurations from config.json
@@ -52,6 +54,7 @@ function loadVideoResolutions() {
   const resolutions = [];
   for (const [name, cfg] of Object.entries(resolutionConfig)) {
     if (cfg.enabled) {
+      if (!/^\d{2,5}p$/.test(name)) throw new Error('Invalid resolution name');
       resolutions.push({
         name,
         height: cfg.height,
@@ -75,25 +78,42 @@ function loadVideoResolutions() {
 const RESOLUTIONS = loadVideoResolutions();
 console.log(`📹 Using ${RESOLUTIONS.length} video resolutions: ${RESOLUTIONS.map(r => r.name).join(', ')}\n`);
 
+function bitrate(value) {
+  const match = String(value).match(/^(\d+(?:\.\d+)?)([km]?)$/i);
+  if (!match || !Number(match[1])) throw new Error('Invalid bitrate');
+  return Math.round(Number(match[1]) * ({ k: 1000, m: 1000000, '': 1 }[match[2].toLowerCase()]));
+}
+
+// Probe one local transport stream. Do not pass playlist paths or arbitrary
+// URLs to ffprobe. HLS permits omitting RESOLUTION when it is unknown.
+function dimensions(directory) {
+  const segment = fs.readdirSync(directory, { withFileTypes: true })
+    .find(entry => entry.isFile() && /^segment\d+\.ts$/.test(entry.name));
+  if (!segment) return '';
+  try {
+    const result = execFileSync('ffprobe', [
+      '-v', 'error', '-protocol_whitelist', 'file', '-f', 'mpegts',
+      '-select_streams', 'v:0', '-show_entries', 'stream=width,height',
+      '-of', 'json', path.join(directory, segment.name)
+    ], { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] });
+    const { width, height } = JSON.parse(result).streams[0];
+    if (width > 0 && height > 0) return ',RESOLUTION=' + width + 'x' + height;
+  } catch {
+    console.warn('Unable to read video dimensions, omitting RESOLUTION');
+  }
+  return '';
+}
+
 function generateMasterPlaylist(videoPath, availableResolutions) {
   const masterPlaylistPath = path.join(videoPath, 'master.m3u8');
-  
   let content = '#EXTM3U\n#EXT-X-VERSION:3\n\n';
-  
   for (const resolution of availableResolutions) {
-    // Calculate bandwidth (bitrate) from the resolution settings
-    const videoBitrateKbps = parseInt(resolution.videoBitrate);
-    const audioBitrateKbps = parseInt(resolution.audioBitrate);
-    const totalBandwidth = (videoBitrateKbps + audioBitrateKbps) * 1000; // Convert to bps
-    
-    // Calculate width based on 16:9 aspect ratio
-    const width = Math.round(resolution.height * (16 / 9));
-    
-    content += `#EXT-X-STREAM-INF:BANDWIDTH=${totalBandwidth},RESOLUTION=${width}x${resolution.height}\n`;
-    content += `${resolution.name}/playlist.m3u8\n\n`;
+    const bandwidth = bitrate(resolution.videoBitrate) + bitrate(resolution.audioBitrate);
+    const size = dimensions(path.join(videoPath, resolution.name));
+    content += '#EXT-X-STREAM-INF:BANDWIDTH=' + bandwidth + size + '\n';
+    content += resolution.name + '/playlist.m3u8\n\n';
   }
-  
-  fs.writeFileSync(masterPlaylistPath, content, 'utf-8');
+  writeAtomic(masterPlaylistPath, content, 0o644);
   return availableResolutions.length;
 }
 
@@ -112,7 +132,7 @@ function scanVideoDirectory() {
   // Scan each album folder
   const albums = fs.readdirSync(VIDEO_DIR).filter(item => {
     const albumPath = path.join(VIDEO_DIR, item);
-    return fs.statSync(albumPath).isDirectory();
+    return fs.lstatSync(albumPath).isDirectory();
   });
 
   for (const album of albums) {
@@ -122,7 +142,7 @@ function scanVideoDirectory() {
     // Scan each video folder in the album
     const videos = fs.readdirSync(albumPath).filter(item => {
       const videoPath = path.join(albumPath, item);
-      return fs.statSync(videoPath).isDirectory();
+      return fs.lstatSync(videoPath).isDirectory();
     });
 
     for (const video of videos) {
@@ -130,7 +150,7 @@ function scanVideoDirectory() {
       const masterPlaylistPath = path.join(videoPath, 'master.m3u8');
 
       // Check if master playlist already exists
-      if (fs.existsSync(masterPlaylistPath)) {
+      if (!force && fs.existsSync(masterPlaylistPath)) {
         console.log(`   ⏭️  ${video} - already has master.m3u8`);
         skipped++;
         continue;
@@ -140,8 +160,8 @@ function scanVideoDirectory() {
         // Check which resolution directories exist
         const availableResolutions = [];
         for (const resolution of RESOLUTIONS) {
-          const resolutionPlaylistPath = path.join(videoPath, resolution.name, 'playlist.m3u8');
-          if (fs.existsSync(resolutionPlaylistPath)) {
+          const resolutionPlaylistPath = mediaPath('video', album, video, resolution.name, 'playlist.m3u8');
+          if (fs.lstatSync(resolutionPlaylistPath, { throwIfNoEntry: false })?.isFile()) {
             availableResolutions.push(resolution);
           }
         }
@@ -169,6 +189,7 @@ function scanVideoDirectory() {
   console.log(`   ⏭️  Skipped: ${skipped}`);
   console.log(`   ❌ Errors: ${errors}`);
   console.log('='.repeat(60));
+  if (errors) process.exitCode = 1;
 }
 
 // Run the script

@@ -1,52 +1,43 @@
-/**
- * Backend i18n Configuration
- * Uses i18next with fs backend to load translations from frontend locale files
- */
+/** Email and notification catalogs. Both the server and maintenance scripts use this loader. */
+import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { error as logError } from './utils/logger.js';
 
-import i18next from 'i18next';
-import Backend from 'i18next-fs-backend';
-import { fileURLToPath } from 'url';
-import { dirname, join } from 'path';
-import { info, error as logError } from './utils/logger.js';
+// Prefer canonical sources when a checkout also contains an older dist/ snapshot.
+const here = dirname(fileURLToPath(import.meta.url));
+const source = join(here, '../src/i18n/locales');
+const catalogs = existsSync(source) ? source : join(here, 'i18n/locales');
+const translations = new Map<string, unknown>();
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = dirname(__filename);
+async function loadTranslations() {
+  for (const file of readdirSync(catalogs)) {
+    if (!/^[a-z]{2}\.json$/.test(file)) continue;
+    const locale = file.slice(0, -5);
+    try {
+      translations.set(locale, JSON.parse(readFileSync(join(catalogs, file), 'utf8')));
+    } catch (error) {
+      logError(`[i18n] Failed to load ${locale} translations`, error);
+    }
+  }
+  if (!translations.has('en')) throw new Error('English fallback translations are unavailable');
+}
 
-// Debug: Log the resolved path
-const localePath = join(__dirname, '../../frontend/src/i18n/locales/{{lng}}.json');
-info(`[i18n] Loading translations from: ${localePath.replace('{{lng}}', 'en')}`);
-info(`[i18n] __dirname is: ${__dirname}`);
+// Keep synchronous lookups available to standalone scripts. Server startup awaits this check.
+export const initPromise = loadTranslations();
 
-// Initialize i18next for backend use
-const initPromise = i18next
-  .use(Backend)
-  .init({
-    lng: 'en', // default language
-    fallbackLng: 'en',
-    supportedLngs: ['en', 'es', 'fr', 'de', 'ja', 'nl', 'it', 'pt', 'ru', 'zh', 'ko', 'pl', 'tr', 'sv', 'no', 'ro', 'tl', 'vi', 'id'],
-    backend: {
-      // Load from frontend locale files  
-      loadPath: localePath,
-    },
-    interpolation: {
-      escapeValue: false, // HTML will be escaped manually when needed
-    },
-    preload: ['en', 'es', 'fr', 'de', 'ja', 'nl', 'it', 'pt', 'ru', 'zh', 'ko', 'pl', 'tr', 'sv', 'no', 'ro', 'tl', 'vi', 'id'],
-  });
+function lookup(locale: string, key: string): string | undefined {
+  let value = translations.get(locale);
+  for (const part of key.split('.')) {
+    if (!value || typeof value !== 'object' || !Object.prototype.hasOwnProperty.call(value, part)) {
+      return undefined;
+    }
+    value = (value as Record<string, unknown>)[part];
+  }
+  return typeof value === 'string' && value.length ? value : undefined;
+}
 
-// Wait for initialization and log result
-initPromise
-  .then(() => {
-    // Log what languages are actually available after initialization
-    const availableLanguages = i18next.languages || [];
-    info(`[i18n] Initialized successfully with ${availableLanguages.length} languages`);
-    info(`[i18n] Available languages: ${availableLanguages.join(', ')}`);
-    
-    // Translation files verified and loaded successfully
-  })
-  .catch((err) => {
-    logError('[i18n] Failed to initialize:', err);
-  });
-
-export default i18next;
-export { initPromise };
+export function translateBackend(key: string, locale = 'en'): string {
+  const language = typeof locale === 'string' ? locale.toLowerCase().split(/[-_]/, 1)[0] : 'en';
+  return lookup(language, key) ?? lookup('en', key) ?? key;
+}

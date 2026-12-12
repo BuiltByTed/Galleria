@@ -1,46 +1,28 @@
-# Backend Dockerfile (DEPRECATED - use root Dockerfile instead)
-# This standalone backend Dockerfile is kept for compatibility but the root Dockerfile is preferred
-FROM node:22-alpine
-
-# Install build dependencies for better-sqlite3 and sharp, plus wget for health checks, ffmpeg for video processing
-RUN apk add --no-cache \
-    python3 \
-    make \
-    g++ \
-    vips-dev \
-    wget \
-    ffmpeg
-
+# Legacy standalone backend. Build from the repository root.
+FROM node:22-bookworm-slim AS base
+COPY security/remove-g3.sh /usr/local/sbin/remove-g3
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates openssl \
+    && rm -rf /var/lib/apt/lists/* && sh /usr/local/sbin/remove-g3
+ENV NODE_OPTIONS=--use-openssl-ca SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
 WORKDIR /app
 
-# Copy package files for workspace
-COPY package*.json ./
-COPY backend/package*.json ./backend/
-COPY frontend/package*.json ./frontend/
+FROM base AS build
+RUN apt-get update && apt-get install -y --no-install-recommends python3 make g++ \
+    && rm -rf /var/lib/apt/lists/*
+COPY package.json package-lock.json ./
+COPY backend/package.json ./backend/
+COPY frontend/package.json ./frontend/
+RUN npm ci --workspace=backend --include-workspace-root --omit=dev --no-fund --no-audit
 
-# Install ALL dependencies via root workspace
-RUN npm ci && \
-    echo "✓ Workspace dependencies installed" && \
-    ls -la node_modules/cors node_modules/express || (echo "ERROR: Backend dependencies missing!" && exit 1)
-
-# Rebuild native modules for correct architecture
-RUN npm rebuild better-sqlite3 --build-from-source
-
-# Install tsx globally to run TypeScript directly
-RUN npm install -g tsx
-
-# Copy source code
+FROM base
+RUN apt-get update && apt-get install -y --no-install-recommends wget ffmpeg \
+    && rm -rf /var/lib/apt/lists/* && sh /usr/local/sbin/remove-g3
+COPY --from=build /app/ ./
 COPY backend/ ./backend/
 COPY scripts/ ./scripts/
 COPY config/ ./config/
 COPY shared/ ./shared/
-
-# Expose port
+ENV NODE_ENV=production HOST=0.0.0.0 PORT=3001
 EXPOSE 3001
-
-# Set working directory to backend
 WORKDIR /app/backend
-
-# Use tsx to run TypeScript directly (no compilation needed)
-CMD ["tsx", "src/server.ts"]
-
+CMD ["node", "--import", "tsx", "src/server.ts"]

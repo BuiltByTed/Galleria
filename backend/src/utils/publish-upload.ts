@@ -1,5 +1,6 @@
 import fs from "fs";
 import path from "path";
+import { isMediaFilename, posterKey } from "./media-disk-cleanup.js";
 
 export interface PublishedUpload {
   filename: string;
@@ -30,19 +31,23 @@ export async function publishUploadWithoutOverwrite(
   albumPath: string,
   preferredFilename: string
 ): Promise<PublishedUpload> {
-  if (
-    path.basename(preferredFilename) !== preferredFilename ||
-    !path.extname(preferredFilename)
-  ) {
-    throw new Error("Upload filename must be a basename with an extension");
+  if (!isMediaFilename(preferredFilename)) {
+    throw new Error("Invalid upload filename");
   }
 
+  // Keep the snapshot and link together on this server's event loop. Otherwise
+  // simultaneous uploads of Trip.mp4 and Trip.jpg can overwrite each other's
+  // thumbnail and modal preview even though their original filenames differ.
+  const existingPosters = posterKey(preferredFilename)
+    ? new Set(fs.readdirSync(albumPath).map(posterKey))
+    : null;
   for (let attempt = 0; ; attempt += 1) {
     const filename = filenameForAttempt(preferredFilename, attempt);
+    if (existingPosters?.has(posterKey(filename))) continue;
     const destPath = path.join(albumPath, filename);
 
     try {
-      await fs.promises.link(stagedPath, destPath);
+      fs.linkSync(stagedPath, destPath);
       return { filename, destPath };
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === "EEXIST") {

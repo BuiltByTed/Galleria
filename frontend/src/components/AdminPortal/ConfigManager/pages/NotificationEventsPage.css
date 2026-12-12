@@ -1,33 +1,33 @@
-/* Notification Events Page Styles */
+.notification-category {
+  margin-bottom: 1.5rem;
+}
 
-/* Desktop: Allow descriptions to wrap to multiple lines */
+.notification-category h3 {
+  margin: 0;
+  font-size: 1.15rem;
+}
+
+.notification-category > p {
+  color: #b5bbc5;
+  margin: -0.5rem 0 0;
+}
+
+.notification-events-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr));
+  column-gap: 1.5rem;
+}
+
+.notification-events-grid > div {
+  border-top: 1px solid rgb(255 255 255 / 10%);
+  padding: 1rem 0;
+}
+
 .notification-event-description {
-  line-height: 1.4;
-  word-wrap: break-word;
-  overflow-wrap: break-word;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  margin: 0.35rem 0 0;
+  padding-inline-start: 3.5rem;
+  color: #b5bbc5;
+  font-size: 0.9rem;
 }
-
-/* Mobile: Give more width to event labels and toggles */
-@media (max-width: 768px) {
-  .notification-event-description {
-    display: none;
-  }
-
-  /* Remove minimum width constraint on mobile */
-  .notification-events-grid {
-    grid-template-columns: 1fr !important;
-  }
-
-  /* Remove padding from settings page for more horizontal space */
-  .settings-page {
-    padding-left: 0.5rem !important;
-    padding-right: 0.5rem !important;
-  }
-
-  /* Adjust settings section margins */
-  .settings-section {
-    margin-left: 0 !important;
-    margin-right: 0 !important;
-  }
-}
-

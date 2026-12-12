@@ -8,12 +8,15 @@
  * - Translate it (force AI translation)
  */
 
-import { readFileSync, writeFileSync } from "fs";
+import { flattenLocale, getNestedValue, setNestedValue, readLocale, writeJson } from "./translation-utils.js";
+import { readFileSync, existsSync } from "fs";
 import { join, dirname } from "path";
 import { fileURLToPath } from "url";
 import readline from "readline";
 import OpenAI from "openai";
 import "dotenv/config";
+import { languages as LANGUAGE_NAMES } from "./translation-languages.js";
+import { translateBatch } from "./translate-batch.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -21,64 +24,12 @@ const __dirname = dirname(__filename);
 const LOCALES_DIR = join(__dirname, "../frontend/src/i18n/locales");
 const WHITELIST_FILE = join(__dirname, "language-whitelist.json");
 
-const openai = new OpenAI({
-  apiKey: process.env.OPENAI_API_KEY,
-});
-
-// Language names for better UX
-const LANGUAGE_NAMES = {
-  de: "German",
-  es: "Spanish",
-  fr: "French",
-  it: "Italian",
-  nl: "Dutch",
-  pt: "Portuguese",
-  pl: "Polish",
-  ro: "Romanian",
-  sv: "Swedish",
-  no: "Norwegian",
-  tr: "Turkish",
-  id: "Indonesian",
-  vi: "Vietnamese",
-  tl: "Filipino (Tagalog)",
-  ja: "Japanese",
-  ko: "Korean",
-  ru: "Russian",
-  zh: "Chinese (Simplified)",
-};
+let openai;
 
 const UNIVERSAL_WORDS = new Set([
   "galleria", "openai", "google", "openobserve",
   "mfa", "smtp", "oauth", "api", "json", "iso",
 ]);
-
-function flattenKeys(obj, prefix = "") {
-  const keys = [];
-  for (const [key, value] of Object.entries(obj)) {
-    const fullKey = prefix ? `${prefix}.${key}` : key;
-    if (typeof value === "object" && value !== null && !Array.isArray(value)) {
-      keys.push(...flattenKeys(value, fullKey));
-    } else {
-      keys.push({ key: fullKey, value });
-    }
-  }
-  return keys;
-}
-
-function setNestedValue(obj, path, value) {
-  const keys = path.split(".");
-  const lastKey = keys.pop();
-  let current = obj;
-  
-  for (const key of keys) {
-    if (!(key in current)) {
-      current[key] = {};
-    }
-    current = current[key];
-  }
-  
-  current[lastKey] = value;
-}
 
 function isUniversalWord(str) {
   if (typeof str !== "string") return false;
@@ -96,24 +47,6 @@ function isUniversalWord(str) {
   if (str.length <= 2) return true;
   
   return false;
-}
-
-async function translateString(text, targetLang) {
-  const prompt = `Translate the following English text to ${LANGUAGE_NAMES[targetLang]}. 
-Return ONLY the translation, nothing else. If it's a technical term that should stay the same, return it unchanged.
-
-English: ${text}
-
-${LANGUAGE_NAMES[targetLang]}:`;
-
-  const response = await openai.chat.completions.create({
-    model: "gpt-4",
-    messages: [{ role: "user", content: prompt }],
-    temperature: 0.3,
-    max_tokens: 100,
-  });
-
-  return response.choices[0].message.content.trim();
 }
 
 function askQuestion(question) {
@@ -136,40 +69,29 @@ async function main() {
   console.log("╚════════════════════════════════════════════════════╝\n");
 
   // Load English reference
-  const enData = JSON.parse(readFileSync(join(LOCALES_DIR, "en.json"), "utf-8"));
-  const enFlat = flattenKeys(enData);
-  const enMap = Object.fromEntries(enFlat.map(item => [item.key, item.value]));
-
-  // Track what to keep (whitelist) per language
-  const whitelist = {};
+  const enMap = flattenLocale(readLocale(join(LOCALES_DIR, "en.json")));
+  const whitelist = existsSync(WHITELIST_FILE)
+    ? JSON.parse(readFileSync(WHITELIST_FILE, "utf8"))
+    : {};
   const translations = {};
-
-  const languages = Object.keys(LANGUAGE_NAMES).filter(lang => {
-    try {
-      readFileSync(join(LOCALES_DIR, `${lang}.json`), "utf-8");
-      return true;
-    } catch {
-      return false;
-    }
-  });
+  const languages = Object.keys(LANGUAGE_NAMES).filter(lang =>
+    existsSync(join(LOCALES_DIR, `${lang}.json`))
+  );
 
   for (const lang of languages) {
     console.log(`\n${"=".repeat(70)}`);
     console.log(`🌍 ${LANGUAGE_NAMES[lang].toUpperCase()} (${lang})`);
     console.log("=".repeat(70));
 
-    const langData = JSON.parse(readFileSync(join(LOCALES_DIR, `${lang}.json`), "utf-8"));
-    const langFlat = flattenKeys(langData);
-    const langMap = Object.fromEntries(langFlat.map(item => [item.key, item.value]));
-
-    whitelist[lang] = [];
+    const langData = readLocale(join(LOCALES_DIR, `${lang}.json`));
+    const langMap = flattenLocale(langData);
     translations[lang] = [];
 
     // Find untranslated keys
     const untranslated = [];
     for (const [key, enValue] of Object.entries(enMap)) {
       if (typeof enValue !== "string" || enValue === "") continue;
-      if (isUniversalWord(enValue)) continue;
+      if (isUniversalWord(enValue) || whitelist._common?.includes(enValue) || whitelist[lang]?.includes(enValue)) continue;
       
       const langValue = langMap[key];
       if (langValue === enValue) {
@@ -194,11 +116,14 @@ async function main() {
       
       if (answer === "k" || answer === "keep") {
         console.log(`✓ Keeping "${value}" (will be whitelisted)`);
-        whitelist[lang].push(value);
+        whitelist[lang] ??= [];
+        if (!whitelist[lang].includes(value)) whitelist[lang].push(value);
       } else if (answer === "t" || answer === "translate") {
         console.log("🔄 Translating...");
         try {
-          const translated = await translateString(value, lang);
+          openai ??= new OpenAI();
+          const response = await translateBatch(openai, LANGUAGE_NAMES[lang], { [key]: value });
+          const translated = response[key];
           console.log(`   Suggested translation: "${translated}"`);
           
           const confirm = await askQuestion("   Accept? (y/n): ");
@@ -207,11 +132,11 @@ async function main() {
             console.log("✓ Translation accepted");
           } else {
             console.log("✗ Translation rejected, keeping original");
-            whitelist[lang].push(value);
           }
         } catch (error) {
-          console.log(`✗ Translation failed: ${error.message}`);
-          whitelist[lang].push(value);
+          const reason = error instanceof OpenAI.APIError ? `OpenAI request failed (${error.status ?? "connection"})` : error.message;
+          console.log(`✗ Translation failed: ${reason}`);
+          process.exitCode = 1;
         }
       } else {
         console.log("⊘ Skipped");
@@ -224,7 +149,7 @@ async function main() {
   console.log("SAVING RESULTS");
   console.log("=".repeat(70));
 
-  writeFileSync(WHITELIST_FILE, JSON.stringify(whitelist, null, 2), "utf-8");
+  writeJson(WHITELIST_FILE, whitelist);
   console.log(`\n✓ Whitelist saved to: ${WHITELIST_FILE}`);
 
   // Apply translations
@@ -233,14 +158,17 @@ async function main() {
     if (items.length === 0) continue;
     
     const langPath = join(LOCALES_DIR, `${lang}.json`);
-    const langData = JSON.parse(readFileSync(langPath, "utf-8"));
+    const langData = readLocale(langPath);
     
-    for (const { key, translated } of items) {
+    for (const { key, original, translated } of items) {
+      if (getNestedValue(langData, key) !== original) {
+        throw new Error(`${lang}.json: ${key} was edited during review. Skipping save.`);
+      }
       setNestedValue(langData, key, translated);
       totalTranslations++;
     }
     
-    writeFileSync(langPath, JSON.stringify(langData, null, 2) + "\n", "utf-8");
+    writeJson(langPath, langData);
     console.log(`✓ Applied ${items.length} translation(s) to ${lang}.json`);
   }
 
@@ -251,6 +179,9 @@ async function main() {
   console.log("3. If needed, update the validator with language-specific whitelists\n");
 }
 
-main().catch(console.error);
+main().catch(error => {
+  console.error(error.message);
+  process.exitCode = 1;
+});
 
 

@@ -6,22 +6,19 @@
 import { getDatabase } from '../database.js';
 import { sendNotificationToUser } from '../push-notifications.js';
 import { translateNotification } from '../i18n-backend.js';
-import { getAllUsers } from '../database-users.js';
+import { getActiveAdminIds } from '../database-users.js';
 import { info, error, warn } from '../utils/logger.js';
-
-const db = getDatabase();
 
 interface ShareLink {
   id: number;
   album: string;
-  secret_key: string;
-  created_at: string;
   expires_at: string | null;
   notified: number; // 0 = not notified, 1 = notified
 }
 
 // Store active timers by share link ID
 const expiryTimers = new Map<number, NodeJS.Timeout>();
+const notifying = new Set<number>();
 
 // Maximum setTimeout delay (about 24.8 days in milliseconds)
 const MAX_TIMEOUT_MS = 2147483647;
@@ -30,9 +27,9 @@ const MAX_TIMEOUT_MS = 2147483647;
  * Send notification to all admins about an expired share link
  */
 async function notifyExpiredLink(link: ShareLink): Promise<void> {
-  const admins = getAllUsers().filter(u => u.role === 'admin');
+  const admins = getActiveAdminIds();
 
-  for (const admin of admins) {
+  for (const adminId of admins) {
     const title = await translateNotification(
       'notifications.backend.shareLinkExpiredTitle',
       { albumName: link.album }
@@ -42,7 +39,7 @@ async function notifyExpiredLink(link: ShareLink): Promise<void> {
       { albumName: link.album }
     );
 
-    await sendNotificationToUser(admin.id, {
+    await sendNotificationToUser(adminId, {
       title,
       body,
       icon: '/icon-192.png',
@@ -51,79 +48,40 @@ async function notifyExpiredLink(link: ShareLink): Promise<void> {
       requireInteraction: false
     }, 'shareLinkExpired');
   }
-
-  info(`[ShareLinkExpiryTracker] Notified admins about expired link for album: ${link.album}`);
 }
 
 /**
  * Schedule a timer for a specific share link expiration
  */
 function scheduleExpiryTimer(link: ShareLink): void {
-  if (!link.expires_at) {
-    return; // No expiration, nothing to schedule
+  cancelShareLinkExpiryTimer(link.id);
+  if (!link.expires_at || link.notified !== 0 || notifying.has(link.id)) return;
+
+  const delay = Date.parse(link.expires_at) - Date.now();
+  if (!Number.isFinite(delay)) {
+    warn(`[ShareLinkExpiryTracker] Invalid expiry for link ${link.id}`);
+    return;
   }
 
-  // Clear existing timer if any
-  const existingTimer = expiryTimers.get(link.id);
-  if (existingTimer) {
-    clearTimeout(existingTimer);
-    expiryTimers.delete(link.id);
-  }
-
-  const expiresAt = new Date(link.expires_at).getTime();
-  const now = Date.now();
-  const delay = expiresAt - now;
-
-  // If already expired, notify immediately
   if (delay <= 0) {
-    if (link.notified === 0) {
-      info(`[ShareLinkExpiryTracker] Link ${link.id} (${link.album}) already expired, notifying now`);
-      notifyExpiredLink(link).then(() => {
-        // Mark as notified
-        const updateStmt = db.prepare('UPDATE share_links SET notified = 1 WHERE id = ?');
-        updateStmt.run(link.id);
-      }).catch(err => {
-        error('[ShareLinkExpiryTracker] Failed to notify about expired link:', err);
-      });
-    }
-    return;
-  }
-
-  // If delay exceeds max setTimeout, schedule a check for later
-  if (delay > MAX_TIMEOUT_MS) {
-    info(`[ShareLinkExpiryTracker] Link ${link.id} expires in ${Math.round(delay / 86400000)} days, will recheck later`);
-    const timer = setTimeout(() => {
-      // Reload link from database and reschedule
-      const reloadStmt = db.prepare('SELECT * FROM share_links WHERE id = ?');
-      const reloadedLink = reloadStmt.get(link.id) as ShareLink | undefined;
-      if (reloadedLink) {
-        scheduleExpiryTimer(reloadedLink);
-      }
-    }, MAX_TIMEOUT_MS);
-    
-    expiryTimers.set(link.id, timer);
-    return;
-  }
-
-  // Schedule the notification
-  info(`[ShareLinkExpiryTracker] Scheduled expiry notification for link ${link.id} (${link.album}) in ${Math.round(delay / 1000)} seconds`);
-  
-  const timer = setTimeout(() => {
-    info(`[ShareLinkExpiryTracker] Link ${link.id} (${link.album}) has expired, sending notification`);
-    
-    notifyExpiredLink(link).then(() => {
-      // Mark as notified
-      const updateStmt = db.prepare('UPDATE share_links SET notified = 1 WHERE id = ?');
-      updateStmt.run(link.id);
+    notifying.add(link.id);
+    void notifyExpiredLink(link).then(() => {
+      getDatabase().prepare(
+        'UPDATE share_links SET notified = 1 WHERE id = ? AND expires_at = ?'
+      ).run(link.id, link.expires_at);
     }).catch(err => {
       error('[ShareLinkExpiryTracker] Failed to notify about expired link:', err);
-    }).finally(() => {
-      // Clean up timer
-      expiryTimers.delete(link.id);
-    });
-  }, delay);
+    }).finally(() => notifying.delete(link.id));
+    return;
+  }
 
-  expiryTimers.set(link.id, timer);
+  // Re-read on every wakeup, including short timers. Moves, deletions and
+  // renames may have changed the target since it was scheduled.
+  const timer = setTimeout(() => {
+    expiryTimers.delete(link.id);
+    scheduleNewShareLinkExpiry(link.id);
+  }, Math.min(delay, MAX_TIMEOUT_MS));
+  expiryTimers.set(link.id, timer.unref());
 }
 
 /**
@@ -134,8 +92,8 @@ export function loadAndScheduleExpiryTimers(): void {
     info('[ShareLinkExpiryTracker] Loading share links from database to schedule expiry timers...');
 
     // Find all share links with expiration dates that haven't been notified
-    const stmt = db.prepare(`
-      SELECT id, album, secret_key, created_at, expires_at, notified
+    const stmt = getDatabase().prepare(`
+      SELECT id, album, expires_at, notified
       FROM share_links
       WHERE expires_at IS NOT NULL
         AND notified = 0
@@ -167,25 +125,16 @@ export function loadAndScheduleExpiryTimers(): void {
  */
 export function scheduleNewShareLinkExpiry(linkId: number): void {
   try {
-    const stmt = db.prepare(`
-      SELECT id, album, secret_key, created_at, expires_at, notified
+    const stmt = getDatabase().prepare(`
+      SELECT id, album, expires_at, notified
       FROM share_links
       WHERE id = ?
     `);
 
     const link = stmt.get(linkId) as ShareLink | undefined;
 
-    if (!link) {
-      warn(`[ShareLinkExpiryTracker] Share link ${linkId} not found`);
-      return;
-    }
-
-    if (!link.expires_at) {
-      info(`[ShareLinkExpiryTracker] Share link ${linkId} has no expiration, skipping timer`);
-      return;
-    }
-
-    scheduleExpiryTimer(link);
+    if (link) scheduleExpiryTimer(link);
+    else cancelShareLinkExpiryTimer(linkId);
   } catch (err) {
     error('[ShareLinkExpiryTracker] Error scheduling new share link expiry:', err);
   }

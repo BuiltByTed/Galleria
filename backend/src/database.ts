@@ -5,7 +5,9 @@
 
 import { createRequire } from 'module';
 import { DB_PATH } from './config.js';
-import { info, warn, error } from './utils/logger.js';
+import { mkdirSync } from 'node:fs';
+import { dirname } from 'node:path';
+import { info, error } from './utils/logger.js';
 
 const require = createRequire(import.meta.url);
 const Database = require('better-sqlite3');
@@ -20,8 +22,21 @@ export function initializeDatabase(): any {
     return db;
   }
 
-  db = new Database(DB_PATH);
-  
+  // Several modules need the database before the setup wizard runs.
+  mkdirSync(dirname(DB_PATH), { recursive: true, mode: 0o700 });
+  const connection = new Database(DB_PATH);
+  try {
+    configureConnection(connection);
+    connection.transaction(() => initializeSchema(connection)).immediate();
+    db = connection;
+    return db;
+  } catch (err) {
+    connection.close();
+    throw err;
+  }
+}
+
+function configureConnection(db: any): void {
   // Performance optimizations
   db.pragma('journal_mode = WAL'); // Write-Ahead Logging for better concurrency
   db.pragma('synchronous = NORMAL'); // Faster writes, still safe
@@ -32,7 +47,64 @@ export function initializeDatabase(): any {
   
   // Enable foreign keys
   db.pragma('foreign_keys = ON');
-  
+}
+
+// Apply migrations together. Never expose a partially initialized connection.
+function initializeSchema(db: any): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS users (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      email TEXT NOT NULL UNIQUE,
+      password_hash TEXT,
+      auth_methods TEXT NOT NULL DEFAULT '["google"]',
+      mfa_enabled INTEGER NOT NULL DEFAULT 0,
+      totp_secret TEXT,
+      backup_codes TEXT,
+      passkeys TEXT,
+      google_id TEXT UNIQUE,
+      name TEXT,
+      picture TEXT,
+      role TEXT NOT NULL DEFAULT 'viewer',
+      is_active INTEGER NOT NULL DEFAULT 1,
+      email_verified INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'active',
+      invite_token TEXT UNIQUE,
+      invite_expires_at TEXT,
+      password_reset_token TEXT UNIQUE,
+      password_reset_expires_at TEXT,
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      last_login_at TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS mfa_attempts (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      ip_address TEXT,
+      success INTEGER NOT NULL,
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE INDEX IF NOT EXISTS idx_mfa_attempts_user ON mfa_attempts(user_id, created_at);
+    CREATE INDEX IF NOT EXISTS idx_mfa_attempts_created ON mfa_attempts(created_at);
+    DELETE FROM mfa_attempts WHERE created_at <= datetime('now', '-1 day');
+
+    CREATE TABLE IF NOT EXISTS push_subscriptions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      endpoint TEXT NOT NULL UNIQUE,
+      p256dh TEXT NOT NULL,
+      auth TEXT NOT NULL,
+      user_agent TEXT,
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      last_used_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE INDEX IF NOT EXISTS idx_push_subscriptions_user_id ON push_subscriptions(user_id);
+  `);
+
+  if (!db.pragma('table_info(users)').some((col: any) => col.name === 'is_active')) {
+    db.exec('ALTER TABLE users ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1');
+  }
+
   // Create albums table
   db.exec(`
     CREATE TABLE IF NOT EXISTS albums (
@@ -79,19 +151,17 @@ export function initializeDatabase(): any {
   `);
   
   // Add sort_order column if it doesn't exist (migration)
-  try {
+  {
     const tableInfo = db.pragma('table_info(image_metadata)');
     const hasSortOrder = tableInfo.some((col: any) => col.name === 'sort_order');
     if (!hasSortOrder) {
       info('[Database] Adding sort_order column to image_metadata...');
       db.exec('ALTER TABLE image_metadata ADD COLUMN sort_order INTEGER');
     }
-  } catch (err) {
-    warn('[Database] Could not check/add sort_order column:', err);
   }
 
   // Add media_type column if it doesn't exist (migration)
-  try {
+  {
     const tableInfo = db.pragma('table_info(image_metadata)');
     const hasMediaType = tableInfo.some((col: any) => col.name === 'media_type');
     if (!hasMediaType) {
@@ -119,56 +189,50 @@ export function initializeDatabase(): any {
       
       info('[Database] Successfully added media_type column');
     }
-  } catch (err) {
-    warn('[Database] Could not check/add media_type column:', err);
   }
   
+  if (!db.pragma('table_info(albums)').some((col: any) => col.name === 'show_on_homepage')) {
+    db.exec('ALTER TABLE albums ADD COLUMN show_on_homepage BOOLEAN NOT NULL DEFAULT 0');
+  }
+
   // Add sort_order column to albums if it doesn't exist (migration)
-  try {
+  {
     const tableInfo = db.pragma('table_info(albums)');
     const hasSortOrder = tableInfo.some((col: any) => col.name === 'sort_order');
     if (!hasSortOrder) {
       info('[Database] Adding sort_order column to albums...');
       db.exec('ALTER TABLE albums ADD COLUMN sort_order INTEGER');
     }
-  } catch (err) {
-    warn('[Database] Could not check/add sort_order column to albums:', err);
   }
 
   // Add downloads_enabled column to albums if it doesn't exist (migration)
-  try {
+  {
     const tableInfo = db.pragma('table_info(albums)');
     const hasDownloadsEnabled = tableInfo.some((col: any) => col.name === 'downloads_enabled');
     if (!hasDownloadsEnabled) {
       info('[Database] Adding downloads_enabled column to albums...');
       db.exec('ALTER TABLE albums ADD COLUMN downloads_enabled BOOLEAN NOT NULL DEFAULT 1');
     }
-  } catch (err) {
-    warn('[Database] Could not check/add downloads_enabled column to albums:', err);
   }
   
   // Add sort_order column to album_folders if it doesn't exist (migration)
-  try {
+  {
     const tableInfo = db.pragma('table_info(album_folders)');
     const hasSortOrder = tableInfo.some((col: any) => col.name === 'sort_order');
     if (!hasSortOrder) {
       info('[Database] Adding sort_order column to album_folders...');
       db.exec('ALTER TABLE album_folders ADD COLUMN sort_order INTEGER');
     }
-  } catch (err) {
-    warn('[Database] Could not check/add sort_order column to album_folders:', err);
   }
   
   // Add folder_id column to albums if it doesn't exist (migration)
-  try {
+  {
     const tableInfo = db.pragma('table_info(albums)');
     const hasFolderId = tableInfo.some((col: any) => col.name === 'folder_id');
     if (!hasFolderId) {
       info('[Database] Adding folder_id column to albums...');
       db.exec('ALTER TABLE albums ADD COLUMN folder_id INTEGER REFERENCES album_folders(id) ON DELETE SET NULL');
     }
-  } catch (err) {
-    warn('[Database] Could not check/add folder_id column to albums:', err);
   }
   
   // Create share_links table if it doesn't exist
@@ -180,22 +244,37 @@ export function initializeDatabase(): any {
       expires_at DATETIME,
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
       notified INTEGER DEFAULT 0,
+      video_id INTEGER REFERENCES image_metadata(id) ON DELETE CASCADE,
       FOREIGN KEY (album) REFERENCES albums(name) ON DELETE CASCADE ON UPDATE CASCADE
     )
   `);
   
   // Add notified column to share_links if it doesn't exist (migration)
-  try {
+  {
     const shareLinksTableInfo = db.pragma('table_info(share_links)');
     const hasNotifiedColumn = shareLinksTableInfo.some((col: any) => col.name === 'notified');
     if (!hasNotifiedColumn) {
       info('[Database] Adding notified column to share_links...');
       db.exec('ALTER TABLE share_links ADD COLUMN notified INTEGER DEFAULT 0');
     }
-  } catch (err) {
-    warn('[Database] Could not check/add notified column to share_links:', err);
   }
   
+  // NULL preserves existing album-wide links. A video link cannot survive a
+  // move to another album or conversion to a photo. On album renames the
+  // parent row cascades to share_links before image_metadata is updated.
+  if (!db.pragma('table_info(share_links)').some((col: any) => col.name === 'video_id')) {
+    db.exec('ALTER TABLE share_links ADD COLUMN video_id INTEGER REFERENCES image_metadata(id) ON DELETE CASCADE');
+  }
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_share_links_video ON share_links(video_id);
+    CREATE TRIGGER IF NOT EXISTS revoke_moved_video_links
+    AFTER UPDATE OF album, media_type ON image_metadata
+    BEGIN
+      DELETE FROM share_links WHERE video_id = NEW.id
+        AND (album <> NEW.album OR NEW.media_type <> 'video');
+    END;
+  `);
+
   // Create album_view_counts table for milestone tracking
   db.exec(`
     CREATE TABLE IF NOT EXISTS album_view_counts (
@@ -221,8 +300,6 @@ export function initializeDatabase(): any {
   info('[Database] SQLite database initialized at:', DB_PATH);
   info('[Database] WAL mode enabled for better performance');
   info('[Database] All tables and migrations applied');
-  
-  return db;
 }
 
 /**
@@ -243,22 +320,22 @@ export function saveImageMetadata(
   filename: string,
   title: string | null,
   description: string | null,
-  mediaType: 'photo' | 'video' = 'photo'
+  mediaType?: 'photo' | 'video'
 ): void {
   const db = getDatabase();
   
   const stmt = db.prepare(`
     INSERT INTO image_metadata (album, filename, title, description, media_type)
-    VALUES (?, ?, ?, ?, ?)
+    VALUES (?, ?, ?, ?, COALESCE(?, 'photo'))
     ON CONFLICT(album, filename) 
     DO UPDATE SET 
       title = excluded.title,
       description = excluded.description,
-      media_type = excluded.media_type,
+      media_type = COALESCE(?, image_metadata.media_type),
       updated_at = CURRENT_TIMESTAMP
   `);
   
-  stmt.run(album, filename, title, description, mediaType);
+  stmt.run(album, filename, title, description, mediaType ?? null, mediaType ?? null);
 }
 
 /**
@@ -282,6 +359,10 @@ export function getImageMetadata(album: string, filename: string): {
   `);
   
   return stmt.get(album, filename) as any;
+}
+
+export function getImageMetadataById(id: number): ReturnType<typeof getImageMetadata> {
+  return getDatabase().prepare('SELECT * FROM image_metadata WHERE id = ?').get(id);
 }
 
 /**
@@ -411,10 +492,16 @@ export function moveImageMetadata(
             "SELECT MAX(sort_order) as max_sort FROM image_metadata WHERE album = ?"
           )
           .get(toAlbum) as { max_sort: number | null };
-        nextSort =
-          maxRow?.max_sort !== null && maxRow?.max_sort !== undefined
-            ? maxRow.max_sort + 1
-            : 0;
+        nextSort = (maxRow.max_sort ?? -1) + 1;
+
+        // Null sort keys display after every numbered item. Preserve their
+        // current filename order before assigning the appended item's key.
+        const unsorted = db.prepare(`
+          SELECT id FROM image_metadata
+          WHERE album = ? AND sort_order IS NULL ORDER BY filename
+        `).all(toAlbum) as { id: number }[];
+        const assignOrder = db.prepare('UPDATE image_metadata SET sort_order = ? WHERE id = ?');
+        for (const row of unsorted) assignOrder.run(nextSort++, row.id);
       }
 
       const result = db
@@ -474,6 +561,15 @@ export function saveAlbum(name: string, published: boolean = false): void {
   stmt.run(name, published ? 1 : 0);
 }
 
+// Public visibility requires both the album and its containing folder.
+// Treat dangling references in older databases as private.
+const publishedAlbum = `a.published = 1 AND (a.folder_id IS NULL OR EXISTS (
+  SELECT 1 FROM album_folders f WHERE f.id = a.folder_id AND f.published = 1
+))`;
+const albumFields = `a.id, a.name, (${publishedAlbum}) AS published,
+  a.show_on_homepage, a.downloads_enabled, a.folder_id, a.sort_order,
+  a.created_at, a.updated_at`;
+
 /**
  * Get album state by name
  */
@@ -483,14 +579,16 @@ export function getAlbumState(name: string): {
   published: boolean;
   show_on_homepage: boolean;
   downloads_enabled: boolean;
+  folder_id: number | null;
+  sort_order: number | null;
   created_at: string;
   updated_at: string;
 } | undefined {
   const db = getDatabase();
   
   const stmt = db.prepare(`
-    SELECT * FROM albums 
-    WHERE name = ?
+    SELECT ${albumFields} FROM albums a
+    WHERE a.name = ?
   `);
   
   const result = stmt.get(name) as any;
@@ -519,7 +617,7 @@ export function getAllAlbums(): Array<{
   const db = getDatabase();
   
   const stmt = db.prepare(`
-    SELECT * FROM albums 
+    SELECT ${albumFields} FROM albums a
     ORDER BY 
       CASE WHEN sort_order IS NULL THEN 1 ELSE 0 END,
       sort_order ASC,
@@ -549,9 +647,9 @@ export function getPublishedAlbums(): Array<{
   const db = getDatabase();
   
   const stmt = db.prepare(`
-    SELECT * FROM albums 
-    WHERE published = 1
-    ORDER BY name
+    SELECT * FROM albums a
+    WHERE ${publishedAlbum}
+    ORDER BY a.sort_order IS NULL, a.sort_order, a.name
   `);
   
   const results = stmt.all() as any[];
@@ -675,77 +773,62 @@ export function renameAlbum(oldName: string, newName: string): boolean {
   const db = getDatabase();
   
   try {
-    // Use a transaction to ensure atomicity
-    const transaction = db.transaction(() => {
-      // Update image_metadata entries
-      const metadataStmt = db.prepare(`
-        UPDATE image_metadata 
-        SET album = ? 
-        WHERE album = ?
-      `);
-      metadataStmt.run(newName, oldName);
-      
-      // Update albums table (share_links will auto-update via ON UPDATE CASCADE)
-      const albumStmt = db.prepare(`
-        UPDATE albums 
-        SET name = ? 
+    return db.transaction(() => {
+      const updated = db.prepare(`
+        UPDATE albums SET name = ?, updated_at = CURRENT_TIMESTAMP
         WHERE name = ?
-      `);
-      albumStmt.run(newName, oldName);
-    });
-    
-    transaction();
-    return true;
+      `).run(newName, oldName);
+      if (updated.changes !== 1) return false;
+
+      db.prepare(`
+        UPDATE image_metadata SET album = ?, updated_at = CURRENT_TIMESTAMP
+        WHERE album = ?
+      `).run(newName, oldName);
+      return true;
+    })();
   } catch (err) {
     error('[Database] Failed to rename album:', err);
     return false;
   }
 }
 
-/**
- * Update sort order for multiple images in an album
- */
-export function updateImageSortOrder(album: string, imageOrders: { filename: string; sort_order: number }[]): boolean {
+// A stale client may reference an item that was moved or deleted. Reject the
+// entire batch instead of committing an incomplete order and reporting success.
+function applySortOrder(
+  sql: string,
+  orders: { name: string; sort_order: number }[],
+  album?: string
+): boolean {
   const db = getDatabase();
-  
   try {
-    // First, let's see what's actually in the database for this album
-    const dbImages = db.prepare('SELECT filename FROM image_metadata WHERE album = ?').all(album) as Array<{ filename: string }>;
-    info(`[Database] Images in DB for ${album}:`, dbImages.map(i => i.filename).join(', '));
-    info(`[Database] Trying to update:`, imageOrders.map(i => i.filename).join(', '));
-    
-    // Use a transaction for atomic updates
-    // IMPORTANT: Only UPDATE existing entries, do not INSERT new ones
-    // This prevents recreating duplicate entries after cleanup
-    const transaction = db.transaction(() => {
-      const stmt = db.prepare(`
-        UPDATE image_metadata 
-        SET sort_order = ?, updated_at = CURRENT_TIMESTAMP
-        WHERE album = ? AND filename = ?
-      `);
-      
-      let updatedCount = 0;
-      let notFoundCount = 0;
-      
-      for (const { filename, sort_order } of imageOrders) {
-        const result = stmt.run(sort_order, album, filename);
-        if (result.changes > 0) {
-          updatedCount++;
-        } else {
-          notFoundCount++;
-          error(`[Database] Image not found for update: ${album}/${filename}`);
-        }
+    const seen = new Set<string>();
+    for (const { name, sort_order } of orders) {
+      if (!name || seen.has(name) || !Number.isSafeInteger(sort_order) || sort_order < 0) return false;
+      seen.add(name);
+    }
+
+    return db.transaction(() => {
+      const stmt = db.prepare(sql);
+      for (const { name, sort_order } of orders) {
+        const result = album === undefined
+          ? stmt.run(sort_order, name)
+          : stmt.run(sort_order, name, album);
+        if (result.changes !== 1) throw new Error('Stale sort order');
       }
-      
-      info(`[Database] Updated ${updatedCount} images, ${notFoundCount} not found`);
-    });
-    
-    transaction();
-    return true;
+      return true;
+    })();
   } catch (err) {
-    error('[Database] Failed to update image sort order:', err);
+    error('[Database] Failed to update sort order:', err);
     return false;
   }
+}
+
+export function updateImageSortOrder(album: string, imageOrders: { filename: string; sort_order: number }[]): boolean {
+  return applySortOrder(
+    'UPDATE image_metadata SET sort_order = ?, updated_at = CURRENT_TIMESTAMP WHERE filename = ? AND album = ?',
+    imageOrders.map(({ filename, sort_order }) => ({ name: filename, sort_order })),
+    album
+  );
 }
 
 /**
@@ -811,8 +894,8 @@ export function getImagesFromPublishedAlbums(): Array<{
   const stmt = db.prepare(`
     SELECT im.*, a.downloads_enabled AS downloads_enabled FROM image_metadata im
     INNER JOIN albums a ON im.album = a.name
-    WHERE a.published = 1
-    ORDER BY im.album, im.filename
+    WHERE ${publishedAlbum}
+    ORDER BY a.sort_order IS NULL, a.sort_order, a.name, im.sort_order IS NULL, im.sort_order, im.filename
   `);
   
   const results = stmt.all() as any[];
@@ -842,8 +925,8 @@ export function getImagesForHomepage(): Array<{
   const stmt = db.prepare(`
     SELECT im.*, a.downloads_enabled AS downloads_enabled FROM image_metadata im
     INNER JOIN albums a ON im.album = a.name
-    WHERE a.published = 1 AND a.show_on_homepage = 1
-    ORDER BY a.sort_order, a.name, im.sort_order, im.filename
+    WHERE ${publishedAlbum} AND a.show_on_homepage = 1
+    ORDER BY a.sort_order IS NULL, a.sort_order, a.name, im.sort_order IS NULL, im.sort_order, im.filename
   `);
   
   const results = stmt.all() as any[];
@@ -886,94 +969,52 @@ export function imageExistsInDB(album: string, filename: string): boolean {
  * Update sort order for multiple albums
  */
 export function updateAlbumSortOrder(albumOrders: { name: string; sort_order: number }[]): boolean {
-  const db = getDatabase();
-  
-  try {
-    // Use a transaction for atomic updates
-    const transaction = db.transaction(() => {
-      const stmt = db.prepare(`
-        UPDATE albums 
-        SET sort_order = ?, updated_at = CURRENT_TIMESTAMP
-        WHERE name = ?
-      `);
-      
-      for (const { name, sort_order } of albumOrders) {
-        stmt.run(sort_order, name);
-      }
-    });
-    
-    transaction();
-    return true;
-  } catch (err) {
-    error('[Database] Failed to update album sort order:', err);
-    return false;
-  }
+  return applySortOrder(
+    'UPDATE albums SET sort_order = ?, updated_at = CURRENT_TIMESTAMP WHERE name = ?',
+    albumOrders
+  );
 }
 
-/**
- * Create a share link for an album
- */
-export function createShareLink(album: string, expiresAt: string | null): {
+export interface ShareLink {
   id: number;
   album: string;
+  video_id: number | null;
   secret_key: string;
   expires_at: string | null;
   created_at: string;
-} {
-  const db = getDatabase();
-  
-  // Generate a secure random secret key (32 bytes = 64 hex characters)
-  const crypto = require('crypto');
-  const secretKey = crypto.randomBytes(32).toString('hex');
-  
-  const stmt = db.prepare(`
-    INSERT INTO share_links (album, secret_key, expires_at)
-    VALUES (?, ?, ?)
-  `);
-  
-  const result = stmt.run(album, secretKey, expiresAt);
-  
-  // Return the created share link
-  const getStmt = db.prepare(`
-    SELECT * FROM share_links WHERE id = ?
-  `);
-  
-  return getStmt.get(result.lastInsertRowid) as any;
 }
 
-/**
- * Get share link by secret key
- */
-export function getShareLinkBySecret(secretKey: string): {
-  id: number;
-  album: string;
-  secret_key: string;
-  expires_at: string | null;
-  created_at: string;
-} | undefined {
+export function createShareLink(
+  album: string,
+  expiresAt: string | null,
+  videoId: number | null = null
+): ShareLink {
   const db = getDatabase();
-  
-  const stmt = db.prepare(`
-    SELECT * FROM share_links 
-    WHERE secret_key = ?
-  `);
-  
-  return stmt.get(secretKey) as any;
+  const secretKey = require('node:crypto').randomBytes(32).toString('hex');
+  const link = db.prepare(`
+    INSERT INTO share_links (album, secret_key, expires_at, video_id)
+    SELECT @album, @secretKey, @expiresAt, @videoId
+    WHERE @videoId IS NULL OR EXISTS (
+      SELECT 1 FROM image_metadata
+      WHERE id = @videoId AND album = @album AND media_type = 'video'
+    )
+    RETURNING *
+  `).get({ album, secretKey, expiresAt, videoId });
+  if (!link) throw new Error('Video does not belong to this album');
+  return link;
+}
+
+export function getShareLinkBySecret(secretKey: string): ShareLink | undefined {
+  return getDatabase().prepare('SELECT * FROM share_links WHERE secret_key = ?').get(secretKey);
 }
 
 /**
  * Check if a share link is expired
  */
 export function isShareLinkExpired(shareLink: { expires_at: string | null }): boolean {
-  // If expires_at is null, link never expires
-  if (!shareLink.expires_at) {
-    return false;
-  }
-  
-  const now = new Date();
-  const expiresAt = new Date(shareLink.expires_at);
-  
-  return now > expiresAt;
+  if (shareLink.expires_at === null) return false;
+  const expiresAt = Date.parse(shareLink.expires_at);
+  return !Number.isFinite(expiresAt) || Date.now() >= expiresAt;
 }
 
 /**
@@ -1009,13 +1050,7 @@ export function deleteShareLinksForAlbum(album: string): number {
 /**
  * Get all share links for an album
  */
-export function getShareLinksForAlbum(album: string): Array<{
-  id: number;
-  album: string;
-  secret_key: string;
-  expires_at: string | null;
-  created_at: string;
-}> {
+export function getShareLinksForAlbum(album: string): ShareLink[] {
   const db = getDatabase();
   
   const stmt = db.prepare(`
@@ -1036,7 +1071,7 @@ export function deleteExpiredShareLinks(): number {
   const stmt = db.prepare(`
     DELETE FROM share_links 
     WHERE expires_at IS NOT NULL 
-    AND expires_at < datetime('now')
+    AND (julianday(expires_at) IS NULL OR julianday(expires_at) <= julianday('now'))
   `);
   
   const result = stmt.run();
@@ -1265,28 +1300,10 @@ export function setAlbumFolder(albumName: string, folderId: number | null): bool
  * Update sort order for multiple folders
  */
 export function updateFolderSortOrder(folderOrders: { name: string; sort_order: number }[]): boolean {
-  const db = getDatabase();
-  
-  try {
-    // Use a transaction for atomic updates
-    const transaction = db.transaction(() => {
-      const stmt = db.prepare(`
-        UPDATE album_folders 
-        SET sort_order = ?, updated_at = CURRENT_TIMESTAMP
-        WHERE name = ?
-      `);
-      
-      for (const { name, sort_order } of folderOrders) {
-        stmt.run(sort_order, name);
-      }
-    });
-    
-    transaction();
-    return true;
-  } catch (err) {
-    error('[Database] Failed to update folder sort order:', err);
-    return false;
-  }
+  return applySortOrder(
+    'UPDATE album_folders SET sort_order = ?, updated_at = CURRENT_TIMESTAMP WHERE name = ?',
+    folderOrders
+  );
 }
 
 /**
@@ -1340,7 +1357,7 @@ export function updateAlbumMilestone(album: string, milestone: number): void {
   
   const stmt = db.prepare(`
     UPDATE album_view_counts
-    SET last_milestone = ?, updated_at = CURRENT_TIMESTAMP
+    SET last_milestone = MAX(last_milestone, ?), updated_at = CURRENT_TIMESTAMP
     WHERE album = ?
   `);
   

@@ -4,7 +4,7 @@
  * Run this once, then use auto-translate.js to translate to all languages
  */
 
-import fs from 'fs';
+import { readLocale, writeJson, addMissingTranslations } from './translation-utils.js';
 import path from 'path';
 import { fileURLToPath } from 'url';
 
@@ -12,14 +12,15 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const enPath = path.join(__dirname, '../frontend/src/i18n/locales/en.json');
-const enData = JSON.parse(fs.readFileSync(enPath, 'utf8'));
+const enData = readLocale(enPath);
+const serverPath = path.join(__dirname, '../backend/src/i18n/locales/en.json');
+const serverData = readLocale(serverPath);
 
 // Add all notification translations
 const notifications = {
   // Push notification banner (already exists)
   // Backend notifications (already has some, adding the rest)
   backend: {
-    ...enData.notifications.backend,
     // User Deleted
     userDeletedTitle: "User Deleted",
     userDeletedBody: "A user account has been deleted",
@@ -88,7 +89,6 @@ const notifications = {
 
 // Add settings translations
 const settings = {
-  ...enData.settings,
   notifications: {
     title: "Notification Preferences",
     description: "Configure which push notifications you want to receive",
@@ -217,11 +217,10 @@ const settings = {
   }
 };
 
-// Update the data
-enData.notifications = notifications;
-enData.settings = settings;
-
-// Save
-fs.writeFileSync(enPath, JSON.stringify(enData, null, 2) + '\n');
-console.log('✅ Added all notification translations to en.json');
-console.log('📝 Run: node scripts/auto-translate.js to translate to all languages');
+// Add missing strings only. Never reset newer templates or existing UI copy.
+const serverAdded = addMissingTranslations(serverData, { notifications });
+const uiAdded = addMissingTranslations(enData, { settings });
+if (serverAdded) writeJson(serverPath, serverData);
+if (uiAdded) writeJson(enPath, enData);
+console.log(`Added ${serverAdded} backend and ${uiAdded} frontend keys.`);
+console.log('Run node scripts/sync-translation-keys.js to propagate new keys.');

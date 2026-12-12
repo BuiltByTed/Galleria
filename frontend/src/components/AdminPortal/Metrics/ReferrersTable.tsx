@@ -14,6 +14,7 @@ interface Referrer {
 
 interface ReferrersTableProps {
   referrers: Referrer[];
+  totalReferrers: number;
   expandedRows: Set<number>;
   isExpanded: boolean;
   loading?: boolean;
@@ -23,6 +24,7 @@ interface ReferrersTableProps {
 
 const ReferrersTable: React.FC<ReferrersTableProps> = ({
   referrers,
+  totalReferrers,
   expandedRows,
   isExpanded,
   loading,
@@ -39,8 +41,6 @@ const ReferrersTable: React.FC<ReferrersTableProps> = ({
     return <div className="no-data">{t('metrics.referrersTable.noData')}</div>;
   }
 
-  const totalReferrers = referrers.reduce((sum, r) => sum + r.count, 0);
-
   return (
     <>
       <div className={`metrics-table-container ${isExpanded ? 'expanded' : ''}`}>
@@ -54,7 +54,7 @@ const ReferrersTable: React.FC<ReferrersTableProps> = ({
               </tr>
             </thead>
             <tbody>
-              {referrers.map((referrer, index) => {
+              {(isExpanded ? referrers : referrers.slice(0, 5)).map((referrer, index) => {
                 const percentage = totalReferrers > 0 
                   ? ((referrer.count / totalReferrers) * 100).toFixed(1)
                   : '0';
@@ -67,7 +67,7 @@ const ReferrersTable: React.FC<ReferrersTableProps> = ({
                       style={{ cursor: 'pointer' }}
                     >
                       <td className="referrer" title={referrer.referrer}>
-                        {referrer.referrer}
+                        <button type="button" className="metric-row-toggle" aria-expanded={expanded}>{referrer.referrer || t('common.unknown')}</button>
                       </td>
                       <td className="text-right">{formatNumber(referrer.count)}</td>
                       <td className="text-right">{percentage}%</td>
@@ -99,12 +99,14 @@ const ReferrersTable: React.FC<ReferrersTableProps> = ({
           </table>
         </div>
       </div>
-      <button 
-        className="view-more-btn" 
+      {referrers.length > 5 && <button
+        type="button"
+        aria-expanded={isExpanded}
+        className="view-more-btn"
         onClick={onToggleTable}
       >
         {isExpanded ? t('metrics.viewLess') : t('metrics.viewMore')}
-      </button>
+      </button>}
     </>
   );
 };

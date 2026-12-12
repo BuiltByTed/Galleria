@@ -1,0 +1,60 @@
+.account-page {
+  display: grid;
+  place-items: center;
+  min-height: 74vh;
+  padding: clamp(.25rem, 3vw, 2rem) 0;
+  font: 1rem/1.5 system-ui, sans-serif;
+  color: #b5bec1;
+  overflow-wrap: anywhere;
+}
+.account-card {
+  --account-accent: color-mix(in srgb, var(--primary-color, #4ade80) 55%, white);
+  display: grid;
+  justify-items: start;
+  gap: 1rem;
+  width: min(100%, 30rem);
+  min-width: 0;
+  background: #1e2427;
+  border: 1px solid #3c4549;
+  border-radius: 1rem;
+  box-shadow: 0 1.5rem 5rem #0002;
+  padding: clamp(1.25rem, 4vw, 2.5rem);
+}
+.account-card h1 { color: #fff; font-size: clamp(1.4rem, 4vw, 1.75rem); line-height: 1.2; letter-spacing: -.03em; }
+.account-card > svg, .account-card a { color: var(--account-accent); text-underline-offset: .2em; }
+.account-card .account-note { width: 100%; padding: .875rem; background: #141a1c; border-radius: .5rem; font-size: .9375rem; }
+.account-note strong { display: block; color: #fff; font-weight: 600; }
+.account-card form { display: grid; gap: 1.125rem; margin: .5rem 0; width: 100%; }
+.account-card label { display: block; color: #f2f6f7; font-weight: 600; margin-bottom: .4rem; }
+.account-card small { display: block; margin-top: .4rem; font-size: .875rem; }
+.account-card input {
+  background: #13191b;
+  color: #fff;
+  padding: .75rem .875rem;
+  font: inherit;
+  border-radius: .5rem;
+  border: 1px solid #586367;
+  min-width: 0;
+  width: 100%;
+}
+.account-card .password-input-wrapper input { padding-right: 3.25rem; }
+.account-card .account-action {
+  width: 100%;
+  display: block;
+  text-align: center;
+  background: #a2edc4;
+  background: var(--account-accent);
+  color: #101618;
+  padding: .8rem 1rem;
+  border: 0;
+  border-radius: .5rem;
+  font: inherit;
+  font-weight: 650;
+  text-decoration: none;
+  cursor: pointer;
+}
+.account-card .account-action:disabled { opacity: .7; cursor: wait; }
+.account-card .account-action:hover:not(:disabled) { filter: brightness(1.1); }
+.account-card :is(button, input, a):focus-visible { outline: 2px solid var(--account-accent); outline-offset: 3px; }
+.account-card p[role=alert], .account-card[role=alert] > svg { color: #ffb4b4; }
+[data-photo-grid-theme=light] .account-page > p { color: #293033; }

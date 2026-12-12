@@ -4,8 +4,8 @@
  */
 
 import { Router, Request, Response } from 'express';
-import { requireAuth, requireAdmin } from '../auth/middleware.js';
-import { error, warn, info, debug, verbose } from '../utils/logger.js';
+import { requireAuth, requireAdmin, sessionProfile } from '../auth/middleware.js';
+import { error, warn, info, verbose } from '../utils/logger.js';
 import {
   getUserById,
   updateUser,
@@ -18,7 +18,9 @@ import {
   getPasskeyByCredentialId,
   verifyPassword,
   verifyBackupCode,
-  createUser,
+  getRecentMFAAttempts,
+  recordMFAAttempt,
+  updateLastLogin,
   getUserByEmail,
   getAllUsers,
   deleteUser,
@@ -27,7 +29,6 @@ import {
   completeInvitation,
   setPasswordResetToken,
   getUserByPasswordResetToken,
-  clearPasswordResetToken,
   resendInvitation,
   type User,
 } from '../database-users.js';
@@ -36,6 +37,7 @@ import {
   generateQRCode,
   verifyTOTP,
   generateBackupCodes,
+  shouldRequireMFA,
 } from '../auth/mfa.js';
 import {
   generatePasskeyRegistrationOptions,
@@ -56,6 +58,44 @@ import { translateNotification } from '../i18n-backend.js';
 import { destroySessionsForUser } from '../auth/session-invalidation.js';
 
 const router = Router();
+
+router.use((_req, res, next) => {
+  res.set('Cache-Control', 'private, no-store');
+  next();
+});
+
+// Never allow parseInt to turn a malformed ID into a different user's ID.
+router.param('userId', (_req, res, next, id) => {
+  if (!/^[1-9]\d*$/.test(id) || !Number.isSafeInteger(Number(id))) {
+    return res.status(400).json({ error: 'Invalid user id' });
+  }
+  next();
+});
+
+function isValidEmail(value: unknown): value is string {
+  return typeof value === 'string' && value.length <= 254 && /^[^\s@,;<>]+@[^\s@,;<>]+\.[^\s@,;<>]+$/.test(value);
+}
+
+function canResetPassword(user: User | null): user is User {
+  return !!user?.is_active && user.status === 'active' && userHasPassword(user) && isValidEmail(user.email);
+}
+
+function createLoginSession(req: Request, res: Response, user: User) {
+  // Regenerate the ID before privilege elevation for both credentials and passkeys.
+  req.session.regenerate(regenError => {
+    if (regenError) return res.status(500).json({ error: 'Session creation failed' });
+    Object.assign(req.session, {
+      userId: user.id,
+      authenticatedAt: Date.now(),
+      user: sessionProfile(user),
+    });
+    req.session.save(saveError => {
+      if (saveError) return res.status(500).json({ error: 'Session creation failed' });
+      const { id, email, name, picture } = user;
+      res.json({ success: true, user: { id, email, name, picture } });
+    });
+  });
+}
 
 /**
  * Step-up re-auth for MFA disable / backup-code mint.
@@ -108,8 +148,8 @@ async function requireSensitiveReauth(
 
   // verify_passkey
   const challengeKey = `passkey-reauth-${plan.sessionId}`;
-  const stored = challenges.get(challengeKey);
-  if (!stored || stored.userId !== user.id || stored.expires < Date.now()) {
+  const stored = takeChallenge(challengeKey, req.sessionID);
+  if (!stored || stored.userId !== user.id) {
     res.status(400).json({
       error: 'Invalid or expired passkey reauth challenge',
       code: 'passkey_challenge_invalid',
@@ -118,12 +158,12 @@ async function requireSensitiveReauth(
   }
 
   const credentialPayload = plan.credential as { id?: string };
-  if (!credentialPayload?.id) {
+  if (typeof credentialPayload?.id !== 'string' || !credentialPayload.id) {
     res.status(400).json({ error: 'Missing passkey credential', code: 'passkey_required' });
     return null;
   }
 
-  const result = getPasskeyByCredentialId(credentialPayload.id);
+  const result = findPasskey(credentialPayload.id);
   if (!result || result.user.id !== user.id) {
     res.status(400).json({ error: 'Passkey not found', code: 'passkey_not_found' });
     return null;
@@ -134,15 +174,14 @@ async function requireSensitiveReauth(
     stored.challenge,
     result.passkey.credentialPublicKey,
     result.passkey.counter
-  );
+  ).catch(() => null);
 
-  if (!verification.verified) {
+  if (!verification?.verified ||
+      !updatePasskeyCounter(user.id, result.passkey.id, verification.authenticationInfo.newCounter)) {
     res.status(401).json({ error: 'Passkey verification failed', code: 'passkey_invalid' });
     return null;
   }
 
-  updatePasskeyCounter(user.id, result.passkey.id, verification.authenticationInfo.newCounter);
-  challenges.delete(challengeKey);
   // Refresh authenticatedAt so subsequent sensitive ops in-window succeed without re-prompt.
   (req.session as any).authenticatedAt = Date.now();
   return true;
@@ -177,35 +216,40 @@ async function notifyAllAdmins(title: string, body: string, tag: string, notific
  * Helper to get user ID from either Passport session or credential session
  */
 function getUserIdFromRequest(req: Request): number | null {
-  // Check credential session first (has database ID directly)
-  if ((req.session as any)?.userId) {
-    return parseInt((req.session as any).userId);
-  }
-  
-  // Check Passport session (Google OAuth) - need to look up by email
-  if (req.user && (req.user as any).email) {
-    const email = (req.user as any).email;
-    const user = getUserByEmail(email);
-    return user ? user.id : null;
-  }
-  
-  return null;
+  // All protected handlers use the numeric ID supplied by requireAuth/requireAdmin.
+  return (req.user as { id?: number })?.id ?? null;
 }
 
-// Store temporary challenges in memory (in production, use Redis or session store)
-const challenges = new Map<string, { challenge: string; userId?: number; user?: User; expires: number }>();
+type Challenge = {
+  challenge: string;
+  userId?: number;
+  sessionId?: string;
+  backupCodes?: string[];
+  expires: number;
+};
+const challenges = new Map<string, Challenge>();
 
-// Clean up expired challenges every 5 minutes
+// Consume before the asynchronous WebAuthn verification, so parallel requests
+// cannot both validate the same assertion (including zero-counter passkeys).
+function takeChallenge(key: string, sessionId?: string) {
+  const challenge = challenges.get(key);
+  if (!challenge || challenge.sessionId !== sessionId) return;
+  challenges.delete(key);
+  if (challenge.expires > Date.now()) return challenge;
+}
+
+function findPasskey(id: string) {
+  // Legacy registration encoded the library's base64url ID a second time.
+  return getPasskeyByCredentialId(id) ??
+    getPasskeyByCredentialId(Buffer.from(id).toString('base64url'));
+}
+
 setInterval(() => {
   const now = Date.now();
-  
-  // Clean challenges
-  for (const [key, value] of challenges.entries()) {
-    if (value.expires < now) {
-      challenges.delete(key);
-    }
+  for (const [key, value] of challenges) {
+    if (value.expires <= now) challenges.delete(key);
   }
-}, 5 * 60 * 1000);
+}, 5 * 60 * 1000).unref();
 
 /**
  * Get location from IP address using GeoIP
@@ -277,7 +321,7 @@ async function trackFailedLogin(email: string, ipAddress: string): Promise<void>
         location: location || 'Unknown'
       }
     );
-    warn(`[Auth] Failed login attempt for ${email} from ${ipAddress}${location ? ` (${location})` : ''}`);
+    warn('[Auth] Failed login attempt');
   } catch (err) {
     error('[Auth] Failed to send failed login notification:', err);
   }
@@ -288,117 +332,41 @@ async function trackFailedLogin(email: string, ipAddress: string): Promise<void>
  */
 router.post('/login', async (req: Request, res: Response) => {
   try {
-    const { password, mfaToken } = req.body;
-    const identifier = req.body.username ?? req.body.email;
-    const email = typeof identifier === "string" ? identifier.trim() : "";
-    const ipAddress = req.ip || req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'unknown';
-    const ipString = Array.isArray(ipAddress) ? ipAddress[0] : ipAddress;
-
-    if (!email || typeof password !== 'string' || !password) {
+    const { username, email, password, mfaToken } = req.body ?? {};
+    const identifier = username ?? email;
+    const login = typeof identifier === 'string' ? identifier.trim() : '';
+    const ip = req.ip || req.socket.remoteAddress || 'unknown';
+    if (!login || login.length > 254 || typeof password !== 'string' || !password) {
       return res.status(400).json({ error: 'Missing username or password' });
     }
 
-    // Find user by email
-    const user = getUserByEmail(email);
-
-    if (!user) {
-      await trackFailedLogin(email, ipString);
+    const user = getUserByEmail(login);
+    if (!user?.is_active || user.status !== 'active' || !verifyPassword(user, password)) {
+      void trackFailedLogin(login, ip);
       return res.status(401).json({ error: 'Invalid credentials' });
     }
 
-    // Check if user is active
-    if (!user.is_active) {
-      await trackFailedLogin(email, ipString);
-      return res.status(401).json({ error: 'Account is disabled' });
-    }
-
-    // Verify password
-    if (!verifyPassword(user, password)) {
-      await trackFailedLogin(email, ipString);
-      return res.status(401).json({ error: 'Invalid credentials' });
-    }
-
-    // Check if MFA is enabled
     if (user.mfa_enabled) {
       if (!mfaToken) {
-        // Store user in temporary challenge for MFA verification
-        const sessionId = crypto.randomUUID();
-        challenges.set(`mfa-login-${sessionId}`, {
-          challenge: sessionId,
-          userId: user.id,
-          user: user,
-          expires: Date.now() + 5 * 60 * 1000, // 5 minutes
-        });
-        
-        return res.status(401).json({ 
-          requiresMFA: true,
-          sessionId,
-          message: 'MFA verification required'
-        });
+        // The client resubmits the credentials with the code. Never cache a user row.
+        return res.status(401).json({ requiresMFA: true, message: 'MFA verification required' });
       }
-
-      // Verify MFA token
-      if (!user.totp_secret || !verifyTOTP(user.totp_secret, mfaToken)) {
-        // Try backup code
-        if (!verifyBackupCode(user, mfaToken)) {
-          await trackFailedLogin(email, ipString);
-          return res.status(401).json({ error: 'Invalid MFA token' });
-        }
+      if (shouldRequireMFA(getRecentMFAAttempts(user.id))) {
+        return res.status(429).json({ error: 'Too many failed attempts. Please try again later.' });
+      }
+      const code = typeof mfaToken === 'string' ? mfaToken.trim().toUpperCase() : '';
+      const backup = code.replace(/^([A-F0-9]{4})([A-F0-9]{4})$/, '$1-$2');
+      const valid = (!!user.totp_secret && verifyTOTP(user.totp_secret, code)) ||
+        (/^[A-F0-9]{4}-[A-F0-9]{4}$/.test(backup) && verifyBackupCode(user, backup));
+      recordMFAAttempt(user.id, ip, valid);
+      if (!valid) {
+        void trackFailedLogin(login, ip);
+        return res.status(401).json({ error: 'Invalid MFA token' });
       }
     }
 
-    // Login successful — regenerate session ID before privilege elevation
-    // (prevents session fixation on a pre-planted connect.sid)
-    req.session.regenerate((regenErr) => {
-      if (regenErr) {
-        error('[Login] Session regenerate error:', regenErr);
-        return res.status(500).json({ error: 'Session creation failed' });
-      }
-
-      (req.session as any).userId = user.id;
-      (req.session as any).authenticatedAt = Date.now();
-      (req.session as any).user = {
-        id: user.id,
-        email: user.email,
-        name: user.name,
-        picture: user.picture,
-        role: user.role,
-        mfa_enabled: user.mfa_enabled,
-        passkey_enabled: user.passkeys && user.passkeys.length > 0,
-        auth_methods: user.auth_methods,
-      };
-
-      info('[Login] Creating session for user:', {
-        userId: user.id,
-        email: user.email,
-        role: user.role,
-        mfa_enabled: user.mfa_enabled,
-        sessionID: req.sessionID,
-      });
-
-      // Save session explicitly
-      req.session.save((err) => {
-        if (err) {
-          error('[Login] Session save error:', err);
-          return res.status(500).json({ error: 'Session creation failed' });
-        }
-
-        info('[Login] ✅ Session saved successfully:', {
-          sessionID: req.sessionID,
-          userId: (req.session as any).userId,
-        });
-
-        res.json({
-          success: true,
-          user: {
-            id: user!.id,
-            email: user!.email,
-            name: user!.name,
-            picture: user!.picture,
-          },
-        });
-      });
-    });
+    updateLastLogin(user.id);
+    createLoginSession(req, res, user);
   } catch (err) {
     error('[AuthExtended] Login error:', err);
     res.status(500).json({ error: 'Login failed' });
@@ -411,10 +379,10 @@ router.post('/login', async (req: Request, res: Response) => {
  */
 router.post('/invite', requireAdmin, async (req: Request, res: Response) => {
   try {
-    const { email, role } = req.body;
+    const { email, role } = req.body ?? {};
 
-    if (!email) {
-      return res.status(400).json({ error: 'Email is required' });
+    if (!isValidEmail(email)) {
+      return res.status(400).json({ error: 'A valid email is required' });
     }
 
     // Check if user already exists
@@ -422,26 +390,10 @@ router.post('/invite', requireAdmin, async (req: Request, res: Response) => {
       return res.status(400).json({ error: 'User already exists' });
     }
 
-    // Determine role - only admins can create other admins
-    let userRole = 'viewer'; // Default role
     const creatorUserId = getUserIdFromRequest(req);
-    
-    if (creatorUserId) {
-      const creator = getUserById(creatorUserId);
-      
-      if (creator && creator.role === 'admin') {
-        // Admin can set any role
-        if (role === 'admin') {
-          userRole = 'admin';
-        } else if (role === 'manager') {
-          userRole = 'manager';
-        } else {
-          userRole = 'viewer';
-        }
-      } else {
-        // Non-admin can only create viewers
-        userRole = 'viewer';
-      }
+    const userRole = role ?? 'viewer';
+    if (!['admin', 'manager', 'viewer'].includes(userRole)) {
+      return res.status(400).json({ error: 'Invalid role' });
     }
 
     // Generate invite token (secure random string)
@@ -569,7 +521,9 @@ router.post('/invite/resend/:userId', requireAdmin, async (req: Request, res: Re
     }
 
     // Update user token (either after successful email or if email is disabled)
-    resendInvitation(userId, inviteToken, expiresAt.toISOString());
+    if (!resendInvitation(userId, inviteToken, expiresAt.toISOString())) {
+      return res.status(409).json({ error: 'Invitation is no longer pending' });
+    }
 
     // Generate invite URL for manual sharing when email is disabled
     const inviteUrl = !emailEnabled ? generateInvitationUrl(inviteToken) : undefined;
@@ -594,21 +548,13 @@ router.get('/invite/:token', async (req: Request, res: Response) => {
     const { token } = req.params;
     const user = getUserByInviteToken(token);
 
-    if (!user) {
+    if (!user?.is_active || user.status !== 'invited') {
       return res.status(404).json({ error: 'Invalid invitation link' });
     }
 
     // Check if invitation has expired
-    if (user.invite_expires_at) {
-      const expiresAt = new Date(user.invite_expires_at);
-      if (expiresAt < new Date()) {
-        return res.status(400).json({ error: 'Invitation has expired' });
-      }
-    }
-
-    // Check if user has already completed signup
-    if (user.status === 'active') {
-      return res.status(400).json({ error: 'Invitation already used' });
+    if (!user.invite_expires_at || !(Date.parse(user.invite_expires_at) > Date.now())) {
+      return res.status(400).json({ error: 'Invitation has expired' });
     }
 
     res.json({
@@ -628,51 +574,31 @@ router.get('/invite/:token', async (req: Request, res: Response) => {
 router.post('/invite/:token/complete', async (req: Request, res: Response) => {
   try {
     const { token } = req.params;
-    const { name, password, totpToken, setupToken } = req.body;
+    const { name, password } = req.body ?? {};
 
-    if (!name || !password) {
+    if (typeof name !== 'string' || !name.trim() || name.length > 200 || typeof password !== 'string' || !password) {
       return res.status(400).json({ error: 'Name and password are required' });
     }
 
     // Validate password strength
-    if (password.length < 8) {
-      return res.status(400).json({ error: 'Password must be at least 8 characters' });
+    if (password.length < 8 || Buffer.byteLength(password) > 72) {
+      return res.status(400).json({ error: 'Password must be at least 8 characters and at most 72 bytes' });
     }
 
     const user = getUserByInviteToken(token);
 
-    if (!user) {
+    if (!user?.is_active || user.status !== 'invited') {
       return res.status(404).json({ error: 'Invalid invitation link' });
     }
 
     // Check if invitation has expired
-    if (user.invite_expires_at) {
-      const expiresAt = new Date(user.invite_expires_at);
-      if (expiresAt < new Date()) {
-        return res.status(400).json({ error: 'Invitation has expired' });
-      }
-    }
-
-    // Check if user has already completed signup
-    if (user.status === 'active') {
-      return res.status(400).json({ error: 'Invitation already used' });
+    if (!user.invite_expires_at || !(Date.parse(user.invite_expires_at) > Date.now())) {
+      return res.status(400).json({ error: 'Invitation has expired' });
     }
 
     // Complete the invitation (set name, password, mark as active)
-    completeInvitation(user.id, { name, password });
-
-    // If MFA setup was requested, enable it
-    if (totpToken && setupToken) {
-      const setup = challenges.get(`mfa-setup-${setupToken}`);
-      if (setup && setup.userId === user.id && setup.expires > Date.now()) {
-        // Verify TOTP token (from MFA setup during signup)
-        // Note: This allows optional MFA setup during signup
-        const { backupCodes } = req.body;
-        if (backupCodes) {
-          enableMFA(user.id, setup.challenge, backupCodes);
-          challenges.delete(`mfa-setup-${setupToken}`);
-        }
-      }
+    if (!completeInvitation(user.id, { name: name.trim(), password, token })) {
+      return res.status(409).json({ error: 'Invitation is no longer pending' });
     }
 
     // Get updated user
@@ -710,51 +636,32 @@ router.post('/invite/:token/complete', async (req: Request, res: Response) => {
  */
 router.post('/password-reset/request', async (req: Request, res: Response) => {
   try {
-    const { email } = req.body;
-
-    if (!email) {
-      return res.status(400).json({ error: 'Email is required' });
+    const email = req.body?.email;
+    if (!isValidEmail(email)) {
+      return res.status(400).json({ error: 'A valid email is required' });
     }
 
     const user = getUserByEmail(email);
-
-    // Uniform response for unknown emails and MFA accounts — do not reveal
-    // registration or MFA status. Self-service reset is only issued for
-    // non-MFA accounts; MFA recovery is via authenticated admin paths.
-    if (!user || user.mfa_enabled || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(user.email)) {
-      return res.json({ success: true, message: 'If the email exists, a password reset link has been sent' });
-    }
-
-    // Generate reset token
+    // Never couple the public response to account status, SMTP timing or failures.
+    res.json({ success: true, message: 'If the email exists, a password reset link has been sent' });
+    if (!canResetPassword(user) || user.mfa_enabled || !isEmailServiceEnabled()) return;
     const resetToken = crypto.randomBytes(32).toString('hex');
-    
-    // Set expiry to 1 hour from now
-    const expiresAt = new Date();
-    expiresAt.setHours(expiresAt.getHours() + 1);
-
-    // Reload config from disk to get latest language setting
-    reloadConfig();
-    const currentConfig = getCurrentConfig();
-    const siteLanguage = (currentConfig as any).branding?.language || 'en';
-
-    // Try to send password reset email FIRST
-    const emailSent = await sendPasswordResetEmail(user.email, resetToken, user.name, siteLanguage);
-
-    if (!emailSent) {
+    const expiresAt = new Date(Date.now() + 60 * 60 * 1000);
+    const siteLanguage = getCurrentConfig().branding?.language || 'en';
+    const sent = await sendPasswordResetEmail(user.email, resetToken, user.name, siteLanguage);
+    if (!sent) {
       error('[Password Reset] Failed to send email');
-      return res.status(500).json({ error: 'Failed to send password reset email. Please check your SMTP configuration.' });
+      return;
     }
-
-    // Only save reset token if email was sent successfully
-    setPasswordResetToken(user.id, resetToken, expiresAt.toISOString());
-
-    res.json({ 
-      success: true, 
-      message: 'If the email exists, a password reset link has been sent' 
-    });
+    // Credentials may change while awaiting the SMTP server.
+    const current = getUserById(user.id);
+    if (canResetPassword(current) && !current.mfa_enabled && current.email === user.email &&
+        current.password_hash === user.password_hash) {
+      setPasswordResetToken(user.id, resetToken, expiresAt.toISOString());
+    }
   } catch (err) {
     error('[AuthExtended] Password reset request error:', err);
-    res.status(500).json({ error: 'Failed to process password reset request' });
+    if (!res.headersSent) res.status(500).json({ error: 'Failed to process password reset request' });
   }
 });
 
@@ -766,16 +673,13 @@ router.get('/password-reset/:token', async (req: Request, res: Response) => {
     const { token } = req.params;
     const user = getUserByPasswordResetToken(token);
 
-    if (!user) {
+    if (!canResetPassword(user)) {
       return res.status(404).json({ error: 'Invalid password reset link' });
     }
 
     // Check if reset token has expired
-    if (user.password_reset_expires_at) {
-      const expiresAt = new Date(user.password_reset_expires_at);
-      if (expiresAt < new Date()) {
-        return res.status(400).json({ error: 'Password reset link has expired' });
-      }
+    if (!user.password_reset_expires_at || !(Date.parse(user.password_reset_expires_at) > Date.now())) {
+      return res.status(400).json({ error: 'Password reset link has expired' });
     }
 
     res.json({
@@ -794,36 +698,32 @@ router.get('/password-reset/:token', async (req: Request, res: Response) => {
 router.post('/password-reset/:token/complete', async (req: Request, res: Response) => {
   try {
     const { token } = req.params;
-    const { password } = req.body;
+    const { password } = req.body ?? {};
 
-    if (!password) {
+    if (typeof password !== 'string' || !password) {
       return res.status(400).json({ error: 'Password is required' });
     }
 
     // Validate password strength
-    if (password.length < 8) {
-      return res.status(400).json({ error: 'Password must be at least 8 characters' });
+    if (password.length < 8 || Buffer.byteLength(password) > 72) {
+      return res.status(400).json({ error: 'Password must be at least 8 characters and at most 72 bytes' });
     }
 
     const user = getUserByPasswordResetToken(token);
 
-    if (!user) {
+    if (!canResetPassword(user)) {
       return res.status(404).json({ error: 'Invalid password reset link' });
     }
 
     // Check if reset token has expired
-    if (user.password_reset_expires_at) {
-      const expiresAt = new Date(user.password_reset_expires_at);
-      if (expiresAt < new Date()) {
-        return res.status(400).json({ error: 'Password reset link has expired' });
-      }
+    if (!user.password_reset_expires_at || !(Date.parse(user.password_reset_expires_at) > Date.now())) {
+      return res.status(400).json({ error: 'Password reset link has expired' });
     }
 
     // Update password
-    updatePassword(user.id, password);
-    
-    // Clear reset token
-    clearPasswordResetToken(user.id);
+    if (!updatePassword(user.id, password, token)) {
+      return res.status(400).json({ error: 'Invalid or expired password reset link' });
+    }
 
     // Invalidate every existing session for this user (stolen cookies must not survive reset)
     await destroySessionsForUser(
@@ -864,14 +764,19 @@ router.post('/users/:userId/reset-mfa', requireAdmin, async (req: Request, res: 
       return res.status(404).json({ error: 'User not found' });
     }
 
+    if (userId === getUserIdFromRequest(req)) {
+      return res.status(403).json({ error: 'Use MFA settings to disable your own MFA' });
+    }
     if (!user.mfa_enabled) {
       return res.status(400).json({ error: 'User does not have MFA enabled' });
     }
 
     // Disable MFA
-    disableMFA(userId);
+    if (!disableMFA(userId)) {
+      return res.status(409).json({ error: 'Could not disable MFA' });
+    }
 
-    info(`[Admin] MFA disabled for user ${user.email} (ID: ${userId})`);
+    info(`[Admin] MFA disabled for user ID ${userId}`);
 
     // Send push notification to all admins
     await notifyAllAdmins(
@@ -907,7 +812,7 @@ router.post('/users/:userId/send-password-reset', requireAdmin, async (req: Requ
 
     // Check if user uses password authentication
     const authMethods = user.auth_methods || [];
-    if (!authMethods.includes('credentials')) {
+    if (!canResetPassword(user) || !authMethods.includes('credentials')) {
       return res.status(400).json({ error: 'User does not use password authentication' });
     }
 
@@ -933,10 +838,15 @@ router.post('/users/:userId/send-password-reset', requireAdmin, async (req: Requ
       });
     }
 
-    // Only save reset token if email was sent successfully
-    setPasswordResetToken(userId, resetToken, expiresAt.toISOString());
+    // A credential or address change during SMTP must invalidate this request too.
+    const current = getUserById(userId);
+    if (!canResetPassword(current) || current.email !== user.email ||
+        current.password_hash !== user.password_hash || current.mfa_enabled !== user.mfa_enabled ||
+        !setPasswordResetToken(userId, resetToken, expiresAt.toISOString())) {
+      return res.status(409).json({ error: 'Account changed. Please request a new password reset.' });
+    }
 
-    info(`[Admin] Password reset email sent to ${user.email} (ID: ${userId})`);
+    info(`[Admin] Password reset email sent for user ID ${userId}`);
 
     // Send push notification to all admins
     await notifyAllAdmins(
@@ -970,9 +880,9 @@ router.post('/change-password', requireAuth, async (req: Request, res: Response)
     if (!userId) {
       return res.status(401).json({ error: 'User not authenticated' });
     }
-    const { currentPassword, newPassword } = req.body;
+    const { currentPassword, newPassword } = req.body ?? {};
 
-    if (!currentPassword || !newPassword) {
+    if (typeof currentPassword !== 'string' || !currentPassword || typeof newPassword !== 'string' || !newPassword) {
       return res.status(400).json({ error: 'Missing required fields' });
     }
 
@@ -987,12 +897,14 @@ router.post('/change-password', requireAuth, async (req: Request, res: Response)
     }
 
     // Validate new password strength
-    if (newPassword.length < 8) {
-      return res.status(400).json({ error: 'New password must be at least 8 characters' });
+    if (newPassword.length < 8 || Buffer.byteLength(newPassword) > 72) {
+      return res.status(400).json({ error: 'New password must be at least 8 characters and at most 72 bytes' });
     }
 
     // Update password
-    updatePassword(userId, newPassword);
+    if (!updatePassword(userId, newPassword)) {
+      return res.status(409).json({ error: 'Password could not be changed' });
+    }
 
     // Invalidate every session for this user (including other devices / stolen cookies)
     await destroySessionsForUser(
@@ -1061,6 +973,8 @@ router.post('/mfa/setup', requireAuth, async (req: Request, res: Response) => {
     const setupToken = crypto.randomBytes(32).toString('hex');
     challenges.set(`mfa-setup-${setupToken}`, {
       challenge: secret,
+      sessionId: req.sessionID,
+      backupCodes,
       userId,
       expires: Date.now() + 10 * 60 * 1000, // 10 minutes
     });
@@ -1086,15 +1000,16 @@ router.post('/mfa/verify-setup', requireAuth, async (req: Request, res: Response
     if (!userId) {
       return res.status(401).json({ error: 'User not authenticated' });
     }
-    const { setupToken, token, backupCodes } = req.body;
+    const { setupToken, token } = req.body ?? {};
 
-    if (!setupToken || !token || !backupCodes) {
+    if (typeof setupToken !== 'string' || !setupToken || !token) {
       return res.status(400).json({ error: 'Missing required fields' });
     }
 
     // Get temporary secret
     const setup = challenges.get(`mfa-setup-${setupToken}`);
-    if (!setup || setup.userId !== userId || setup.expires < Date.now()) {
+    if (!setup?.backupCodes || setup.userId !== userId || setup.sessionId !== req.sessionID ||
+        setup.expires <= Date.now() || getUserById(userId)?.mfa_enabled) {
       return res.status(400).json({ error: 'Invalid or expired setup token' });
     }
 
@@ -1103,8 +1018,10 @@ router.post('/mfa/verify-setup', requireAuth, async (req: Request, res: Response
       return res.status(400).json({ error: 'Invalid verification code' });
     }
 
-    // Enable MFA
-    enableMFA(userId, setup.challenge, backupCodes);
+    // Use only the recovery codes generated with this secret on the server.
+    if (!enableMFA(userId, setup.challenge, setup.backupCodes)) {
+      return res.status(409).json({ error: 'Could not enable MFA' });
+    }
     challenges.delete(`mfa-setup-${setupToken}`);
 
     // Update session to reflect MFA enabled
@@ -1157,7 +1074,9 @@ router.post('/mfa/disable', requireAuth, async (req: Request, res: Response) => 
       return;
     }
 
-    disableMFA(userId);
+    if (!disableMFA(userId)) {
+      return res.status(409).json({ error: 'Could not disable MFA' });
+    }
 
     // Update session to reflect MFA disabled
     if ((req.session as any)?.user) {
@@ -1208,7 +1127,9 @@ router.post('/mfa/backup-codes', requireAuth, async (req: Request, res: Response
 
     // Generate new backup codes
     const backupCodes = generateBackupCodes();
-    enableMFA(userId, user.totp_secret!, backupCodes);
+    if (!user.totp_secret || !enableMFA(userId, user.totp_secret, backupCodes)) {
+      return res.status(409).json({ error: 'Could not generate backup codes' });
+    }
 
     res.json({ backupCodes });
   } catch (err) {
@@ -1239,21 +1160,11 @@ router.post('/passkey/register-options', requireAuth, async (req: Request, res: 
       user.passkeys || []
     );
 
-    info('[Passkey Registration] Generated options:', {
-      challengeLength: options.challenge.length,
-      challenge: options.challenge,
-      userId: options.user.id,
-      userIdLength: options.user.id.length,
-      userName: options.user.name,
-      rpId: options.rp.id,
-      rpName: options.rp.name,
-      excludeCredentialsCount: options.excludeCredentials?.length || 0,
-    });
-
     // Store challenge
-    const challengeKey = `passkey-reg-${userId}`;
+    const challengeKey = `passkey-reg-${req.sessionID}`;
     challenges.set(challengeKey, {
       challenge: options.challenge,
+      sessionId: req.sessionID,
       userId,
       expires: Date.now() + 5 * 60 * 1000, // 5 minutes
     });
@@ -1274,46 +1185,42 @@ router.post('/passkey/register-verify', requireAuth, async (req: Request, res: R
     if (!userId) {
       return res.status(401).json({ error: 'User not authenticated' });
     }
-    const { credential, name } = req.body;
+    const { credential, name } = req.body ?? {};
 
+    if (name != null && (typeof name !== 'string' || name.length > 200)) {
+      return res.status(400).json({ error: 'Invalid passkey name' });
+    }
     if (!credential) {
       return res.status(400).json({ error: 'Missing credential' });
     }
 
     // Get stored challenge
-    const challengeKey = `passkey-reg-${userId}`;
-    const stored = challenges.get(challengeKey);
-    
-    if (!stored || stored.userId !== userId || stored.expires < Date.now()) {
+    const challengeKey = `passkey-reg-${req.sessionID}`;
+    const stored = takeChallenge(challengeKey, req.sessionID);
+    if (!stored || stored.userId !== userId) {
       return res.status(400).json({ error: 'Invalid or expired challenge' });
     }
 
     // Verify registration
-    const verification = await verifyPasskeyRegistration(credential, stored.challenge);
+    const verification = await verifyPasskeyRegistration(credential, stored.challenge).catch(() => null);
 
-    if (!verification.verified || !verification.registrationInfo) {
+    if (!verification?.verified || !verification.registrationInfo) {
       return res.status(400).json({ error: 'Passkey verification failed' });
     }
 
-    // Save passkey
-    // Convert Uint8Array to base64url (URL-safe base64 without padding)
-    const credentialIDBase64 = Buffer.from(verification.registrationInfo.credential.id)
-      .toString('base64url');
-    
-    const credentialPublicKeyBase64 = Buffer.from(verification.registrationInfo.credential.publicKey)
-      .toString('base64url');
-    
+    // SimpleWebAuthn already returns an encoded ID. Only the key is binary.
+    const verified = verification.registrationInfo.credential;
     const passkey = {
       id: crypto.randomUUID(),
-      name: name || `Passkey ${Date.now()}`,
-      credentialID: credentialIDBase64,
-      credentialPublicKey: credentialPublicKeyBase64,
-      counter: verification.registrationInfo.credential.counter,
-      transports: credential.response.transports,
+      name: name?.trim() || `Passkey ${Date.now()}`,
+      credentialID: verified.id,
+      credentialPublicKey: Buffer.from(verified.publicKey).toString('base64url'),
+      counter: verified.counter,
+      transports: verified.transports,
     };
-
-    addPasskey(userId, passkey);
-    challenges.delete(challengeKey);
+    if (findPasskey(verified.id) || !addPasskey(userId, passkey)) {
+      return res.status(409).json({ error: 'Could not register this passkey' });
+    }
 
     // Get user info for notification
     const user = getUserById(userId);
@@ -1333,11 +1240,9 @@ router.post('/passkey/register-verify', requireAuth, async (req: Request, res: R
     }
 
     res.json({ success: true, passkey: { id: passkey.id, name: passkey.name } });
-  } catch (err: any) {
-    error('[AuthExtended] Passkey registration verification error:', err);
-    error('[AuthExtended] Error stack:', err.stack);
-    error('[AuthExtended] Error message:', err.message);
-    res.status(500).json({ error: err.message || 'Passkey registration failed' });
+  } catch {
+    error('[AuthExtended] Passkey registration verification error');
+    res.status(500).json({ error: 'Passkey registration failed' });
   }
 });
 
@@ -1368,6 +1273,7 @@ router.post('/passkey/reauth-options', requireAuth, async (req: Request, res: Re
     const sessionId = crypto.randomUUID();
     challenges.set(`passkey-reauth-${sessionId}`, {
       challenge: options.challenge,
+      sessionId: req.sessionID,
       userId,
       expires: Date.now() + 5 * 60 * 1000,
     });
@@ -1410,95 +1316,36 @@ router.post('/passkey/auth-options', async (req: Request, res: Response) => {
  */
 router.post('/passkey/auth-verify', async (req: Request, res: Response) => {
   try {
-    const { credential, sessionId } = req.body;
-
-    if (!credential || !sessionId) {
+    const { credential, sessionId } = req.body ?? {};
+    if (typeof credential?.id !== 'string' || !credential.id || typeof sessionId !== 'string') {
       return res.status(400).json({ error: 'Missing required fields' });
     }
 
-    // Get stored challenge
-    const stored = challenges.get(`passkey-auth-${sessionId}`);
-    if (!stored || stored.expires < Date.now()) {
+    const stored = takeChallenge(`passkey-auth-${sessionId}`);
+    if (!stored) {
       return res.status(400).json({ error: 'Invalid or expired challenge' });
     }
 
-    // Find passkey by credential ID
-    const result = getPasskeyByCredentialId(credential.id);
-    if (!result) {
-      return res.status(400).json({ error: 'Passkey not found' });
+    const result = findPasskey(credential.id);
+    if (!result?.user.is_active || result.user.status !== 'active') {
+      return res.status(401).json({ error: 'Passkey verification failed' });
     }
 
     const { user, passkey } = result;
-
-    // Reject disabled accounts (same guard as password /login)
-    if (!user.is_active) {
-      return res.status(401).json({ error: 'Account is disabled' });
-    }
-
-    // Verify authentication
     const verification = await verifyPasskeyAuthentication(
       credential,
       stored.challenge,
       passkey.credentialPublicKey,
       passkey.counter
-    );
+    ).catch(() => null);
 
-    if (!verification.verified) {
-      return res.status(400).json({ error: 'Passkey verification failed' });
+    if (!verification?.verified ||
+        !updatePasskeyCounter(user.id, passkey.id, verification.authenticationInfo.newCounter)) {
+      return res.status(401).json({ error: 'Passkey verification failed' });
     }
 
-    // Update counter
-    updatePasskeyCounter(user.id, passkey.id, verification.authenticationInfo.newCounter);
-    challenges.delete(`passkey-auth-${sessionId}`);
-
-    // Create session — regenerate ID before privilege elevation (session fixation)
-    req.session.regenerate((regenErr) => {
-      if (regenErr) {
-        error('[Passkey Login] Session regenerate error:', regenErr);
-        return res.status(500).json({ error: 'Session creation failed' });
-      }
-
-      (req.session as any).userId = user.id;
-      (req.session as any).authenticatedAt = Date.now();
-      (req.session as any).user = {
-        id: user.id,
-        email: user.email,
-        name: user.name,
-        picture: user.picture,
-        role: user.role,
-        mfa_enabled: user.mfa_enabled,
-        passkey_enabled: user.passkeys && user.passkeys.length > 0,
-        auth_methods: user.auth_methods,
-      };
-
-      info('[Passkey Login] Creating session for user:', {
-        userId: user.id,
-        email: user.email,
-        role: user.role,
-        mfa_enabled: user.mfa_enabled,
-        sessionID: req.sessionID,
-      });
-
-      // Save session explicitly
-      req.session.save((err) => {
-        if (err) {
-          error('[Passkey Login] Session save error:', err);
-          return res.status(500).json({ error: 'Session creation failed' });
-        }
-
-        info('[Passkey Login] ✅ Session saved successfully');
-
-        res.json({
-          success: true,
-          user: {
-            id: user.id,
-            email: user.email,
-            name: user.name,
-            picture: user.picture,
-          },
-        });
-      });
-    });
+    updateLastLogin(user.id);
+    createLoginSession(req, res, user);
   } catch (err) {
     error('[AuthExtended] Passkey auth verification error:', err);
     res.status(500).json({ error: 'Passkey authentication failed' });
@@ -1556,6 +1403,9 @@ router.delete('/passkey/:id', requireAuth, async (req: Request, res: Response) =
       }
     }
 
+    if (user && user.passkeys?.length === 1 && !userHasPassword(user) && !user.google_id) {
+      return res.status(409).json({ error: 'Cannot remove your only sign-in method' });
+    }
     const success = removePasskey(userId, passkeyId);
 
     if (!success) {
@@ -1596,18 +1446,9 @@ router.get('/users', requireAdmin, (req: Request, res: Response) => {
       // Determine display status based on user state
       let displayStatus = null;
       
-      if (user.status === 'invited') {
-        // Check if invite has expired
-        if (user.invite_expires_at) {
-          const expiresAt = new Date(user.invite_expires_at);
-          if (expiresAt < new Date()) {
-            displayStatus = 'invite_expired';
-          } else {
-            displayStatus = 'invited';
-          }
-        } else {
-          displayStatus = 'invited';
-        }
+      if (user.status === 'invited' || user.status === 'invite_expired') {
+        displayStatus = user.status === 'invited' && user.invite_expires_at &&
+          Date.parse(user.invite_expires_at) > Date.now() ? 'invited' : 'invite_expired';
       }
       
       return {
@@ -1651,8 +1492,9 @@ router.get('/users/:userId/invite-link', requireAdmin, (req: Request, res: Respo
       return res.status(400).json({ error: 'User has no pending invitation' });
     }
 
-    if (!user.invite_token) {
-      return res.status(404).json({ error: 'Invitation token not found' });
+    if (!user.invite_token || !user.invite_expires_at ||
+        !(Date.parse(user.invite_expires_at) > Date.now()) || user.status !== 'invited') {
+      return res.status(400).json({ error: 'Resend this invitation to generate a valid link' });
     }
 
     res.json({ inviteUrl: generateInvitationUrl(user.invite_token) });
@@ -1714,7 +1556,7 @@ router.delete('/users/:userId', requireAdmin, async (req: Request, res: Response
       'user-deleted'
     );
     
-    info(`[User Management] User ${targetUser.email} (ID: ${userId}) deleted by user ID: ${currentUserId}`);
+    info(`[User Management] User ID ${userId} deleted by user ID: ${currentUserId}`);
     
     res.json({
       success: true,
@@ -1732,7 +1574,7 @@ router.delete('/users/:userId', requireAdmin, async (req: Request, res: Response
 router.patch('/users/:userId/role', requireAdmin, async (req: Request, res: Response) => {
   try {
     const userId = parseInt(req.params.userId);
-    const { role } = req.body;
+    const { role } = req.body ?? {};
     const currentUserId = getUserIdFromRequest(req);
     
     if (!currentUserId) {
@@ -1757,9 +1599,11 @@ router.patch('/users/:userId/role', requireAdmin, async (req: Request, res: Resp
     }
     
     // Update user role
-    updateUser(userId, { role });
+    if (!updateUser(userId, { role })) {
+      return res.status(409).json({ error: 'Could not update user role' });
+    }
     
-    info(`[User Management] User ${targetUser.email} (ID: ${userId}) role changed to ${role} by user ID: ${currentUserId}`);
+    info(`[User Management] User ID ${userId} role changed to ${role} by user ID: ${currentUserId}`);
 
     // Send push notification to all admins
     await notifyAllAdmins(

@@ -5,10 +5,12 @@
  */
 
 import { Router } from 'express';
+import { DATA_DIR } from '../config.js';
+import { publicLinks } from '../utils/external-links.js';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { error, warn, info, debug, verbose } from '../utils/logger.js';
+import { error } from '../utils/logger.js';
 
 const router = Router();
 
@@ -22,15 +24,13 @@ const __dirname = path.dirname(__filename);
  */
 const getExternalPages = () => {
   try {
-    // Use DATA_DIR from environment or default to project_root/data
-    const dataDir = process.env.DATA_DIR || path.join(__dirname, '../../../data');
-    const configPath = path.join(dataDir, 'config.json');
+    const configPath = path.join(DATA_DIR, 'config.json');
     const defaultsPath = path.join(__dirname, '../../../config/config.defaults.json');
     
     const configFile = fs.existsSync(configPath) ? configPath : defaultsPath;
     const data = fs.readFileSync(configFile, 'utf8');
     const config = JSON.parse(data);
-    return { externalLinks: config.externalLinks || [] };
+    return { externalLinks: publicLinks(config.externalLinks) };
   } catch (err) {
     error('[ExternalPages] Failed to read external links from config:', err);
     return { externalLinks: [] };

@@ -8,7 +8,7 @@
  * Works with BOTH frontend and backend translation files.
  */
 
-import { readFileSync, readdirSync, statSync } from "fs";
+import { readFileSync, readdirSync, lstatSync } from "fs";
 import { join, dirname } from "path";
 import { fileURLToPath } from "url";
 
@@ -72,7 +72,8 @@ function getAllCodeFiles(dirPath, fileList = []) {
   for (const file of files) {
     const filePath = join(dirPath, file);
     try {
-      const stat = statSync(filePath);
+      const stat = lstatSync(filePath);
+      if (stat.isSymbolicLink()) continue;
       if (stat.isDirectory()) {
         // Skip node_modules and other common directories
         if (!file.startsWith('.') && file !== 'node_modules' && file !== 'dist') {
@@ -278,6 +279,7 @@ function main() {
 
   for (const result of results) {
     if (result.error) {
+      process.exitCode = 1;
       console.log(`${result.name}: ${colors.red}Error - ${result.error}${colors.reset}`);
       continue;
     }
@@ -305,8 +307,9 @@ function main() {
     : 0;
   console.log(`  Unused percentage: ${overallPercent}%`);
 
-  // Exit with error code if unused keys found
+  // Dynamic keys may have no literal references.
   if (totalUnused > 0) {
+    console.warn("Check dynamic references before removing any keys.");
     process.exit(1);
   }
 }

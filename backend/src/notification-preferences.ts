@@ -6,7 +6,6 @@
  */
 
 import { getCurrentConfig } from './config.js';
-import { info, warn } from './utils/logger.js';
 
 export interface NotificationPreferences {
   // Security & Authentication
@@ -50,7 +49,7 @@ export interface NotificationPreferences {
   versionUpdate: boolean;
 }
 
-// Default preferences - all enabled by default
+// Defaults for new installations and keys missing from older configurations
 export const DEFAULT_NOTIFICATION_PREFERENCES: NotificationPreferences = {
   // Security & Authentication - all enabled (important)
   userInvited: true,
@@ -94,38 +93,24 @@ export const DEFAULT_NOTIFICATION_PREFERENCES: NotificationPreferences = {
 };
 
 /**
- * Get notification preferences from config
- * Falls back to defaults if not configured
+ * Ignore retired keys and malformed values in older configurations. Reading
+ * preferences must never rewrite config.json or reset unrelated choices.
  */
-export function getNotificationPreferences(): NotificationPreferences {
-  try {
-    const config = getCurrentConfig();
-    const prefs = (config as any).notificationPreferences;
-    
-    if (!prefs) {
-      info('[NotificationPreferences] No preferences found in config, using defaults');
-      return { ...DEFAULT_NOTIFICATION_PREFERENCES };
+export function normalizeNotificationPreferences(value: unknown): NotificationPreferences {
+  const result = { ...DEFAULT_NOTIFICATION_PREFERENCES };
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return result;
+  const prefs = value as Partial<NotificationPreferences>;
+  for (const key of Object.keys(result) as (keyof NotificationPreferences)[]) {
+    const preference = prefs[key];
+    if (typeof preference === 'boolean' && Object.prototype.hasOwnProperty.call(prefs, key)) {
+      result[key] = preference;
     }
-    
-    // Filter out invalid keys (from old versions) to prevent validation errors
-    const validKeys = Object.keys(DEFAULT_NOTIFICATION_PREFERENCES);
-    const filteredPrefs: Record<string, boolean> = {};
-    
-    for (const key of validKeys) {
-      if (key in prefs) {
-        filteredPrefs[key] = prefs[key];
-      }
-    }
-    
-    // Merge with defaults to ensure all keys exist
-    return {
-      ...DEFAULT_NOTIFICATION_PREFERENCES,
-      ...filteredPrefs
-    };
-  } catch (err) {
-    warn('[NotificationPreferences] Error loading preferences, using defaults:', err);
-    return { ...DEFAULT_NOTIFICATION_PREFERENCES };
   }
+  return result;
+}
+
+export function getNotificationPreferences(): NotificationPreferences {
+  return normalizeNotificationPreferences(getCurrentConfig().notificationPreferences);
 }
 
 /**

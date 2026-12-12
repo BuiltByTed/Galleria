@@ -34,3 +34,12 @@ test('keeps the local calendar date west of UTC', () => {
     assert.equal(formatLocalDate(localMidnight), '2026-07-29');
   });
 });
+
+test('keeps custom album names and legacy metrics usable without inherited object keys', async () => {
+  const { normalizeAlbumName, formatDurationDetailed } = await import('../src/utils/metricsHelpers.ts');
+  assert.equal(normalizeAlbumName('japan'), 'Japan');
+  for (const name of ['JAPAN', 'constructor', '__proto__']) assert.equal(normalizeAlbumName(name), name);
+  assert.equal(formatDurationDetailed(-1), '00:00:00');
+  assert.equal(formatDurationDetailed(NaN), '00:00:00');
+  assert.equal(formatDurationDetailed(3661000), '01:01:01');
+});

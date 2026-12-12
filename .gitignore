@@ -10,6 +10,7 @@ node_modules/
 # Production
 /build
 /dist
+/backend/dist/
 
 # Generated albums data (dynamically created by frontend)
 frontend/public/albums-data/
@@ -27,15 +28,14 @@ frontend/public/apple-touch-icon.png
 # Misc
 .DS_Store
 .env
-.env.local
-.env.development.local
-.env.test.local
-.env.production.local
+.env.*
+!.env.example
 
 # Config (track only config.defaults.json, used as template/defaults)
 data/
 data-backup-*/
 config/config.local.json
+config/config.json
 
 # Installation analytics tracking
 .installation-analytics.json
@@ -68,4 +68,4 @@ restart.log
 .idea/
 .vscode/
 *.swp
-*.swo 
+*.swo

@@ -8,16 +8,21 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { createRequire } from 'module';
+import { dataDir } from './lib/files.js';
 
 const require = createRequire(import.meta.url);
 const Database = require('better-sqlite3');
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const DB_PATH = path.join(__dirname, '../data/gallery.db');
+const DB_PATH = path.join(dataDir, 'gallery.db');
 const JSON_DIR = path.join(__dirname, '../frontend/dist/albums-data');
 
-const albumName = process.argv[2] || 'Animals';
+const albumName = process.argv[2];
+if (!albumName || !/^[a-zA-Z0-9 _-]+$/.test(albumName) || /^(homepage|albums-list|_metadata)$/i.test(albumName)) {
+  console.error('Usage: node scripts/compare-db-and-json.js <album-name>');
+  process.exit(1);
+}
 
 const db = new Database(DB_PATH, { readonly: true });
 
@@ -72,6 +77,7 @@ try {
   if (inDbNotJson.length === 0 && inJsonNotDb.length === 0) {
     console.log('✅ Database and JSON are in sync!');
   } else {
+    process.exitCode = 1;
     console.log(`\n⚠️  Mismatch detected! Run: node scripts/generate-static-json.js`);
   }
   

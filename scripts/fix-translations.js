@@ -10,7 +10,8 @@
  * 4. Creates backup files before modifying
  */
 
-import { readFileSync, writeFileSync, copyFileSync, readdirSync } from "fs";
+import { getNestedValue, setNestedValue, deleteNestedKey, readLocale, writeJson } from "./translation-utils.js";
+import { copyFileSync, readdirSync } from "fs";
 import { join, dirname } from "path";
 import { fileURLToPath } from "url";
 
@@ -52,47 +53,12 @@ function getAllKeys(obj, prefix = "") {
 }
 
 /**
- * Get value from nested object using dot notation
- */
-function getNestedValue(obj, path) {
-  return path.split(".").reduce((current, key) => current?.[key], obj);
-}
-
-/**
- * Set value in nested object using dot notation
- */
-function setNestedValue(obj, path, value) {
-  const keys = path.split(".");
-  const lastKey = keys.pop();
-  const target = keys.reduce((current, key) => {
-    if (!(key in current)) {
-      current[key] = {};
-    }
-    return current[key];
-  }, obj);
-  target[lastKey] = value;
-}
-
-/**
- * Remove key from nested object using dot notation
- */
-function deleteNestedKey(obj, path) {
-  const keys = path.split(".");
-  const lastKey = keys.pop();
-  const target = keys.reduce((current, key) => current?.[key], obj);
-  if (target && lastKey in target) {
-    delete target[lastKey];
-  }
-}
-
-/**
  * Load and parse a JSON translation file
  */
 function loadTranslationFile(lang) {
   try {
     const filePath = join(LOCALES_DIR, `${lang}.json`);
-    const content = readFileSync(filePath, "utf-8");
-    return JSON.parse(content);
+    return readLocale(filePath);
   } catch (error) {
     log(`Error loading ${lang}.json: ${error.message}`, "red");
     return null;
@@ -105,8 +71,7 @@ function loadTranslationFile(lang) {
 function saveTranslationFile(lang, data) {
   try {
     const filePath = join(LOCALES_DIR, `${lang}.json`);
-    const content = JSON.stringify(data, null, 2) + "\n";
-    writeFileSync(filePath, content, "utf-8");
+    writeJson(filePath, data);
     return true;
   } catch (error) {
     log(`Error saving ${lang}.json: ${error.message}`, "red");
@@ -140,14 +105,6 @@ function getLanguageFiles() {
 }
 
 /**
- * Check if string is already marked as needing translation
- */
-function isMarkedAsNeedsTranslation(value) {
-  if (typeof value !== "string") return false;
-  return value.startsWith("[EN] ") || value.startsWith("[TRANSLATE] ");
-}
-
-/**
  * Mark English text for translation
  */
 function markForTranslation(englishValue) {
@@ -166,12 +123,6 @@ function fixTranslationFile(lang, referenceData, referenceKeys) {
   const data = loadTranslationFile(lang);
   if (!data) return false;
 
-  // Create backup
-  if (!createBackup(lang)) {
-    log(`  ⚠️  Could not create backup, skipping...`, "yellow");
-    return false;
-  }
-
   const existingKeys = getAllKeys(data);
   const existingSet = new Set(existingKeys);
   const referenceSet = new Set(referenceKeys);
@@ -182,6 +133,8 @@ function fixTranslationFile(lang, referenceData, referenceKeys) {
 
   let addedCount = 0;
   let removedCount = 0;
+
+  if ((missing.length || extra.length) && !createBackup(lang)) return false;
 
   // Add missing keys
   if (missing.length > 0) {
@@ -269,6 +222,7 @@ function main() {
 
   log(`✅ Successfully fixed: ${successCount}`, "green");
   if (failCount > 0) {
+    process.exitCode = 1;
     log(`❌ Failed: ${failCount}`, "red");
   }
 

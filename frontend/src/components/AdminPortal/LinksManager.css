@@ -23,12 +23,14 @@
 }
 
 .link-fields {
+  min-width: 0;
   display: flex;
   gap: 0.75rem;
   flex: 1;
 }
 
 .link-input {
+  min-width: 0;
   padding: 0.75rem 1rem;
   background: rgba(0, 0, 0, 0.3);
   border: 1px solid rgba(255, 255, 255, 0.1);
@@ -55,10 +57,11 @@
 }
 
 .link-input::placeholder {
-  color: #666;
+  color: #9ca3af;
 }
 
 .link-controls {
+  flex-wrap: wrap;
   display: flex;
   flex-direction: row;
   align-items: center;

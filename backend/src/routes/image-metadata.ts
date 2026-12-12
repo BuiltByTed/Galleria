@@ -4,29 +4,23 @@
  */
 
 import express from 'express';
-import { createRequire } from 'module';
+import * as db from '../database.js';
+import { isMediaPathPart, mediaFile } from '../utils/media-file.js';
 import { csrfProtection } from '../security.js';
 import { requireManager } from '../auth/middleware.js';
 import { generateStaticJSONFiles } from './static-json.js';
 import { invalidateAlbumCache } from './albums.js';
 import { getAlbumAccess, getValidShareLinkAlbum, isRequestAuthenticated } from '../utils/album-access.js';
-import { error, warn, info, debug, verbose } from '../utils/logger.js';
-
-const require = createRequire(import.meta.url);
-
-// Lazy import database functions to avoid loading better-sqlite3 at module init
-let dbFunctions: any = null;
-const getDbFunctions = async () => {
-  if (!dbFunctions) {
-    dbFunctions = await import('../database.js');
-  }
-  return dbFunctions;
-};
+import { error } from '../utils/logger.js';
 
 const router = express.Router();
 
 // Apply CSRF protection to all routes
 router.use(csrfProtection);
+router.use((_req, res, next) => {
+  res.set('Cache-Control', 'private, no-store');
+  next();
+});
 
 function sendAlbumAccessDenied(res: express.Response, access: { exists: boolean }): void {
   if (!access.exists) {
@@ -43,7 +37,6 @@ function sendAlbumAccessDenied(res: express.Response, access: { exists: boolean 
  */
 router.get('/all', async (req, res) => {
   try {
-    const db = await getDbFunctions();
     const metadata = db.getAllMetadata();
 
     if (isRequestAuthenticated(req)) {
@@ -81,7 +74,6 @@ router.get('/album/:album', async (req, res) => {
       return;
     }
 
-    const db = await getDbFunctions();
     const metadata = db.getAlbumMetadata(album);
     res.json(metadata);
   } catch (err) {
@@ -97,14 +89,13 @@ router.get('/album/:album', async (req, res) => {
 router.get('/:album/:filename', async (req, res) => {
   try {
     const { album, filename } = req.params;
-    const access = getAlbumAccess(req, album);
+    const access = getAlbumAccess(req, album, { video: filename });
 
     if (!access.allowed) {
       sendAlbumAccessDenied(res, access);
       return;
     }
 
-    const db = await getDbFunctions();
     const metadata = db.getImageMetadata(album, filename);
 
     if (!metadata) {
@@ -119,74 +110,46 @@ router.get('/:album/:filename', async (req, res) => {
   }
 });
 
-/**
- * POST /api/image-metadata
- * Save or update image metadata
- */
-router.post('/', requireManager, express.json(), async (req, res) => {
-  try {
-    const { album, filename, title, description } = req.body;
-    
-    if (!album || !filename) {
-      res.status(400).json({ error: 'Album and filename are required' });
-      return;
-    }
-    
-    const db = await getDbFunctions();
-    db.saveImageMetadata(album, filename, title || null, description || null);
-    
-    // Regenerate static JSON files (titles are included in JSON)
-    const appRoot = req.app.get('appRoot');
-    generateStaticJSONFiles(appRoot);
-    
-    res.json({ 
-      success: true, 
-      message: 'Metadata saved successfully' 
-    });
-  } catch (err) {
-    error('[ImageMetadata] Failed to save image metadata:', err);
-    res.status(500).json({ error: 'Failed to save metadata' });
-  }
-});
+function writeMetadata(req: express.Request, res: express.Response) {
+  const { title, description } = req.body ?? {};
+  const creating = req.method === 'POST';
+  const { album, filename } = creating ? (req.body ?? {}) : req.params;
 
-/**
- * PUT /api/image-metadata/:album/:filename
- * Update image metadata
- */
-router.put('/:album/:filename', requireManager, express.json(), async (req, res) => {
-  try {
-    const { album, filename } = req.params;
-    const { title, description } = req.body;
-    
-    const db = await getDbFunctions();
-    const success = db.updateImageMetadata(
-      album, 
-      filename, 
-      title || null, 
-      description || null
-    );
-    
-    if (!success) {
-      res.status(404).json({ error: 'Metadata not found' });
-      return;
-    }
-    
-    // Invalidate album cache so next request gets fresh data
-    invalidateAlbumCache(album);
-    
-    // Regenerate static JSON files (titles are included in JSON)
-    const appRoot = req.app.get('appRoot');
-    generateStaticJSONFiles(appRoot);
-    
-    res.json({ 
-      success: true, 
-      message: 'Metadata updated successfully' 
-    });
-  } catch (err) {
-    error('[ImageMetadata] Failed to update image metadata:', err);
-    res.status(500).json({ error: 'Failed to update metadata' });
+  if (!isMediaPathPart(album) || !isMediaPathPart(filename) ||
+      (title === undefined && description === undefined) ||
+      (title != null && typeof title !== 'string') ||
+      (description != null && typeof description !== 'string')) {
+    res.status(400).json({ error: 'Invalid media or metadata fields' });
+    return;
   }
-});
+  const item = db.getImageMetadata(album, filename);
+  if (!item && !creating) {
+    res.status(404).json({ error: 'Metadata not found' });
+    return;
+  }
+  if (!item && (!db.getAlbumState(album) ||
+      !/\.(?:jpe?g|png|gif|mp4|mov|avi|mkv|webm)$/i.test(filename) ||
+      !mediaFile(req.app.get('photosDir'), album, filename))) {
+    res.status(404).json({ error: 'Media not found' });
+    return;
+  }
+
+  // Omitted fields are unchanged. Explicit null or an empty string clears the field.
+  const nextTitle = title === undefined ? item?.title ?? null : title || null;
+  const nextDescription = description === undefined ? item?.description ?? null : description || null;
+  if (item) {
+    db.updateImageMetadata(album, filename, nextTitle, nextDescription);
+  } else {
+    const type = /\.(?:mp4|mov|avi|mkv|webm)$/i.test(filename) ? 'video' : 'photo';
+    db.saveImageMetadata(album, filename, nextTitle, nextDescription, type);
+  }
+  invalidateAlbumCache(album);
+  void generateStaticJSONFiles(req.app.get('appRoot'));
+  res.json({ success: true, message: creating ? 'Metadata saved successfully' : 'Metadata updated successfully' });
+}
+
+router.post('/', requireManager, express.json(), writeMetadata);
+router.put('/:album/:filename', requireManager, express.json(), writeMetadata);
 
 /**
  * DELETE /api/image-metadata/:album/:filename
@@ -196,7 +159,6 @@ router.delete('/:album/:filename', requireManager, async (req, res) => {
   try {
     const { album, filename } = req.params;
     
-    const db = await getDbFunctions();
     const success = db.deleteImageMetadata(album, filename);
     
     if (!success) {
@@ -204,9 +166,8 @@ router.delete('/:album/:filename', requireManager, async (req, res) => {
       return;
     }
     
-    // Regenerate static JSON files (titles are included in JSON)
-    const appRoot = req.app.get('appRoot');
-    generateStaticJSONFiles(appRoot);
+    invalidateAlbumCache(album);
+    void generateStaticJSONFiles(req.app.get('appRoot'));
     
     res.json({ 
       success: true, 

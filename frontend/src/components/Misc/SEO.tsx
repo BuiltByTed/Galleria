@@ -27,12 +27,16 @@ export function SEO({
     document.title = title;
 
     // Update meta tags
+    updateMetaTag("name", "title", title);
     updateMetaTag("name", "description", description);
+    const privatePage = /^\/(?:invite|reset-password|admin|setup|shared|logs|auth)(?:\/|$)/i.test(window.location.pathname);
+    updateMetaTag("name", "robots", privatePage ? "noindex, nofollow" : "index, follow");
     updateMetaTag("property", "og:title", title);
     updateMetaTag("property", "og:description", description);
     updateMetaTag("property", "og:image", image);
     updateMetaTag("property", "og:url", url);
     updateMetaTag("property", "og:type", type);
+    updateMetaTag("property", "twitter:url", url);
     updateMetaTag("property", "twitter:title", title);
     updateMetaTag("property", "twitter:description", description);
     updateMetaTag("property", "twitter:image", image);

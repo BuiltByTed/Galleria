@@ -1,6 +1,7 @@
 import type { Request } from 'express';
-import { getAlbumState, getShareLinkBySecret, isShareLinkExpired } from '../database.js';
-import { getUserByEmail, getUserById } from '../database-users.js';
+import { getAlbumState, getImageMetadataById, getImagesInAlbum, getShareLinkBySecret,
+  isShareLinkExpired, type ShareLink } from '../database.js';
+import { currentSessionUser } from '../auth/middleware.js';
 
 type AlbumState = NonNullable<ReturnType<typeof getAlbumState>>;
 
@@ -17,28 +18,7 @@ export interface AlbumAccessResult {
  * deactivated accounts do not retain access to unpublished content.
  */
 export function isRequestAuthenticated(req: Request): boolean {
-  // Credential login: session.userId is the DB numeric id
-  if ((req.session as any)?.userId != null) {
-    const userId = Number((req.session as any).userId);
-    if (!Number.isFinite(userId)) {
-      return false;
-    }
-    const dbUser = getUserById(userId);
-    return Boolean(dbUser && dbUser.is_active);
-  }
-
-  // Passport (Google OAuth): req.user is { id: googleProfileId, email, ... }
-  if (req.isAuthenticated && req.isAuthenticated()) {
-    const sessionUser = req.user as any;
-    if (sessionUser?.email) {
-      const dbUser = getUserByEmail(sessionUser.email);
-      return Boolean(dbUser && dbUser.is_active);
-    }
-    // Cannot verify without email — do not grant content access
-    return false;
-  }
-
-  return false;
+  return Boolean(req.session && currentSessionUser(req));
 }
 
 export function getShareKeyFromRequest(req: Request): string | null {
@@ -52,27 +32,46 @@ export function getShareKeyFromRequest(req: Request): string | null {
   return shareKey;
 }
 
-export function getValidShareLinkAlbum(req: Request): string | null {
-  const shareKey = getShareKeyFromRequest(req);
+type MediaRequest = { video: string } | { poster: string };
 
-  if (!shareKey) {
-    return null;
-  }
-
-  const shareLink = getShareLinkBySecret(shareKey);
-
-  if (!shareLink || isShareLinkExpired(shareLink)) {
-    return null;
-  }
-
-  return shareLink.album;
+// A video link never falls back to an album link, even if the video was moved or deleted.
+export function getSharedVideo(link: ShareLink) {
+  if (link.video_id === null) return undefined;
+  const video = getImageMetadataById(link.video_id);
+  return video?.album === link.album && video.media_type === 'video' ? video : undefined;
 }
 
-export function hasValidShareLinkForAlbum(req: Request, albumName: string): boolean {
-  return getValidShareLinkAlbum(req) === albumName;
+export function videoPosterName(filename: string): string {
+  return filename.replace(/\.[^.]+$/, '.jpg');
 }
 
-export function getAlbumAccess(req: Request, albumName: string): AlbumAccessResult {
+// Legacy uploads can share a poster path with a JPG or another video's thumbnail.
+// Never reveal that ambiguous file to a visitor with only a single-video key.
+export function hasUniquePoster(video: { album: string; filename: string; id: number }): boolean {
+  const poster = videoPosterName(video.filename).toLowerCase();
+  return !getImagesInAlbum(video.album).some(other =>
+    other.id !== video.id &&
+    (other.media_type === 'video' ? videoPosterName(other.filename) : other.filename).toLowerCase() === poster
+  );
+}
+
+export function getValidShareLinkAlbum(req: Request, media?: MediaRequest): string | null {
+  const key = getShareKeyFromRequest(req);
+  const link = key && getShareLinkBySecret(key);
+  if (!link || isShareLinkExpired(link)) return null;
+  if (link.video_id === null) return link.album;
+  if (!media) return null;
+  const video = getSharedVideo(link);
+  if (!video) return null;
+  if ('video' in media) return video.filename === media.video ? link.album : null;
+  return media.poster === videoPosterName(video.filename) && hasUniquePoster(video) ? link.album : null;
+}
+
+export function hasValidShareLinkForAlbum(req: Request, albumName: string, media?: MediaRequest): boolean {
+  return getValidShareLinkAlbum(req, media) === albumName;
+}
+
+export function getAlbumAccess(req: Request, albumName: string, media?: MediaRequest): AlbumAccessResult {
   const albumState = getAlbumState(albumName);
 
   if (!albumState) {
@@ -101,7 +100,7 @@ export function getAlbumAccess(req: Request, albumName: string): AlbumAccessResu
     };
   }
 
-  if (hasValidShareLinkForAlbum(req, albumName)) {
+  if (hasValidShareLinkForAlbum(req, albumName, media)) {
     return {
       allowed: true,
       exists: true,

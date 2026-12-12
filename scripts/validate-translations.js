@@ -11,6 +11,7 @@
  * 5. Provides a summary report
  */
 
+import { getNestedValue, readLocale } from "./translation-utils.js";
 import { readFileSync, readdirSync } from "fs";
 import { join, dirname } from "path";
 import { fileURLToPath } from "url";
@@ -53,20 +54,12 @@ function getAllKeys(obj, prefix = "") {
 }
 
 /**
- * Get value from nested object using dot notation
- */
-function getNestedValue(obj, path) {
-  return path.split(".").reduce((current, key) => current?.[key], obj);
-}
-
-/**
  * Load and parse a JSON translation file
  */
 function loadTranslationFile(lang) {
   try {
     const filePath = join(LOCALES_DIR, `${lang}.json`);
-    const content = readFileSync(filePath, "utf-8");
-    return JSON.parse(content);
+    return readLocale(filePath);
   } catch (error) {
     log(`Error loading ${lang}.json: ${error.message}`, "red");
     return null;
@@ -203,7 +196,7 @@ function checkEmptyValues(data, lang, allKeys, referenceData) {
     const referenceValue = getNestedValue(referenceData, key);
 
     // Only flag as empty if the reference value is NOT empty
-    if (value === "" || value === null || value === undefined) {
+    if (typeof value !== "string" || !value.trim()) {
       // If reference is also empty, this is intentional (e.g., spacer)
       if (
         referenceValue !== "" &&
@@ -289,8 +282,8 @@ function validateTranslations() {
   );
 
   if (languages.length === 0) {
-    log("⚠️  No translation files found!", "yellow");
-    return;
+    log("No translation files found!", "red");
+    process.exit(1);
   }
 
   const results = [];
@@ -299,7 +292,7 @@ function validateTranslations() {
   // Validate each language
   for (const lang of languages) {
     const data = loadTranslationFile(lang);
-    if (!data) continue;
+    if (!data) process.exit(1);
 
     const keys = getAllKeys(data);
     const { missing, extra } = compareKeys(referenceKeys, keys);
@@ -475,6 +468,10 @@ function validateTranslations() {
   // Allow deployment if average completeness is > 95%
   const deploymentThreshold = 95.0;
 
+  if (results.some(result => result.missing.length || result.extra.length || result.emptyKeys.length)) {
+    log("Translation keys are missing, extra or empty.", "red");
+    process.exit(1);
+  }
   if (allValid) {
     log("🎉 All translations are complete and valid!", "green");
     process.exit(0);

@@ -2,7 +2,7 @@
  * Step-up re-authentication for sensitive account actions (MFA disable, backup codes).
  *
  * Rules (ticket #3440 / #536 class):
- * - Password present → must prove password (session alone is never enough)
+ * - Password present → password or registered passkey proof (session alone is never enough)
  * - Passwordless with passkeys → fresh passkey assertion OR recent-login window
  * - OAuth-only (no password, no passkey) → recent-login window only
  */
@@ -88,7 +88,7 @@ export function planSensitiveReauth(input: {
     typeof passkeySessionId === 'string' &&
     passkeySessionId.length > 0;
 
-  // Password accounts: always require password proof (session theft must not disable MFA).
+  // Password accounts: always require fresh proof to disable MFA.
   if (hasPassword) {
     if (passwordProvided) {
       return { action: 'verify_password', password: password as string };

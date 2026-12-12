@@ -26,22 +26,28 @@ export interface EmailConfig {
   };
 }
 
-/**
- * Translation helper function with variable interpolation
- * Replaces {{variable}} placeholders in translated strings
- */
-function t(key: string, variables?: Record<string, any>): string {
-  const locale = getGlobalLocale();
-  let translated = translateBackend(key, locale);
-  
-  // Interpolate variables
-  if (variables) {
-    Object.entries(variables).forEach(([varName, value]) => {
-      translated = translated.replace(new RegExp(`{{${varName}}}`, 'g'), String(value));
+function escapeHtml(value: string): string {
+  return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
+// Translation files contain trusted formatting like <strong>. Only interpolate
+// escaped user-supplied variables in HTML. Replace each placeholder once so a
+// display name containing {{siteName}} or $& is preserved literally.
+function translator(locale: string, html = false) {
+  return (key: string, variables: Record<string, string> = {}) =>
+    translateBackend(key, locale).replace(/{{\s*(\w+)\s*}}/g, (match, name) => {
+      if (!Object.prototype.hasOwnProperty.call(variables, name)) return match;
+      const value = String(variables[name]);
+      return html ? escapeHtml(value) : value;
     });
-  }
-  
-  return translated;
+}
+
+// Account emails contain bearer links and must have exactly one recipient.
+// Never pass a user-supplied address list to the mail transport.
+function singleMailbox(value: string): boolean {
+  return typeof value === 'string' && value.length <= 254 &&
+    /^[^\s@]+@[^\s@]+$/.test(value) && !/[,;:<>()"\\[\]\x00-\x1f\x7f]/.test(value);
 }
 
 /**
@@ -49,7 +55,7 @@ function t(key: string, variables?: Record<string, any>): string {
  */
 function getEmailConfig(): EmailConfig | null {
   const config = getCurrentConfig();
-  return (config as any).email || null;
+  return config.email || null;
 }
 
 /**
@@ -68,7 +74,7 @@ export function generateInvitationUrl(inviteToken: string): string {
 
   const frontendUrl = publicSiteUrl(config) || "http://localhost:3000";
 
-  return `${frontendUrl}/invite/${inviteToken}`;
+  return `${frontendUrl}/invite/${encodeURIComponent(inviteToken)}`;
 }
 
 /**
@@ -77,7 +83,8 @@ export function generateInvitationUrl(inviteToken: string): string {
 function createTransporter() {
   const emailConfig = getEmailConfig();
 
-  if (!emailConfig || !emailConfig.enabled) {
+  if (emailConfig?.enabled !== true || !emailConfig.smtp?.host ||
+      !singleMailbox(emailConfig.from?.address)) {
     return null;
   }
 
@@ -85,10 +92,16 @@ function createTransporter() {
     host: emailConfig.smtp.host,
     port: emailConfig.smtp.port,
     secure: emailConfig.smtp.secure,
-    auth: {
+    requireTLS: !emailConfig.smtp.secure && !!emailConfig.smtp.auth?.user,
+    auth: emailConfig.smtp.auth?.user ? {
       user: emailConfig.smtp.auth.user,
       pass: emailConfig.smtp.auth.pass,
-    },
+    } : undefined,
+    disableFileAccess: true,
+    disableUrlAccess: true,
+    connectionTimeout: 10_000,
+    greetingTimeout: 10_000,
+    socketTimeout: 30_000,
   });
 }
 
@@ -99,8 +112,9 @@ export async function sendInvitationEmail(
   toEmail: string,
   inviteToken: string,
   inviterName: string,
-  language: string = 'en'
+  language: string = getGlobalLocale()
 ): Promise<boolean> {
+  if (!singleMailbox(toEmail)) return false;
   const transporter = createTransporter();
   const emailConfig = getEmailConfig();
 
@@ -110,23 +124,23 @@ export async function sendInvitationEmail(
   }
 
   const config = getCurrentConfig();
-  const siteName = config.branding?.siteName || "Galleria";
+  const siteName = String(config.branding?.siteName || "Galleria");
 
   const frontendUrl = publicSiteUrl(config) || "http://localhost:3000";
 
-  const inviteUrl = `${frontendUrl}/invite/${inviteToken}`;
+  const inviteUrl = `${frontendUrl}/invite/${encodeURIComponent(inviteToken)}`;
 
   // Get avatar URL
   const avatarPath = config.branding?.avatarPath || "/photos/avatar.png";
-  const avatarUrl = `${frontendUrl}${avatarPath}`;
+  const avatarUrl = `${frontendUrl}/${String(avatarPath).replace(/^\/+/, '')}`;
 
-  // Get translations for the global language setting
-  const locale = getGlobalLocale();
-  info(`[Email] Sending invitation email in language: ${locale}`);
+  const t = translator(language);
+  const h = translator(language, true);
+  info(`[Email] Sending invitation email in language: ${language}`);
 
   const mailOptions = {
-    from: `"${emailConfig.from.name}" <${emailConfig.from.address}>`,
-    to: toEmail,
+    from: { name: emailConfig.from.name || siteName, address: emailConfig.from.address },
+    to: { name: '', address: toEmail },
     subject: t('email.invitation.subject', { siteName }),
     html: `
       <!DOCTYPE html>
@@ -134,7 +148,7 @@ export async function sendInvitationEmail(
       <head>
         <meta charset="utf-8">
         <meta name="viewport" content="width=device-width, initial-scale=1.0">
-        <title>${t('email.invitation.title', { siteName })}</title>
+        <title>${h('email.invitation.title', { siteName })}</title>
         <style>
           body {
             font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
@@ -159,7 +173,7 @@ export async function sendInvitationEmail(
           }
           .button {
             display: inline-block;
-            background-color: #4ade80;
+            background-color: #166534;
             color: white;
             text-decoration: none;
             padding: 12px 30px;
@@ -186,18 +200,18 @@ export async function sendInvitationEmail(
       </head>
       <body>
         <div class="container">
-          <img src="${avatarUrl}" alt="${siteName}" class="avatar" />
-          <h1>${t('email.invitation.title', { siteName })}</h1>
-          <p>${t('email.invitation.greeting')}</p>
-          <p>${t('email.invitation.body', { inviterName, siteName })}</p>
-          <p>${t('email.invitation.instructions')}</p>
-          <a href="${inviteUrl}" class="button">${t('email.invitation.button')}</a>
-          <p>${t('email.invitation.orCopyLink')}</p>
-          <div class="code">${inviteUrl}</div>
-          <p><strong>${t('email.invitation.expiry')}</strong></p>
+          <img src="${escapeHtml(avatarUrl)}" alt="${escapeHtml(siteName)}" class="avatar" />
+          <h1>${h('email.invitation.title', { siteName })}</h1>
+          <p>${h('email.invitation.greeting')}</p>
+          <p>${h('email.invitation.body', { inviterName, siteName })}</p>
+          <p>${h('email.invitation.instructions')}</p>
+          <a href="${escapeHtml(inviteUrl)}" class="button">${h('email.invitation.button')}</a>
+          <p>${h('email.invitation.orCopyLink')}</p>
+          <div class="code">${escapeHtml(inviteUrl)}</div>
+          <p><strong>${h('email.invitation.expiry')}</strong></p>
           <div class="footer">
-            <p>${t('email.invitation.footerIgnore')}</p>
-            <p>${t('email.invitation.footerAutomatic')}</p>
+            <p>${h('email.invitation.footerIgnore')}</p>
+            <p>${h('email.invitation.footerAutomatic')}</p>
           </div>
         </div>
       </body>
@@ -219,10 +233,10 @@ ${t('email.invitation.footerIgnore')}
 
   try {
     await transporter.sendMail(mailOptions);
-    info(`[Email] Invitation sent to ${toEmail}`);
+    info("[Email] Invitation sent");
     return true;
-  } catch (err) {
-    error("[Email] Failed to send invitation:", err);
+  } catch {
+    error("[Email] Failed to send invitation");
     return false;
   }
 }
@@ -234,8 +248,9 @@ export async function sendPasswordResetEmail(
   toEmail: string,
   resetToken: string,
   userName: string | null,
-  language: string = 'en'
+  language: string = getGlobalLocale()
 ): Promise<boolean> {
+  if (!singleMailbox(toEmail)) return false;
   const transporter = createTransporter();
   const emailConfig = getEmailConfig();
 
@@ -245,27 +260,27 @@ export async function sendPasswordResetEmail(
   }
 
   const config = getCurrentConfig();
-  const siteName = config.branding?.siteName || "Galleria";
+  const siteName = String(config.branding?.siteName || "Galleria");
 
   const frontendUrl = publicSiteUrl(config) || "http://localhost:3000";
 
-  const resetUrl = `${frontendUrl}/reset-password/${resetToken}`;
+  const resetUrl = `${frontendUrl}/reset-password/${encodeURIComponent(resetToken)}`;
 
   // Get avatar URL
   const avatarPath = config.branding?.avatarPath || "/photos/avatar.png";
-  const avatarUrl = `${frontendUrl}${avatarPath}`;
+  const avatarUrl = `${frontendUrl}/${String(avatarPath).replace(/^\/+/, '')}`;
 
-  // Get translations for the global language setting
-  const locale = getGlobalLocale();
-  info(`[Email] Sending password reset email in language: ${locale}`);
+  const t = translator(language);
+  const h = translator(language, true);
+  info(`[Email] Sending password reset email in language: ${language}`);
   
   const greeting = userName 
     ? t('email.passwordReset.greeting', { userName })
     : t('email.passwordReset.greetingFallback');
 
   const mailOptions = {
-    from: `"${emailConfig.from.name}" <${emailConfig.from.address}>`,
-    to: toEmail,
+    from: { name: emailConfig.from.name || siteName, address: emailConfig.from.address },
+    to: { name: '', address: toEmail },
     subject: t('email.passwordReset.subject', { siteName }),
     html: `
       <!DOCTYPE html>
@@ -273,7 +288,7 @@ export async function sendPasswordResetEmail(
       <head>
         <meta charset="utf-8">
         <meta name="viewport" content="width=device-width, initial-scale=1.0">
-        <title>${t('email.passwordReset.title')} - ${siteName}</title>
+        <title>${h('email.passwordReset.title')} - ${escapeHtml(siteName)}</title>
         <style>
           body {
             font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
@@ -298,7 +313,7 @@ export async function sendPasswordResetEmail(
           }
           .button {
             display: inline-block;
-            background-color: #ef4444;
+            background-color: #b91c1c;
             color: white;
             text-decoration: none;
             padding: 12px 30px;
@@ -331,25 +346,25 @@ export async function sendPasswordResetEmail(
       </head>
       <body>
         <div class="container">
-          <img src="${avatarUrl}" alt="${siteName}" class="avatar" />
-          <h1>${t('email.passwordReset.title')}</h1>
-          <p>${greeting}</p>
-          <p>${t('email.passwordReset.body', { siteName })}</p>
-          <p>${t('email.passwordReset.instructions')}</p>
-          <a href="${resetUrl}" class="button">${t('email.passwordReset.button')}</a>
-          <p>${t('email.passwordReset.orCopyLink')}</p>
-          <div class="code">${resetUrl}</div>
+          <img src="${escapeHtml(avatarUrl)}" alt="${escapeHtml(siteName)}" class="avatar" />
+          <h1>${h('email.passwordReset.title')}</h1>
+          <p>${escapeHtml(greeting)}</p>
+          <p>${h('email.passwordReset.body', { siteName })}</p>
+          <p>${h('email.passwordReset.instructions')}</p>
+          <a href="${escapeHtml(resetUrl)}" class="button">${h('email.passwordReset.button')}</a>
+          <p>${h('email.passwordReset.orCopyLink')}</p>
+          <div class="code">${escapeHtml(resetUrl)}</div>
           <div class="warning">
-            <strong>${t('email.passwordReset.warningTitle')}</strong>
+            <strong>${h('email.passwordReset.warningTitle')}</strong>
             <ul>
-              <li>${t('email.passwordReset.warningExpiry')}</li>
-              <li>${t('email.passwordReset.warningIgnore')}</li>
-              <li>${t('email.passwordReset.warningNoChange')}</li>
+              <li>${h('email.passwordReset.warningExpiry')}</li>
+              <li>${h('email.passwordReset.warningIgnore')}</li>
+              <li>${h('email.passwordReset.warningNoChange')}</li>
             </ul>
           </div>
           <div class="footer">
-            <p>${t('email.passwordReset.footerAutomatic')}</p>
-            <p>${t('email.passwordReset.footerContact')}</p>
+            <p>${h('email.passwordReset.footerAutomatic')}</p>
+            <p>${h('email.passwordReset.footerContact')}</p>
           </div>
         </div>
       </body>
@@ -376,10 +391,10 @@ ${t('email.passwordReset.footerAutomatic')}
 
   try {
     await transporter.sendMail(mailOptions);
-    info(`[Email] Password reset sent to ${toEmail}`);
+    info("[Email] Password reset sent");
     return true;
-  } catch (err) {
-    error("[Email] Failed to send password reset:", err);
+  } catch {
+    error("[Email] Failed to send password reset");
     return false;
   }
 }
@@ -400,15 +415,16 @@ export async function testEmailConfig(): Promise<{
   try {
     await transporter.verify();
     return { success: true };
-  } catch (error: any) {
-    return { success: false, error: error.message };
+  } catch {
+    return { success: false, error: "SMTP verification failed" };
   }
 }
 
 /**
  * Send a test email to verify SMTP configuration
  */
-export async function sendTestEmail(toEmail: string, language: string = 'en'): Promise<boolean> {
+export async function sendTestEmail(toEmail: string, language: string = getGlobalLocale()): Promise<boolean> {
+  if (!singleMailbox(toEmail)) return false;
   const transporter = createTransporter();
   const emailConfig = getEmailConfig();
 
@@ -418,17 +434,17 @@ export async function sendTestEmail(toEmail: string, language: string = 'en'): P
   }
 
   const config = getCurrentConfig();
-  const siteName = config.branding?.siteName || "Galleria";
+  const siteName = String(config.branding?.siteName || "Galleria");
 
-  // Get translations for the global language setting
-  const locale = getGlobalLocale();
-  info(`[Email] Test email language: ${locale}`);
+  const t = translator(language);
+  const h = translator(language, true);
+  info(`[Email] Test email language: ${language}`);
   
   const timestamp = new Date().toLocaleString();
 
   const mailOptions = {
-    from: `"${emailConfig.from.name}" <${emailConfig.from.address}>`,
-    to: toEmail,
+    from: { name: emailConfig.from.name || siteName, address: emailConfig.from.address },
+    to: { name: '', address: toEmail },
     subject: t('email.test.subject', { siteName }),
     html: `
       <!DOCTYPE html>
@@ -453,7 +469,7 @@ export async function sendTestEmail(toEmail: string, language: string = 'en'): P
             margin: 20px 0;
           }
           .success {
-            color: #22c55e;
+            color: #166534;
             font-size: 3rem;
             margin-bottom: 20px;
           }
@@ -468,13 +484,13 @@ export async function sendTestEmail(toEmail: string, language: string = 'en'): P
       </head>
       <body>
         <div class="container">
-          <div class="success">${t('email.test.success')}</div>
-          <h1>${t('email.test.title')}</h1>
-          <p>${t('email.test.body1')}</p>
-          <p>${t('email.test.body2', { siteName })}</p>
+          <div class="success">${h('email.test.success')}</div>
+          <h1>${h('email.test.title')}</h1>
+          <p>${h('email.test.body1')}</p>
+          <p>${h('email.test.body2', { siteName })}</p>
           <div class="footer">
-            <p>${t('email.test.footerTimestamp', { timestamp })}</p>
-            <p>${t('email.test.footerIgnore')}</p>
+            <p>${h('email.test.footerTimestamp', { timestamp })}</p>
+            <p>${h('email.test.footerIgnore')}</p>
           </div>
         </div>
       </body>
@@ -494,10 +510,10 @@ ${t('email.test.footerIgnore')}
 
   try {
     await transporter.sendMail(mailOptions);
-    info(`[Email] Test email sent to ${toEmail}`);
+    info("[Email] Test email sent");
     return true;
-  } catch (err) {
-    error("[Email] Failed to send test email:", err);
+  } catch {
+    error("[Email] Failed to send test email");
     return false;
   }
 }

@@ -11,13 +11,9 @@
 
 import fs from 'fs';
 import path from 'path';
-import { fileURLToPath } from 'url';
-
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
+import { dataDir, writeAtomic } from './lib/files.js';
 
 // Determine config path
-const dataDir = process.env.DATA_DIR || path.join(__dirname, '..', 'data');
 const configPath = path.join(dataDir, 'config.json');
 
 console.log(`[Migration] Checking config at: ${configPath}`);
@@ -41,7 +37,7 @@ try {
     const newValue = currentValue ? 10 : 0;
     console.log(`[Migration] Converting headerBlur from boolean (${currentValue}) to number (${newValue})`);
     config.branding.headerBlur = newValue;
-    fs.writeFileSync(configPath, JSON.stringify(config, null, 2));
+    writeAtomic(configPath, JSON.stringify(config, null, 2));
     console.log('[Migration] Successfully migrated headerBlur');
   } else if (typeof currentValue === 'number') {
     console.log(`[Migration] headerBlur is already a number (${currentValue}), no migration needed`);
@@ -50,7 +46,7 @@ try {
   } else {
     console.log(`[Migration] Unexpected headerBlur type: ${typeof currentValue}, setting to 0`);
     config.branding.headerBlur = 0;
-    fs.writeFileSync(configPath, JSON.stringify(config, null, 2));
+    writeAtomic(configPath, JSON.stringify(config, null, 2));
     console.log('[Migration] Set headerBlur to 0');
   }
 

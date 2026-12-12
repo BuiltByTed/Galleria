@@ -1,78 +1,23 @@
 #!/bin/sh
-set -e
-
-# Use PM2 to manage processes in Docker
-cd /app
+set -eu
+umask 077
+cd "$(dirname "$0")"
 
 # Preserve the original Unraid /app/data mount and explicit /data deployments.
 export DATA_DIR="${DATA_DIR:-/app/data}"
+mkdir -p "$DATA_DIR"
+DATA_DIR=$(cd "$DATA_DIR" && pwd -P)
+mkdir -p "$DATA_DIR/photos" "$DATA_DIR/optimized" "$DATA_DIR/logs" "$DATA_DIR/video"
 
-# Ensure data directory structure exists
-echo "Ensuring data directory structure..."
-mkdir -p "$DATA_DIR/photos"
-mkdir -p "$DATA_DIR/optimized"
-mkdir -p "$DATA_DIR/logs"
-echo "✓ Data directories ready"
-
-# Download GeoIP database if it doesn't exist (for failed login location tracking)
-if [ ! -f "$DATA_DIR/GeoLite2-City.mmdb" ]; then
-    echo "Downloading GeoIP database for location lookup..."
-    
-    # Get current year and month
-    YEAR=$(date +%Y)
-    MONTH=$(date +%m)
-    GEOIP_URL="https://download.db-ip.com/free/dbip-city-lite-${YEAR}-${MONTH}.mmdb.gz"
-    
-    # Download and extract
-    if wget -T 15 -t 1 -qO- "$GEOIP_URL" | gunzip > "$DATA_DIR/GeoLite2-City.mmdb" 2>/dev/null; then
-        echo "✓ GeoIP database downloaded successfully"
-    else
-        echo "⚠ Failed to download GeoIP database. Location lookup will be disabled."
-        echo "  You can manually download from https://db-ip.com/db/download/ip-to-city-lite"
-        echo "  and save it as /data/GeoLite2-City.mmdb"
-    fi
-else
-    echo "✓ GeoIP database already exists"
-fi
-
-# Generate pre-rendered homepage HTML if config and database exist
-# Environment variables from docker-compose.yml (BACKEND_DOMAIN, FRONTEND_DOMAIN) 
-# are automatically available in the container
+# Never serve a partially migrated database or generate caches from old tables.
+node scripts/run-all-migrations.js
 if [ -f "$DATA_DIR/config.json" ] && [ -f "$DATA_DIR/gallery.db" ]; then
-    echo "Generating pre-rendered homepage HTML..."
-    if node scripts/generate-homepage-html.js; then
-        echo "✓ Homepage HTML generated successfully"
-    else
-        echo "⚠ Homepage HTML generation failed (site will use dynamic rendering)"
-    fi
-else
-    echo "⚠ Skipping homepage HTML generation (system not configured yet)"
-fi
-
-# Run all database migrations automatically
-echo "Running database migrations..."
-if node scripts/run-all-migrations.js; then
-    echo "✓ Database migrations completed"
-else
-    echo "⚠ Some migrations failed (continuing anyway)"
-fi
-
-# Generate static JSON files if config exists
-if [ -f "$DATA_DIR/config.json" ]; then
-    echo "Generating static JSON files..."
-    if node scripts/generate-static-json.js; then
-        echo "✓ Static JSON generated successfully"
-    else
-        echo "⚠ Static JSON generation failed (site will use API fallback)"
+    if ! node scripts/generate-static-json.js || ! node scripts/generate-homepage-html.js; then
+        echo "Static generation failed. Falling back to dynamic rendering." >&2
     fi
 fi
 
-# Copy Docker PM2 config to ecosystem.config.cjs (PM2 requires this name)
-cp ecosystem.docker.cjs ecosystem.config.cjs
+sh scripts/download-geoip.sh
 
-# Start both services
-pm2 start ecosystem.config.cjs
-
-# Keep container running and show logs
-pm2 logs --lines 0
-
+# PID 1 must handle Docker's SIGTERM and forward it to both workers.
+exec pm2-runtime start ecosystem.config.cjs

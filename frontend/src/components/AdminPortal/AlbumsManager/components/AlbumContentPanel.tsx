@@ -5,10 +5,12 @@
  */
 
 import React, { useState, useEffect } from 'react';
+import type { DragStartEvent, DragEndEvent } from '@dnd-kit/core';
 import { useTranslation } from 'react-i18next';
 import AlbumContentPanelHeader from './AlbumContentPanelHeader';
 import AlbumContentPanelGrid from './AlbumContentPanelGrid';
-import { Photo, UploadingImage } from '../types';
+import { Album, Photo, UploadingImage } from '../types';
+import { ModalDialog } from '../../ModalDialog';
 import { ShuffleIcon } from '../../../icons';
 import '../../PhotosModal.css';
 
@@ -23,7 +25,7 @@ interface AlbumContentPanelProps {
   savingOrder: boolean;
   isDragging: boolean;
   isShuffling: boolean;
-  localAlbums: any[];
+  localAlbums: Album[];
   deletingPhotoId: string | null;
   onClose: () => void;
   setCloseHandler: (handler: () => void) => void;
@@ -42,19 +44,20 @@ interface AlbumContentPanelProps {
   onShufflePhotos: () => void;
   onShuffleStart: () => void;
   onShuffleEnd: () => void;
-  onPhotoDragStart: (event: any, setActiveId?: (id: string | null) => void) => void;
-  onPhotoDragEnd: (event: any, setActiveId?: (id: string | null) => void) => void;
+  onPhotoDragStart: (event: DragStartEvent, setActiveId?: (id: string | null) => void) => void;
+  onPhotoDragEnd: (event: DragEndEvent, setActiveId?: (id: string | null) => void) => void;
   onOpenEditModal: (photo: Photo) => void;
   onDeletePhoto: (album: string, filename: string, photoTitle?: string, thumbnail?: string, mediaType?: 'photo' | 'video') => void;
   onMovePhoto?: (album: string, filename: string, photoTitle?: string, thumbnail?: string, mediaType?: 'photo' | 'video') => void;
   onRetryOptimization?: (album: string, filename: string) => void;
   onRetryAI?: (album: string, filename: string) => void;
-  onRetryUpload?: (filename: string, albumName: string) => void;
+  onRetryUpload?: (filename: string, albumName: string, uploadIndex?: number) => void;
   onDragOver: (e: React.DragEvent<HTMLDivElement>) => void;
   onDragLeave: (e: React.DragEvent<HTMLDivElement>) => void;
   onDrop: (e: React.DragEvent<HTMLDivElement>) => void;
   shuffleButtonRef: React.RefObject<HTMLButtonElement | null>;
   canEdit: boolean;
+  uploadBlocked?: boolean;
 }
 
 const AlbumContentPanel: React.FC<AlbumContentPanelProps> = ({
@@ -94,41 +97,85 @@ const AlbumContentPanel: React.FC<AlbumContentPanelProps> = ({
   onDrop,
   shuffleButtonRef,
   canEdit,
+  uploadBlocked = false,
 }) => {
   const { t } = useTranslation();
-  // Initialize viewMode from localStorage, default to 'grid'
   const [viewMode, setViewMode] = useState<ViewMode>(() => {
-    const saved = localStorage.getItem('photosViewMode');
-    return (saved === 'list' || saved === 'grid') ? saved : 'grid';
+    try {
+      return localStorage.getItem('photosViewMode') === 'list' ? 'list' : 'grid';
+    } catch {
+      return 'grid';
+    }
   });
   const [photoActiveId, setPhotoActiveId] = useState<string | null>(null);
+  const [activeOverlayId, setActiveOverlayId] = useState<string | null>(null);
   const [isClosing, setIsClosing] = useState(false);
+  const [confirmDiscard, setConfirmDiscard] = useState(false);
   const [headerHeight, setHeaderHeight] = useState(54);
+  const panelRef = React.useRef<HTMLDivElement>(null);
+  const uploadInputRef = React.useRef<HTMLInputElement>(null);
+  const canUpload = canEdit && !uploadingImages.some(img => img.state !== 'complete' && img.state !== 'error');
 
-  // Measure actual header height on mount (accounts for safe-area-inset-top)
   useEffect(() => {
-    const header = document.querySelector('.header') as HTMLElement;
-    if (header) {
-      setHeaderHeight(header.offsetHeight);
-    }
+    const header = document.querySelector<HTMLElement>('.header');
+    if (!header) return;
+    const measure = () => setHeaderHeight(header.offsetHeight);
+    measure();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(header);
+    return () => observer.disconnect();
   }, []);
 
-  // Save viewMode preference to localStorage whenever it changes
-  useEffect(() => {
-    localStorage.setItem('photosViewMode', viewMode);
-  }, [viewMode]);
-
-  // Handle close with animation
-  const handleClose = () => {
-    setIsClosing(true);
-    // Wait for animation to complete before actually closing
-    setTimeout(() => {
-      onClose();
-    }, 300); // Match the flipDown animation duration
+  const changeView = (mode: ViewMode) => {
+    setActiveOverlayId(null);
+    setViewMode(mode);
+    try {
+      localStorage.setItem('photosViewMode', mode);
+    } catch {
+      // The view still works when storage is blocked.
+    }
   };
 
-  // Lock body scrolling when AlbumContentPanel is open and register close handler
+  const shuffle = () => {
+    setActiveOverlayId(null);
+    onShufflePhotos();
+  };
+
+  const handleClose = () => {
+    if (savingOrder || isClosing) return;
+    if (hasEverDragged && canEdit) setConfirmDiscard(true);
+    else setIsClosing(true);
+  };
+
   useEffect(() => {
+    if (!isClosing) return;
+    const duration = window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 300;
+    const timer = window.setTimeout(onClose, duration);
+    return () => window.clearTimeout(timer);
+  }, [isClosing, onClose]);
+
+  const handlePanelKey = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (photoActiveId || (event.target as Element).closest('dialog') || event.nativeEvent.isComposing) return;
+    if (event.key === 'Escape') {
+      event.stopPropagation();
+      handleClose();
+    }
+    if (event.key !== 'Tab') return;
+    const controls = Array.from(event.currentTarget.querySelectorAll<HTMLElement>(
+      'button:enabled, input:enabled, [tabindex="0"]'
+    )).filter(control => control.getClientRects().length > 0);
+    const first = controls[0];
+    const last = controls[controls.length - 1];
+    if (first && last && (event.shiftKey ? event.target === first : event.target === last)) {
+      event.preventDefault();
+      (event.shiftKey ? last : first).focus();
+    }
+  };
+
+  useEffect(() => {
+    const previousFocus = document.activeElement;
+    panelRef.current?.querySelector<HTMLElement>('[data-close-panel]')?.focus({ preventScroll: true });
     // Save current overflow states
     const originalBodyOverflow = document.body.style.overflow;
     const originalBodyPosition = document.body.style.position;
@@ -150,7 +197,7 @@ const AlbumContentPanel: React.FC<AlbumContentPanelProps> = ({
     }
     
     // Register close handler so album deletion can trigger animation
-    setCloseHandler(() => handleClose);
+    setCloseHandler(() => () => setIsClosing(true));
     
     // Restore on unmount
     return () => {
@@ -159,6 +206,7 @@ const AlbumContentPanel: React.FC<AlbumContentPanelProps> = ({
       document.body.style.top = originalBodyTop;
       document.body.style.width = originalBodyWidth;
       window.scrollTo(0, scrollY);
+      if (previousFocus instanceof HTMLElement) previousFocus.focus({ preventScroll: true });
       
       if (adminContainer && originalContainerOverflow !== undefined) {
         adminContainer.style.overflow = originalContainerOverflow;
@@ -171,16 +219,17 @@ const AlbumContentPanel: React.FC<AlbumContentPanelProps> = ({
       <div className={`photos-modal-backdrop ${isClosing ? 'closing' : ''}`} onClick={handleClose} />
       <div
         className={`photos-modal ${isDragging ? 'drag-over' : ''} ${isClosing ? 'closing' : ''} ${hasEverDragged ? 'has-reorder-bar' : ''}`}
-        style={{
-          top: `${headerHeight}px`,
-          height: `calc(100vh - ${headerHeight}px)`,
-          maxHeight: `calc(100vh - ${headerHeight}px)`,
-        }}
-        onDragOver={uploadingImages.length > 0 ? undefined : onDragOver}
-        onDragLeave={uploadingImages.length > 0 ? undefined : onDragLeave}
-        onDrop={uploadingImages.length > 0 ? undefined : onDrop}
+        ref={panelRef}
+        role="dialog"
+        aria-modal="true"
+        aria-label={selectedAlbum}
+        style={{ '--album-header-height': `${headerHeight}px` } as React.CSSProperties}
+        onKeyDown={handlePanelKey}
+        onDragOver={canUpload ? onDragOver : event => event.preventDefault()}
+        onDragLeave={canUpload ? onDragLeave : undefined}
+        onDrop={canUpload ? onDrop : event => event.preventDefault()}
       >
-          <AlbumContentPanelHeader
+        <AlbumContentPanelHeader
           selectedAlbum={selectedAlbum}
           localAlbums={localAlbums}
           albumPhotos={albumPhotos}
@@ -188,21 +237,28 @@ const AlbumContentPanel: React.FC<AlbumContentPanelProps> = ({
           viewMode={viewMode}
           onClose={handleClose}
           onUploadPhotos={onUploadPhotos}
+          uploadInputRef={uploadInputRef}
           onDeleteAlbum={onDeleteAlbum}
           onRenameAlbum={onRenameAlbum}
           onShareAlbum={onShareAlbum}
           onUpdateVisibility={onUpdateVisibility}
           onPreviewAlbum={onPreviewAlbum}
-          onViewModeChange={setViewMode}
+          onShuffle={hasEverDragged || savingOrder ? undefined : shuffle}
+          onViewModeChange={changeView}
+          uploadBlocked={uploadBlocked}
           canEdit={canEdit}
         />
 
         <AlbumContentPanelGrid
           key={viewMode}
+          onSelectFiles={() => uploadInputRef.current?.click()}
+          uploadBlocked={uploadBlocked}
           albumPhotos={albumPhotos}
           uploadingImages={uploadingImages}
           loadingPhotos={loadingPhotos}
           activeId={photoActiveId}
+          activeOverlayId={activeOverlayId}
+          setActiveOverlayId={setActiveOverlayId}
           viewMode={viewMode}
           deletingPhotoId={deletingPhotoId}
           selectedAlbum={selectedAlbum}
@@ -224,13 +280,15 @@ const AlbumContentPanel: React.FC<AlbumContentPanelProps> = ({
             <div className="photos-reorder-left">
               <button
                 ref={shuffleButtonRef}
-                onClick={onShufflePhotos}
-                onMouseDown={onShuffleStart}
-                onMouseUp={onShuffleEnd}
-                onMouseLeave={onShuffleEnd}
-                onTouchStart={onShuffleStart}
-                onTouchEnd={onShuffleEnd}
-                onTouchCancel={onShuffleEnd}
+                onClick={shuffle}
+                onPointerDown={event => {
+                  if (event.button !== 0) return;
+                  setActiveOverlayId(null);
+                  onShuffleStart();
+                }}
+                onPointerUp={onShuffleEnd}
+                onPointerLeave={onShuffleEnd}
+                onPointerCancel={onShuffleEnd}
                 className={`photos-btn btn-shuffle-order ${isShuffling ? 'shuffling-active' : ''}`}
                 disabled={savingOrder}
                 title={t('albumsManager.shufflePhotosTooltip')}
@@ -260,6 +318,18 @@ const AlbumContentPanel: React.FC<AlbumContentPanelProps> = ({
           </div>
         )}
       </div>
+      {confirmDiscard && (
+        <ModalDialog title={t('common.confirmAction')} onClose={() => setConfirmDiscard(false)} className="edit-modal">
+          <div className="edit-modal-body">{t('albumsManager.discardOrderPrompt', 'Discard your unsaved changes to the order of this album?')}</div>
+          <div className="edit-modal-footer">
+            <button className="btn-secondary" onClick={() => setConfirmDiscard(false)}>{t('common.cancel')}</button>
+            <button className="btn-danger" onClick={() => {
+              setConfirmDiscard(false);
+              setIsClosing(true);
+            }}>{t('notifications.settings.discard')}</button>
+          </div>
+        </ModalDialog>
+      )}
     </>
   );
 };

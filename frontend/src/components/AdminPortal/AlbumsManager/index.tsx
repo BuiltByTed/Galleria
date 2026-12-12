@@ -32,6 +32,7 @@ import { createUIInteractionHandlers } from './handlers/uiInteractionHandlers';
 import { createPhotoHandlers } from './handlers/photoHandlers';
 import { createMobileReorderHandlers } from './handlers/mobileReorderHandlers';
 import { createOptimizationStreamHandlers } from './handlers/optimizationStreamHandlers';
+import { mergeCompletedPhotos } from './handlers/optimizationStreamState';
 import '../AlbumsManager.css';
 import '../PhotoOrderControls.css';
 import {
@@ -47,7 +48,6 @@ import {
   sortableKeyboardCoordinates,
   rectSortingStrategy,
 } from '@dnd-kit/sortable';
-import { info } from '../../../utils/logger';
 
 
 const AlbumsManager: React.FC<AlbumsManagerProps> = ({
@@ -80,8 +80,8 @@ const AlbumsManager: React.FC<AlbumsManagerProps> = ({
   
   // Use custom hooks for album, photo, and folder management
   const albumManagement = useAlbumManagement({ albums, folders, setMessage, loadAlbums });
-  const photoManagement = usePhotoManagement({ setMessage, showConfirmation });
-  const folderManagement = useFolderManagement({ setMessage, loadAlbums, showConfirmation });
+  const photoManagement = usePhotoManagement({ setMessage });
+  const folderManagement = useFolderManagement({ setMessage, loadAlbums });
   
   // Get SSE toaster context for real-time title updates
   const sseToaster = useSSEToaster();
@@ -93,7 +93,6 @@ const AlbumsManager: React.FC<AlbumsManagerProps> = ({
     localFolders,
     setLocalFolders,
     animatingAlbum,
-    setAnimatingAlbum,
   } = albumManagement;
   
   const {
@@ -101,9 +100,9 @@ const AlbumsManager: React.FC<AlbumsManagerProps> = ({
     albumPhotos,
     setAlbumPhotos,
     setOriginalPhotoOrder,
+    persistOrder,
     loadingPhotos,
     hasEverDragged,
-    // setHasEverDragged,
     savingOrder,
     selectAlbum: selectAlbumInternal,
     deselectAlbum: deselectAlbumInternal,
@@ -120,100 +119,107 @@ const AlbumsManager: React.FC<AlbumsManagerProps> = ({
   
   // Upload state (declare before useEffect that uses it)
   const [uploadingImages, setUploadingImages] = useState<UploadingImage[]>([]);
-  const uploadingImagesRef = useRef<UploadingImage[]>([]);
+  const mounted = useRef(true);
+  const [stream] = useState(createOptimizationStreamHandlers);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      stream.close();
+    };
+  }, [stream]);
   const uploadBatchSizeRef = useRef(0); // Track original batch size
   const [uploadingAlbum, setUploadingAlbum] = useState<string>(''); // Track which album is uploading
   
-  // Sync URL with selected album state
   useEffect(() => {
     const albumParam = searchParams.get('album');
-    
-    // If URL has an album and it's valid
-    if (albumParam && albums.some(a => a.name === albumParam)) {
-      // Only select if not already selected (to prevent infinite loop)
-      if (selectedAlbum !== albumParam) {
-        // If we're currently uploading to this album, don't reload from DB
-        // Just set the selectedAlbum state without calling loadPhotos
-        if (uploadingAlbum === albumParam) {
-          info(`[Album Manager] Opening panel for album "${albumParam}" during active upload - skipping DB load`);
-          photoManagement.setSelectedAlbum(albumParam);
-        } else {
-          selectAlbumInternal(albumParam);
-        }
-      }
-    } else if (!albumParam && selectedAlbum) {
-      // If URL has no album but state has one, deselect
+    if (albumParam && albumParam !== selectedAlbum && albums.some(a => a.name === albumParam)) {
+      selectAlbumInternal(albumParam);
+    } else if (selectedAlbum && (!albumParam || (albumParam !== selectedAlbum && !albums.some(a => a.name === albumParam)))) {
       deselectAlbumInternal();
     }
-  }, [albums, searchParams, selectedAlbum, selectAlbumInternal, deselectAlbumInternal, uploadingAlbum, photoManagement]);
-  
-  // Calculate upload progress for the currently uploading album
-  const uploadProgress = uploadingAlbum ? {
+  }, [albums, searchParams, selectedAlbum, selectAlbumInternal, deselectAlbumInternal]);
+
+  const selectAlbum = useCallback((albumName: string) => {
+    const params = new URLSearchParams(searchParams);
+    params.set('album', albumName);
+    setSearchParams(params);
+  }, [searchParams, setSearchParams]);
+
+  const deselectAlbum = useCallback(() => {
+    const params = new URLSearchParams(searchParams);
+    params.delete('album');
+    setSearchParams(params);
+  }, [searchParams, setSearchParams]);
+
+  const activeUploads = uploadingImages.some(img => img.state !== 'complete' && img.state !== 'error');
+  useEffect(() => {
+    if (!activeUploads && !hasEverDragged) return;
+    const warnBeforeLeaving = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = true;
+    };
+    window.addEventListener('beforeunload', warnBeforeLeaving);
+    return () => window.removeEventListener('beforeunload', warnBeforeLeaving);
+  }, [activeUploads, hasEverDragged]);
+
+  const uploadProgress = activeUploads ? {
     album: uploadingAlbum,
     completed: uploadingImages.filter(img => img.state === 'complete').length,
-    total: uploadBatchSizeRef.current,
+    total: uploadingImages.length,
   } : null;
-  
-  // Wrapper to update URL when selecting an album
-  const selectAlbum = useCallback((albumName: string) => {
-    setSearchParams({ album: albumName }, { replace: false });
-  }, [setSearchParams]);
-  
-  // Wrapper to clear URL when deselecting an album
-  const deselectAlbum = useCallback(() => {
-    searchParams.delete('album');
-    setSearchParams(searchParams, { replace: false });
-  }, [searchParams, setSearchParams]);
-  
-  // Move completed uploads from uploadingImages to albumPhotos when ALL uploads finish
+  const panelUploads = React.useMemo(
+    () => uploadingAlbum === selectedAlbum ? uploadingImages : [],
+    [uploadingAlbum, selectedAlbum, uploadingImages]
+  );
+  const visiblePhotos = React.useMemo(() => {
+    if (!panelUploads.length) return albumPhotos;
+    const ids = new Set(panelUploads.filter(img => img.state === 'optimizing' ||
+      img.state === 'generating-title' || img.state === 'complete').map(img => `${selectedAlbum}/${img.filename}`));
+    return albumPhotos.filter(photo => !ids.has(photo.id));
+  }, [albumPhotos, panelUploads, selectedAlbum]);
+
+  // A failed file must not leave the rest of the batch locked. Retain failed
+  // tiles for manual retry while the album is open, and release them on close.
   useEffect(() => {
-    const completedUploads = uploadingImages.filter(img => img.state === 'complete' && img.photo);
-    
-    // Check if all uploads are done
-    const hasActiveUploads = uploadingImages.some(img => img.state !== 'complete');
-    
-    // Only move to albumPhotos when ALL uploads are complete
-    // Use uploadingAlbum instead of selectedAlbum so this works even if panel is closed
-    if (completedUploads.length > 0 && !hasActiveUploads && uploadingAlbum) {
-      info('[Upload Progress] All uploads complete, moving to albumPhotos:', completedUploads.length);
-      
-      // Sort by uploadIndex to maintain original order
-      const sortedCompleted = [...completedUploads].sort((a, b) => 
-        (a.uploadIndex ?? 0) - (b.uploadIndex ?? 0)
-      );
-      
-      // Extract photos from completed uploads in correct order
-      const newPhotos = sortedCompleted.map(img => img.photo!).filter(p => p);
-      
-      // Only update albumPhotos if the uploading album matches the currently selected album
-      if (uploadingAlbum === selectedAlbum) {
-        info('[Upload Progress] Uploading album matches selected album, updating UI');
-        // Add to beginning of albumPhotos (they were rendered first in the grid)
-        photoManagement.setAlbumPhotos((prev: Photo[]) => [...newPhotos, ...prev]);
-        
-        // ALSO update originalPhotoOrder so Cancel doesn't make photos disappear
-        photoManagement.setOriginalPhotoOrder((prev: Photo[]) => [...newPhotos, ...prev]);
+    if (activeUploads || !uploadingAlbum || !uploadingImages.length) return;
+    const inPanel = selectedAlbum === uploadingAlbum;
+    if (!uploadBatchSizeRef.current) {
+      if (!inPanel) {
+        setUploadingImages([]);
+        setUploadingAlbum('');
+      }
+      return;
+    }
+    if (inPanel && loadingPhotos) return;
+
+    uploadBatchSizeRef.current = 0;
+    const completed = uploadingImages.flatMap(img => img.state === 'complete' && img.photo ? [img.photo] : []);
+    const failed = uploadingImages.filter(img => img.state === 'error');
+    if (completed.length) {
+      void persistOrder(uploadingAlbum, completed, true);
+      if (inPanel) {
+        setAlbumPhotos(prev => mergeCompletedPhotos(completed, prev));
+        setOriginalPhotoOrder(prev => mergeCompletedPhotos(completed, prev));
       } else {
-        info('[Upload Progress] Uploading album does not match selected album, showing completion toaster');
-        // Show success toaster if panel was closed during upload
-        setMessage({ 
-          type: 'success', 
-          text: t('albumsManager.uploadComplete', { 
-            count: completedUploads.length, 
-            photo: completedUploads.length === 1 ? t('albumsManager.photo') : t('albumsManager.photos'),
-            album: uploadingAlbum
-          })
+        setMessage({
+          type: 'success',
+          text: t('albumsManager.uploadComplete', {
+            count: completed.length,
+            photo: t(completed.length === 1 ? 'albumsManager.photo' : 'albumsManager.photos'),
+            album: uploadingAlbum,
+          }),
         });
       }
-      
-      // Clear uploadingImages
-      setUploadingImages([]);
-      
-      // Clear uploading album state
-      setUploadingAlbum('');
-      uploadBatchSizeRef.current = 0;
+      void loadAlbums();
+      window.dispatchEvent(new CustomEvent('albums-updated', { detail: { skipReload: true } }));
     }
-  }, [uploadingImages, photoManagement, selectedAlbum, uploadingAlbum]);
+    if (failed.length) {
+      setMessage({ type: 'error', text: `${t('albumsManager.uploadFailed')} (${failed.length}): ${failed[0].filename} — ${failed[0].error}` });
+    }
+    setUploadingImages(inPanel ? failed : []);
+    if (!inPanel || !failed.length) setUploadingAlbum('');
+  }, [activeUploads, uploadingAlbum, uploadingImages, selectedAlbum, loadingPhotos, loadAlbums, persistOrder, setAlbumPhotos, setOriginalPhotoOrder, setMessage, t]);
 
   // Ref to track current selected album (avoids closure issues in SSE handler)
   const selectedAlbumRef = useRef<string | null>(selectedAlbum);
@@ -226,7 +232,6 @@ const AlbumsManager: React.FC<AlbumsManagerProps> = ({
     const handleTitleUpdate = (album: string, filename: string, title: string) => {
       // Only update if it's for the currently selected album
       if (album === selectedAlbumRef.current) {
-        info(`[AlbumsManager] Updating title for ${album}/${filename}: "${title}"`);
         setAlbumPhotos((prev: Photo[]) =>
           prev.map((p) =>
             (p.id.split('/').pop() || p.id) === filename ? { ...p, title } : p
@@ -254,7 +259,6 @@ const AlbumsManager: React.FC<AlbumsManagerProps> = ({
       const updateCount = Object.keys(bufferedUpdates).length;
       
       if (updateCount > 0) {
-        info(`[AlbumsManager] Applying ${updateCount} buffered title updates for ${selectedAlbum}`);
         setAlbumPhotos((prev: Photo[]) =>
           prev.map((p) => {
             const filename = p.id.split('/').pop() || p.id;
@@ -271,57 +275,6 @@ const AlbumsManager: React.FC<AlbumsManagerProps> = ({
     }
   }, [selectedAlbum, albumPhotos.length, setAlbumPhotos, setOriginalPhotoOrder, sseToaster]);
 
-  // Ref to track uploading album (persists even when panel is closed)
-  const uploadingAlbumRef = useRef<string>('');
-  useEffect(() => {
-    uploadingAlbumRef.current = uploadingAlbum;
-  }, [uploadingAlbum]);
-
-  // Connect to optimization stream when AlbumContentPanel is open (memoize to prevent recreating on every render)
-  const optimizationStreamHandlers = React.useMemo(
-    () => createOptimizationStreamHandlers({
-      setUploadingImages,
-      uploadingAlbumRef
-    }),
-    [setUploadingImages]
-  );
-
-  // Track whether we have active uploads (to detect transitions)
-  const hasActiveUploadsRef = useRef(false);
-  
-  // Check for active uploads and manage connection (runs on every uploadingImages change)
-  useEffect(() => {
-    // Check if there are any images that are actively being processed (not complete or error)
-    const hasActive = uploadingImages.some(img => 
-      img.state === 'queued' || 
-      img.state === 'uploading' || 
-      img.state === 'optimizing' || 
-      img.state === 'generating-title'
-    );
-    
-    // Transition: no uploads → has uploads
-    if (hasActive && !hasActiveUploadsRef.current && uploadingAlbum) {
-      info('[Album Manager] 🚀 Active uploads started, connecting stream');
-      hasActiveUploadsRef.current = true;
-      optimizationStreamHandlers.connectOptimizationStream();
-    }
-    // Transition: has uploads → no uploads  
-    else if (!hasActive && hasActiveUploadsRef.current) {
-      info('[Album Manager] ✅ All uploads complete, disconnecting stream');
-      hasActiveUploadsRef.current = false;
-      optimizationStreamHandlers.disconnectOptimizationStream();
-    }
-  }, [uploadingImages, uploadingAlbum, optimizationStreamHandlers]);
-
-  // Cleanup only on unmount
-  useEffect(() => {
-    return () => {
-      info('[Album Manager] Component unmounting, cleaning up stream');
-      optimizationStreamHandlers.disconnectOptimizationStream();
-      hasActiveUploadsRef.current = false;
-    };
-  }, []); // Empty deps = only on mount/unmount
-  
   // Drag-and-drop state (keeping this in component for now)
   const [isDragging, setIsDragging] = useState(false);
   const [isShuffling, setIsShuffling] = useState(false);
@@ -331,7 +284,7 @@ const AlbumsManager: React.FC<AlbumsManagerProps> = ({
   // Folder management is handled via folderManagement object
   
   // State for drag-and-drop on album tiles
-  const [dragOverAlbum] = useState<string | null>(null);
+  const [dragOverAlbum, setDragOverAlbum] = useState<string | null>(null);
   const [isGhostAlbumDragOver, setIsGhostAlbumDragOver] = useState(false);
   const [dragOverFolderGhostTile, setDragOverFolderGhostTile] = useState<number | null>(null);
   const [showNewAlbumModal, setShowNewAlbumModal] = useState(false);
@@ -349,17 +302,9 @@ const AlbumsManager: React.FC<AlbumsManagerProps> = ({
   const [showFolderDeleteModal, setShowFolderDeleteModal] = useState(false);
   const [folderToDelete, setFolderToDelete] = useState<{ name: string; albumCount: number } | null>(null);
   
-  // Rename album state
-  const [showRenameModal, setShowRenameModal] = useState(false);
-  const [renamingAlbum, setRenamingAlbum] = useState<string | null>(null);
-  const [newAlbumName, setNewAlbumName] = useState('');
-  
   // Folder drag-over state (when an album is dragged over a folder)
   const [dragOverFolderId, setDragOverFolderId] = useState<number | null>(null);
   const [dragOverUncategorized, setDragOverUncategorized] = useState(false);
-  
-  // Ref to track if we're currently dragging (for touch scroll prevention)
-  // const isDraggingRef = useRef(false); // unused for now
   
   // Ref for ghost tile file input
   const ghostTileFileInputRef = useRef<HTMLInputElement>(null);
@@ -375,7 +320,7 @@ const AlbumsManager: React.FC<AlbumsManagerProps> = ({
   
   // Prevent touch scrolling while dragging on mobile
   useEffect(() => {
-    if (isDragging) {
+    if (isDragging && isTouchDevice) {
       // Store current scroll position
       const scrollY = window.scrollY;
       
@@ -405,24 +350,8 @@ const AlbumsManager: React.FC<AlbumsManagerProps> = ({
         window.scrollTo(0, scrollY);
       };
     }
-  }, [isDragging]);
+  }, [isDragging, isTouchDevice]);
   
-  // Configure dnd-kit sensors for photos (unused for now)
-  // Desktop: minimal delay for instant drag, mobile: longer delay to differentiate tap vs drag
-  // const photoSensors = useSensors(
-  //   useSensor(PointerSensor, {
-  //     activationConstraint: isTouchDevice ? {
-  //       delay: 300, // Mobile: require 300ms hold before drag starts
-  //       tolerance: 8, // Mobile: allow 8px movement during the delay
-  //     } : {
-  //       distance: 5, // Desktop: require 5px movement to start drag (prevents accidental drags on click)
-  //     },
-  //   }),
-  //   useSensor(KeyboardSensor, {
-  //     coordinateGetter: sortableKeyboardCoordinates,
-  //   })
-  // );
-
   // Configure dnd-kit sensors for albums
   const albumSensors = useSensors(
     useSensor(PointerSensor, {
@@ -455,39 +384,11 @@ const AlbumsManager: React.FC<AlbumsManagerProps> = ({
   const [movePhotoTitle, setMovePhotoTitle] = useState('');
   const [isMovingPhoto, setIsMovingPhoto] = useState(false);
   
-  // Folder deletion modal state
-  const [showDeleteFolderModal, setShowDeleteFolderModal] = useState(false);
-  const [deletingFolderName] = useState<string | null>(null);
-
-  // Helper function to show confirmation modal (using imported utility)
-  // const showConfirmation = (message: string): Promise<boolean> => {
-  //   return createConfirmation(message, setShowConfirmModal, setConfirmConfig);
-  // };
-
-// Initialize all handlers using factory functions
-  const dragDropHandlers = createDragDropHandlers({
-    localAlbums,
-    setLocalAlbums,
-    localFolders,
-    setLocalFolders,
-    saveAlbumOrder: albumManagement.saveAlbumOrder,
-    saveFolderOrder: folderManagement.saveFolderOrder,
-    loadAlbums,
-    setAnimatingAlbum,
-    setActiveAlbumId,
-    setActiveFolderId,
-    setDragOverFolderId,
-    setDragOverUncategorized,
-    setIsDragging,
-    uncategorizedSectionRef,
-  });
-
   const folderHandlers = createFolderHandlers({
     localAlbums,
     localFolders,
     setMessage,
     loadAlbums,
-    saveAlbumOrder: albumManagement.saveAlbumOrder,
     setShowFolderDeleteModal,
     setFolderToDelete,
     t,
@@ -496,12 +397,14 @@ const AlbumsManager: React.FC<AlbumsManagerProps> = ({
   const uploadHandlers = createUploadHandlers({
     uploadingImages,
     setUploadingImages,
-    uploadingImagesRef,
     uploadBatchSizeRef,
     setUploadingAlbum,
-    selectAlbum,
+    selectedAlbum,
+    setDragOverAlbum,
+    canEdit,
+    mounted,
+    watchJob: stream.watchJob,
     setMessage,
-    loadAlbums,
     language: i18n.language,
     t,
   });
@@ -515,20 +418,12 @@ const AlbumsManager: React.FC<AlbumsManagerProps> = ({
     selectAlbum,
     setMessage,
     loadAlbums,
-    saveAlbumOrder: albumManagement.saveAlbumOrder,
-    setShowRenameModal,
-    setRenamingAlbum,
-    setNewAlbumName,
-    renamingAlbum,
-    newAlbumName,
     showConfirmation,
     closePhotosPanel: albumContentPanelCloseHandler || undefined,
     t,
   });
 
   const uiHandlers = createUIInteractionHandlers({
-    localAlbums,
-    loadAlbums,
     setShowNewAlbumModal,
     setNewAlbumFiles,
     setNewAlbumModalName,
@@ -539,22 +434,30 @@ const AlbumsManager: React.FC<AlbumsManagerProps> = ({
     folderGhostTileRefs,
     t,
     setMessage,
-    saveAlbumOrder: albumManagement.saveAlbumOrder,
-    uploadingImages,
+    disabled: activeUploads || !canEdit,
   });
 
-  const mobileReorderHandlers = createMobileReorderHandlers({
+  const reorderProps = {
     localAlbums,
     setLocalAlbums,
     localFolders,
     setLocalFolders,
     saveAlbumOrder: albumManagement.saveAlbumOrder,
-    saveFolderOrder: folderManagement.saveFolderOrder,
+    saveFolderOrder: albumManagement.saveFolderOrder,
+  };
+  const mobileReorderHandlers = createMobileReorderHandlers(reorderProps);
+  const dragDropHandlers = createDragDropHandlers({
+    ...reorderProps,
+    setActiveAlbumId,
+    setActiveFolderId,
+    setDragOverFolderId,
+    setDragOverUncategorized,
+    setIsDragging,
+    moveAlbumToFolder: albumHandlers.handleMoveAlbumToFolder,
   });
 
   const photoHandlers = createPhotoHandlers({
-    selectedAlbum,
-    loadPhotos: photoManagement.loadPhotos,
+    watchJob: stream.watchJob,
     shufflePhotos: photoManagement.shufflePhotos,
     setMessage,
     showConfirmation,
@@ -571,9 +474,7 @@ const AlbumsManager: React.FC<AlbumsManagerProps> = ({
   const handleOpenMovePhotoModal = (
     album: string,
     filename: string,
-    photoTitle: string = '',
-    _thumbnail?: string,
-    _mediaType?: 'photo' | 'video'
+    photoTitle: string = ''
   ) => {
     setMovePhotoAlbum(album);
     setMovePhotoFilename(filename);
@@ -587,20 +488,22 @@ const AlbumsManager: React.FC<AlbumsManagerProps> = ({
     const filename = parts.length > 1 ? parts[parts.length - 1] : parts[0];
     handleOpenMovePhotoModal(
       editingPhoto.album || parts[0],
-      decodeURIComponent(filename),
+      filename,
       editingPhoto.title || ''
     );
   };
 
   const handleMovePhotoToAlbum = async (destinationAlbum: string) => {
-    if (!movePhotoAlbum || !movePhotoFilename) return;
+    const destination = localAlbums.find(album => album.name === destinationAlbum);
+    if (!movePhotoAlbum || !movePhotoFilename || !destination || isMovingPhoto) return false;
     setIsMovingPhoto(true);
     try {
       const ok = await photoHandlers.handleMovePhoto(
         movePhotoAlbum,
         movePhotoFilename,
         destinationAlbum,
-        movePhotoTitle
+        movePhotoTitle,
+        destination.published === true
       );
       if (ok) {
         setShowMoveToAlbumModal(false);
@@ -612,16 +515,11 @@ const AlbumsManager: React.FC<AlbumsManagerProps> = ({
           closeEditModal();
         }
       }
+      return ok;
     } finally {
       setIsMovingPhoto(false);
     }
   };
-
-  // Handlers are accessed via namespace pattern (e.g., dragDropHandlers.handlePhotoDragStart)
-  // This makes it clearer where each handler comes from
-
-  // Additional handlers that need to stay inline due to local state dependencies
-  // const handleModalCancel = () => cancelModal(setShowConfirmModal, setConfirmConfig); // unused
 
   const handleCloseNewAlbumModal = () => {
     setShowNewAlbumModal(false);
@@ -637,117 +535,74 @@ const AlbumsManager: React.FC<AlbumsManagerProps> = ({
     setShowMoveToFolderModal(true);
   };
 
-  const handleMoveToFolder = async (albumName: string, folderId: number | null) => {
-    // Get target folder's published state (if moving to a folder)
-    const targetFolder = folderId ? localFolders.find(f => f.id === folderId) : null;
-    const targetPublishedState = targetFolder ? targetFolder.published : undefined;
-    
-    // Update the album's folder_id and published state in local state
-    const updatedAlbums = localAlbums.map(album => 
-      album.name === albumName 
-        ? { 
-            ...album, 
-            folder_id: folderId || undefined,
-            // Sync published state with folder (or keep current if moving to uncategorized)
-            published: targetPublishedState !== undefined ? targetPublishedState : album.published
-          }
-        : album
-    );
-    setLocalAlbums(updatedAlbums);
-    
-    // Save immediately
-    const success = await albumManagement.saveAlbumOrder(updatedAlbums, true);
-    if (success) {
-      // Reload to get any backend updates (like folder published state changes)
-      await loadAlbums();
-      setMessage({ type: 'success', text: `Album moved to ${folderId ? localFolders.find(f => f.id === folderId)?.name || 'folder' : 'Uncategorized'}` });
-    }
-  };
-
+  const creatingAlbum = useRef(false);
   const handleCreateAlbumFromModal = async () => {
-    // Check for reserved "homepage" name
-    if (newAlbumModalName.trim().toLowerCase() === 'homepage') {
+    if (!canEdit || creatingAlbum.current) return;
+    if (uploadBatchSizeRef.current) {
+      setNewAlbumModalError(t('albumsManager.uploadInProgress'));
+      return;
+    }
+    const albumName = newAlbumModalName.trim();
+    if (albumName.toLowerCase() === 'homepage') {
       setNewAlbumModalError('HOMEPAGE_RESERVED');
       return;
     }
-    
-    // Validate album name
-    if (!isValidAlbumName(newAlbumModalName)) {
-      setNewAlbumModalError('Album name must be at least 2 characters and contain only letters, numbers, spaces, hyphens, and underscores');
+    if (!isValidAlbumName(albumName)) {
+      setNewAlbumModalError(t('albumsManager.albumNameInvalid'));
       return;
     }
-    
-    // Check for duplicate names
-    if (localAlbums.some(a => a.name.toLowerCase() === newAlbumModalName.trim().toLowerCase())) {
-      setNewAlbumModalError('An album with this name already exists');
+    if (localAlbums.some(a => a.name.toLowerCase() === albumName.toLowerCase())) {
+      setNewAlbumModalError(t('albumsManager.albumNameExists'));
       return;
     }
-    
+
+    creatingAlbum.current = true;
     try {
-      // Step 1: Create empty album first
-      const createBody: any = { name: newAlbumModalName };
-      if (targetFolderId !== null) {
-        createBody.folder_id = targetFolderId;
-      }
-      
       const res = await fetch(`${API_URL}/api/albums`, {
         method: 'POST',
         credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(createBody),
+        body: JSON.stringify({ name: albumName, folder_id: targetFolderId }),
       });
-      
       if (!res.ok) {
-        const error = await res.json();
-        setNewAlbumModalError(error.message || error.error || 'Failed to create album');
+        const failure = await res.json();
+        setNewAlbumModalError(failure.message || failure.error || t('albumsManager.failedToCreateAlbum'));
         return;
       }
-      
-      // Step 2: Set published state based on folder or checkbox
-      let shouldPublish = newAlbumPublished; // Default to checkbox value for uncategorized
-      
-      // If creating in a folder, inherit the folder's published state
-      if (targetFolderId !== null) {
-        const targetFolder = localFolders.find(f => f.id === targetFolderId);
-        if (targetFolder) {
-          shouldPublish = targetFolder.published;
-        }
-      }
-      
+
+      const { album } = await res.json();
+      const shouldPublish = targetFolderId === null
+        ? newAlbumPublished
+        : localFolders.find(f => f.id === targetFolderId)?.published;
       if (shouldPublish) {
-        await fetch(`${API_URL}/api/albums/${encodeURIComponent(newAlbumModalName)}/publish`, {
+        const publish = await fetch(`${API_URL}/api/albums/${encodeURIComponent(album)}/publish`, {
           method: 'PATCH',
           credentials: 'include',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ published: true }),
-        });
+        }).catch(() => null);
+        if (!publish?.ok) setMessage({ type: 'error', text: t('albumsManager.failedToUpdateAlbum') });
       }
-      
-      // Step 3: Upload photos one by one using SSE workflow
-      setMessage({ type: 'success', text: `Album "${newAlbumModalName}" created` });
-      trackAlbumCreated(newAlbumModalName);
+
+      trackAlbumCreated(album);
       await loadAlbums();
-      
-      // Notify other components (like the header navigation)
-      window.dispatchEvent(new Event('albums-updated'));
-      
+      window.dispatchEvent(new CustomEvent('albums-updated', { detail: { skipReload: true } }));
       handleCloseNewAlbumModal();
-      selectAlbum(newAlbumModalName);
-      
-      // Upload files using the SSE workflow
-      if (newAlbumFiles.length > 0) {
-        await uploadHandlers.handleUploadToAlbum(newAlbumModalName, newAlbumFiles);
-      }
-    } catch (err) {
-      setNewAlbumModalError('Network error occurred');
+      selectAlbum(album);
+      if (newAlbumFiles.length) await uploadHandlers.handleUploadToAlbum(album, newAlbumFiles);
+    } catch {
+      setNewAlbumModalError(t('albumsManager.networkErrorOccurred'));
+    } finally {
+      creatingAlbum.current = false;
     }
   };
 
   // Ref for shuffle button (for long-press shuffle)
   const shuffleButtonRef = useRef<HTMLButtonElement>(null);
   
-  // Cleanup shuffle interval and timeouts on unmount
+  // Stop a held shuffle before displaying another album.
   useEffect(() => {
+    setIsShuffling(false);
     return () => {
       if (shuffleIntervalRef.current) {
         clearInterval(shuffleIntervalRef.current);
@@ -756,7 +611,7 @@ const AlbumsManager: React.FC<AlbumsManagerProps> = ({
       speedupTimeoutsRef.current.forEach(timeout => clearTimeout(timeout));
       speedupTimeoutsRef.current = [];
     };
-  }, []);
+  }, [selectedAlbum]);
 
 
   return (
@@ -774,16 +629,22 @@ const AlbumsManager: React.FC<AlbumsManagerProps> = ({
           onDragStart={dragDropHandlers.handleAlbumDragStart}
           onDragOver={dragDropHandlers.handleAlbumDragOver}
           onDragEnd={dragDropHandlers.handleAlbumDragEnd}
+          onDragCancel={dragDropHandlers.handleAlbumDragCancel}
         >
           {/* Single SortableContext for ALL albums (enables dragging between folders and uncategorized) */}
           <SortableContext
-            items={localAlbums.map((album) => album.name)}
+            items={localAlbums.map((album) => `album:${album.name}`)}
             strategy={rectSortingStrategy}
           >
           
           
           <AlbumToolbar
             localFoldersCount={localFolders.length}
+            onCreateAlbum={() => {
+              setTargetFolderId(null);
+              setShowNewAlbumModal(true);
+            }}
+            uploadBlocked={activeUploads}
             onCreateFolder={() => setShowFolderModal(true)}
             canEdit={canEdit}
           />
@@ -796,15 +657,15 @@ const AlbumsManager: React.FC<AlbumsManagerProps> = ({
             dragOverAlbum={dragOverAlbum}
             dragOverFolderId={dragOverFolderId}
             dragOverFolderGhostTile={dragOverFolderGhostTile}
-            uploadingImages={uploadingImages}
+            uploadingImages={activeUploads ? uploadingImages : []}
             uploadProgress={uploadProgress}
             folderGhostTileRefs={folderGhostTileRefs}
             onDeleteFolder={folderHandlers.handleDeleteFolder}
             onToggleFolderPublished={folderHandlers.handleToggleFolderPublished}
             onAlbumClick={(albumName) => selectedAlbum === albumName ? deselectAlbum() : selectAlbum(albumName)}
-            onAlbumDragOver={dragDropHandlers.handleAlbumTileDragOver}
-            onAlbumDragLeave={(e) => dragDropHandlers.handleAlbumTileDragLeave(e)}
-            onAlbumDrop={dragDropHandlers.handleAlbumTileDrop}
+            onAlbumDragOver={uploadHandlers.handleDragOver}
+            onAlbumDragLeave={(e) => uploadHandlers.handleDragLeave(e)}
+            onAlbumDrop={uploadHandlers.handleDrop}
             onCreateAlbumInFolder={uiHandlers.handleCreateAlbumInFolder}
             onFolderGhostTileClick={uiHandlers.handleFolderGhostTileClick}
             onFolderGhostTileDragOver={uiHandlers.handleFolderGhostTileDragOver}
@@ -826,15 +687,15 @@ const AlbumsManager: React.FC<AlbumsManagerProps> = ({
             animatingAlbum={animatingAlbum}
             dragOverAlbum={dragOverAlbum}
             dragOverUncategorized={dragOverUncategorized}
-            uploadingImages={uploadingImages}
+            uploadingImages={activeUploads ? uploadingImages : []}
             uploadProgress={uploadProgress}
             isGhostAlbumDragOver={isGhostAlbumDragOver}
             uncategorizedSectionRef={uncategorizedSectionRef}
             ghostTileFileInputRef={ghostTileFileInputRef}
             onAlbumClick={(albumName) => selectedAlbum === albumName ? deselectAlbum() : selectAlbum(albumName)}
-            onAlbumDragOver={dragDropHandlers.handleAlbumTileDragOver}
-            onAlbumDragLeave={dragDropHandlers.handleAlbumTileDragLeave}
-            onAlbumDrop={dragDropHandlers.handleAlbumTileDrop}
+            onAlbumDragOver={uploadHandlers.handleDragOver}
+            onAlbumDragLeave={uploadHandlers.handleDragLeave}
+            onAlbumDrop={uploadHandlers.handleDrop}
             onGhostTileClick={uiHandlers.handleGhostTileClick}
             onGhostTileDragOver={uiHandlers.handleGhostTileDragOver}
             onGhostTileDragLeave={uiHandlers.handleGhostTileDragLeave}
@@ -858,7 +719,7 @@ const AlbumsManager: React.FC<AlbumsManagerProps> = ({
                   </h4>
                   {localAlbums.find(a => a.name === activeAlbumId)?.photoCount !== undefined && (
                     <div className="album-badge">
-                      {localAlbums.find(a => a.name === activeAlbumId)?.photoCount} {localAlbums.find(a => a.name === activeAlbumId)?.photoCount === 1 ? 'photo' : 'photos'}
+                      {localAlbums.find(a => a.name === activeAlbumId)?.photoCount}
                     </div>
                   )}
                 </div>
@@ -872,15 +733,15 @@ const AlbumsManager: React.FC<AlbumsManagerProps> = ({
                   <div className={`folder-card dragging ${!folder.published ? 'unpublished' : ''}`} style={{ cursor: 'grabbing', opacity: 0.8 }}>
                     <div className="folder-card-header">
                       <div className="folder-drag-handle">
-                        <h4 className="folder-card-title">{folder.published ? '📁' : '🔒'} {folder.name}</h4>
-                        <div className="folder-count">{folderAlbums.length} {folderAlbums.length === 1 ? 'album' : 'albums'}</div>
+                        <h4 className="folder-card-title">{folder.name}</h4>
+                        <div className="folder-count">{folderAlbums.length} {t(folderAlbums.length === 1 ? 'common.album' : 'common.albums')}</div>
                       </div>
                     </div>
                     <div className="folder-albums-grid">
                       {folderAlbums.map((album) => (
                         <div key={album.name} className="album-card">
                           <h4>{album.name}</h4>
-                          <span className="photo-count">{album.photoCount} {album.photoCount === 1 ? 'photo' : 'photos'}</span>
+                          <span className="photo-count">{album.photoCount}</span>
                         </div>
                       ))}
                     </div>
@@ -895,10 +756,12 @@ const AlbumsManager: React.FC<AlbumsManagerProps> = ({
           {selectedAlbum && (
             <AlbumContentPanel
               selectedAlbum={selectedAlbum}
-              albumPhotos={albumPhotos}
-              uploadingImages={uploadingAlbum === selectedAlbum ? uploadingImages : []}
+              key={selectedAlbum}
+              albumPhotos={visiblePhotos}
+              uploadingImages={panelUploads}
+              uploadBlocked={activeUploads}
               loadingPhotos={loadingPhotos}
-              hasEverDragged={hasEverDragged}
+              hasEverDragged={hasEverDragged || isShuffling}
               savingOrder={savingOrder}
               isDragging={isDragging}
               isShuffling={isShuffling}
@@ -915,7 +778,7 @@ const AlbumsManager: React.FC<AlbumsManagerProps> = ({
               }}
               onUpdateVisibility={albumHandlers.handleUpdateVisibility}
               onPreviewAlbum={(albumName) => {
-                window.open(`/album/${encodeURIComponent(albumName)}`, '_blank');
+                window.open(`/album/${encodeURIComponent(albumName)}`, '_blank', 'noopener,noreferrer');
               }}
               onSavePhotoOrder={() => photoManagement.savePhotoOrder()}
               onCancelPhotoOrder={photoManagement.cancelPhotoReorder}
@@ -956,12 +819,6 @@ const AlbumsManager: React.FC<AlbumsManagerProps> = ({
         setShowMoveToAlbumModal={setShowMoveToAlbumModal}
         handleMovePhotoToAlbum={handleMovePhotoToAlbum}
         isMovingPhoto={isMovingPhoto}
-        showRenameModal={showRenameModal}
-        renamingAlbum={renamingAlbum}
-        newAlbumName={newAlbumName}
-        setNewAlbumName={setNewAlbumName}
-        setShowRenameModal={setShowRenameModal}
-        handleRenameAlbum={albumHandlers.handleRenameAlbum}
         showFolderModal={showFolderModal}
         setShowFolderModal={setShowFolderModal}
         folderModalError={folderModalError}
@@ -976,14 +833,10 @@ const AlbumsManager: React.FC<AlbumsManagerProps> = ({
               setShowFolderModal(false);
               setFolderModalError('');
             } else {
-              setFolderModalError('Failed to create folder');
+              setFolderModalError(t('albumsManager.failedToCreateFolder'));
             }
           },
         }}
-        showDeleteFolderModal={showDeleteFolderModal}
-        deletingFolderName={deletingFolderName}
-        setShowDeleteFolderModal={setShowDeleteFolderModal}
-        handleDeleteFolder={folderHandlers.handleDeleteFolder}
         showFolderDeleteModal={showFolderDeleteModal}
         setShowFolderDeleteModal={setShowFolderDeleteModal}
         folderToDelete={folderToDelete}
@@ -992,6 +845,7 @@ const AlbumsManager: React.FC<AlbumsManagerProps> = ({
         localAlbums={localAlbums}
         showNewAlbumModal={showNewAlbumModal}
         setShowNewAlbumModal={handleCloseNewAlbumModal}
+        newAlbumFileCount={newAlbumFiles.length}
         newAlbumNameInput={newAlbumModalName}
         setNewAlbumNameInput={setNewAlbumModalName}
         newAlbumPublished={newAlbumPublished}
@@ -1005,7 +859,7 @@ const AlbumsManager: React.FC<AlbumsManagerProps> = ({
         showMoveToFolderModal={showMoveToFolderModal}
         moveToFolderAlbumName={moveToFolderAlbumName}
         setShowMoveToFolderModal={setShowMoveToFolderModal}
-        handleMoveToFolder={handleMoveToFolder}
+        handleMoveToFolder={albumHandlers.handleMoveAlbumToFolder}
         showConfirmModal={showConfirmModal}
         confirmConfig={confirmConfig}
         setShowConfirmModal={setShowConfirmModal}

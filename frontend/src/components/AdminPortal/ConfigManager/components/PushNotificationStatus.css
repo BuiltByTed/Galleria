@@ -39,7 +39,7 @@
 }
 
 .push-status-prompt {
-  color: #888;
+  color: #b5bbc5;
   font-size: 0.95rem;
   flex: 1;
 }
@@ -47,18 +47,19 @@
 .push-subscribe-btn {
   padding: 0.4rem 1rem;
   font-size: 0.875rem;
-  white-space: nowrap;
+  white-space: normal;
 }
 
 /* Mobile styles */
 @media (max-width: 768px) {
   .push-notification-status {
-    flex-wrap: wrap;
+    flex-direction: column;
+    align-items: stretch;
   }
   
   .push-status-buttons {
     width: 100%;
-    flex: 1 1 100%;
+    flex-wrap: wrap;
   }
   
   .push-status-buttons button {

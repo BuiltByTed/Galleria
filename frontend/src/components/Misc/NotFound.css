@@ -1,104 +1,29 @@
 .not-found-container {
-  color: #ffffff;
+  color: #f5f8f8;
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
   min-height: 70vh;
-  padding: 2rem;
+  padding: 1.5rem;
   text-align: center;
   gap: 1rem;
+  overflow-wrap: anywhere;
 }
-
-.not-found-icon {
-  font-size: 5rem;
-  margin-bottom: 1rem;
-  animation: wobble 2s ease-in-out infinite;
-}
-
-@keyframes wobble {
-  0%, 100% {
-    transform: rotate(-5deg);
-  }
-  50% {
-    transform: rotate(5deg);
-  }
-}
-
-.not-found-container h1 {
-  color: #ffffff;
-  font-size: 2.5rem;
-  margin-bottom: 0.5rem;
-  font-weight: 700;
-}
-
-.not-found-container h2 {
-  color: #e5e7eb;
-  font-size: 1.5rem;
-  margin-bottom: 1rem;
-  font-weight: 500;
-}
-
-.not-found-container p {
-  color: #d1d5db;
-  font-size: 1.2rem;
-  margin: 0.5rem 0;
-}
-
-.error-code {
-  color: #9ca3af;
-  font-size: 1rem;
-  font-family: 'SF Mono', 'Monaco', 'Cascadia Code', 'Courier New', monospace;
-  margin-top: 1.5rem !important;
-}
-
-.not-found-actions {
-  margin-top: 2rem;
-  display: flex;
-  gap: 1rem;
-  flex-wrap: wrap;
-  justify-content: center;
-}
-
+[data-photo-grid-theme="light"] .not-found-container { color: #192124; }
+.not-found-container h1 { font-size: clamp(1.5rem, 4vw, 2.25rem); letter-spacing: -.03em; line-height: 1.2; }
+.not-found-container p { max-width: 34rem; font-size: 1.125rem; line-height: 1.6; opacity: .85; }
+.not-found-actions { display: flex; gap: 1rem; flex-wrap: wrap; justify-content: center; }
 .home-button {
-  padding: 0.75rem 2rem;
-  font-size: 1.1rem;
-  background-color: #4ade80;
-  color: #1e1e1e;
-  border: none;
-  border-radius: 8px;
-  cursor: pointer;
-  transition: all 0.2s ease;
+  margin-top: 1rem;
+  padding: .75rem 1.5rem;
+  font-size: 1rem;
+  background-color: #76e6ac;
+  background-color: color-mix(in srgb, var(--primary-color) 55%, white);
+  color: #101618;
+  border-radius: .625rem;
   font-weight: 600;
   text-decoration: none;
-  display: inline-block;
 }
-
-.home-button:hover {
-  background-color: #22c55e;
-  transform: translateY(-2px);
-  box-shadow: 0 4px 12px rgba(74, 222, 128, 0.4);
-}
-
-.home-button:active {
-  transform: translateY(0);
-}
-
-@media (max-width: 768px) {
-  .not-found-icon {
-    font-size: 4rem;
-  }
-
-  .not-found-container h1 {
-    font-size: 2rem;
-  }
-
-  .not-found-container h2 {
-    font-size: 1.25rem;
-  }
-
-  .not-found-container p {
-    font-size: 1rem;
-  }
-}
-
+.home-button:hover { filter: brightness(1.08); }
+.home-button:focus-visible { outline: 2px solid currentColor; outline-offset: -5px; }

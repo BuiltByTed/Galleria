@@ -5,12 +5,18 @@ permissions:
   contents: read
 jobs:
   image:
+    if: github.ref == 'refs/heads/master'
+    concurrency:
+      group: publish-galleria-prod
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     environment: Docker-Build-Prod
     steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           username: ${{ vars.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
@@ -19,8 +25,8 @@ jobs:
       - name: Record previous CA store
         run: |
           docker pull tedcharles/galleria:latest
-          python3 security/verify-ca.py tedcharles/galleria:latest --output "$RUNNER_TEMP/ca-old.json"
-      - uses: docker/build-push-action@v6
+          python3 security/verify-ca.py tedcharles/galleria:latest --record-baseline --output "$RUNNER_TEMP/ca-old.json"
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         id: build
         with:
           context: .
@@ -36,7 +42,7 @@ jobs:
         env:
           IMAGE_ID: ${{ steps.build.outputs.imageid }}
         run: python3 security/verify-ca.py "$IMAGE_ID" --baseline "$RUNNER_TEMP/ca-old.json" --output "$RUNNER_TEMP/ca-new.json"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: ca-verification
@@ -45,5 +51,5 @@ jobs:
         env:
           VERSION: ${{ steps.version.outputs.value }}
         run: |
-          docker push tedcharles/galleria:latest
           docker push "tedcharles/galleria:v$VERSION"
+          docker push tedcharles/galleria:latest

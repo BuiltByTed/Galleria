@@ -14,20 +14,14 @@
 
 import fs from 'fs';
 import path from 'path';
-import { fileURLToPath } from 'url';
+import { dataDir, mediaPath, writeAtomic } from './lib/files.js';
 import sharp from 'sharp';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-
 // Determine paths
-const projectRoot = path.resolve(__dirname, '..');
-const dataDir = process.env.DATA_DIR || path.join(projectRoot, 'data');
-const photosDir = path.join(dataDir, 'photos');
 const configPath = path.join(dataDir, 'config.json');
 
-const avatarPath = path.join(photosDir, 'avatar.png');
-const headerAvatarPath = path.join(photosDir, 'avatar-header.webp');
+const avatarPath = mediaPath('photos', 'avatar.png');
+const headerAvatarPath = mediaPath('photos', 'avatar-header.webp');
 
 async function migrate() {
   console.log('Header Avatar Migration');
@@ -58,10 +52,12 @@ async function migrate() {
   console.log('Generating 80x80 WebP header avatar...');
 
   try {
-    await sharp(avatarPath)
+    const header = await sharp(avatarPath)
+      .rotate()
       .resize(80, 80, { fit: 'cover' })
       .webp({ quality: 85 })
-      .toFile(headerAvatarPath);
+      .toBuffer();
+    writeAtomic(headerAvatarPath, header, 0o644);
 
     const stats = fs.statSync(headerAvatarPath);
     console.log('Created:', headerAvatarPath);
@@ -113,7 +109,7 @@ async function updateConfig() {
     }
 
     if (updated) {
-      fs.writeFileSync(configPath, JSON.stringify(config, null, 2));
+      writeAtomic(configPath, JSON.stringify(config, null, 2));
       console.log('Config updated:', configPath);
     } else {
       console.log('Config already up to date.');

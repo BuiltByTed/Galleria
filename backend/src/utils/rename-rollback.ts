@@ -18,6 +18,12 @@ export function rollbackRenamedPaths(renamedPaths: RenamedPath[]): void {
     const { from, to } = renamedPaths[i];
     try {
       if (fs.existsSync(to)) {
+        // Another operation may have recreated the old path. Preserve its
+        // contents and the moved directory for manual recovery.
+        if (fs.lstatSync(from, { throwIfNoEntry: false })) {
+          error('[AlbumManagement] Cannot roll back rename: original path already exists');
+          continue;
+        }
         fs.renameSync(to, from);
       }
     } catch (rollbackErr) {

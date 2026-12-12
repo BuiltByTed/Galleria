@@ -1,0 +1,56 @@
+.account-login .auth-card {
+  box-sizing: border-box;
+  width: min(100%, 26rem);
+  max-width: none;
+  padding: clamp(1.25rem, 6vw, 2.5rem);
+  overflow-wrap: anywhere;
+  background: #202124;
+  text-align: center;
+}
+
+.account-login .auth-icon { margin-bottom: 1rem; }
+.account-login .auth-card h2 { margin-bottom: 1.5rem; }
+.account-login .auth-actions { gap: .75rem; margin: 0; }
+.account-login .auth-input { font-size: 1rem; min-height: 3rem; }
+.account-login .auth-input::placeholder { color: #a5abb6; }
+.account-login .mfa-token-input { font-size: 1.25rem; letter-spacing: .14em; }
+.account-login .auth-description { margin-bottom: 1.25rem; }
+
+.account-login .auth-actions .btn-login {
+  box-sizing: border-box;
+  background: #eff1f5;
+  color: #17191d;
+  gap: .65rem;
+  height: auto;
+  min-height: 3rem;
+  padding: .8rem 1rem;
+  font-size: 1rem;
+  line-height: 1.35;
+  box-shadow: none;
+  transition: background .15s ease;
+}
+
+.account-login .auth-actions .btn-login:hover { transform: none; background: #d8dce2; }
+.account-login .auth-actions .btn-login-full { background: #86efac; color: #102718; }
+.account-login .auth-actions .btn-login-full:hover { background: #6ce89a; }
+.account-login .login-link {
+  display: inline-flex;
+  justify-content: center;
+  align-items: center;
+  gap: .5rem;
+  min-height: 2rem;
+  font: inherit;
+  font-size: .95rem;
+  background: none;
+  border: 0;
+  padding: .25rem;
+  text-decoration: none;
+  color: #d1d5db;
+  cursor: pointer;
+}
+
+.account-login .auth-form-full .login-link { margin-top: .75rem; }
+.account-login .login-link:hover { color: #fff; text-decoration: underline; }
+.account-login .auth-return-link { border-color: #3c4046; padding-top: 1rem; margin-top: 1rem; }
+.account-login :is(a, button, input):focus-visible { outline: 2px solid #a5b4fc; outline-offset: 2px; }
+.account-login button:disabled { opacity: .65; cursor: not-allowed; }

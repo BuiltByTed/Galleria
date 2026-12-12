@@ -7,7 +7,8 @@
  * No exceptions, no whitelisting - just mark everything that needs translation
  */
 
-import { readFileSync, writeFileSync, readdirSync } from "fs";
+import { getNestedValue, setNestedValue, readLocale, writeJson } from "./translation-utils.js";
+import { readdirSync } from "fs";
 import { join, dirname } from "path";
 import { fileURLToPath } from "url";
 
@@ -43,28 +44,9 @@ function getAllKeys(obj, prefix = "") {
   return keys;
 }
 
-function setNestedValue(obj, path, value) {
-  const keys = path.split(".");
-  const lastKey = keys.pop();
-  let current = obj;
-  
-  for (const key of keys) {
-    if (!(key in current)) {
-      current[key] = {};
-    }
-    current = current[key];
-  }
-  
-  current[lastKey] = value;
-}
-
-function getNestedValue(obj, path) {
-  return path.split(".").reduce((current, key) => current?.[key], obj);
-}
-
 // Load English reference
 const enPath = join(LOCALES_DIR, `${REFERENCE_LANG}.json`);
-const enData = JSON.parse(readFileSync(enPath, "utf-8"));
+const enData = readLocale(enPath);
 const enKeys = getAllKeys(enData);
 
 log("\n╔════════════════════════════════════════════════════╗", "cyan");
@@ -83,7 +65,7 @@ let totalMarked = 0;
 
 for (const lang of langFiles) {
   const langPath = join(LOCALES_DIR, `${lang}.json`);
-  const langData = JSON.parse(readFileSync(langPath, "utf-8"));
+  const langData = readLocale(langPath);
   
   let markedCount = 0;
   
@@ -106,7 +88,7 @@ for (const lang of langFiles) {
   
   if (markedCount > 0) {
     // Save the modified file
-    writeFileSync(langPath, JSON.stringify(langData, null, 2) + "\n", "utf-8");
+    writeJson(langPath, langData);
     log(`✅ ${lang.toUpperCase()}: Marked ${markedCount} key(s)`, "green");
     totalMarked += markedCount;
   } else {

@@ -1,69 +1,61 @@
-import React, { useEffect } from 'react';
+import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { NewUserForm } from './NewUserForm';
+import { ModalDialog } from '../../../ModalDialog';
 import type { NewUserState } from './types';
 
 interface NewUserModalProps {
-  newUser: NewUserState;
-  loading: boolean;
   smtpConfigured: boolean;
   onClose: () => void;
-  onChange: (newUser: NewUserState) => void;
-  onSubmit: () => void;
+  onSubmit: (user: NewUserState) => Promise<void>;
 }
 
-export const NewUserModal: React.FC<NewUserModalProps> = ({
-  newUser,
-  loading,
-  smtpConfigured,
-  onClose,
-  onChange,
-  onSubmit,
-}) => {
+export function NewUserModal({ smtpConfigured, onClose, onSubmit }: NewUserModalProps) {
   const { t } = useTranslation();
+  const [email, setEmail] = useState('');
+  const [role, setRole] = useState('viewer');
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
 
-  // Disable body scroll when modal is open (iOS-compatible)
-  useEffect(() => {
-    const scrollY = window.scrollY;
-    document.body.style.position = 'fixed';
-    document.body.style.top = `-${scrollY}px`;
-    document.body.style.width = '100%';
-    document.body.style.overflow = 'hidden';
-    
-    return () => {
-      document.body.style.position = '';
-      document.body.style.top = '';
-      document.body.style.width = '';
-      document.body.style.overflow = '';
-      window.scrollTo(0, scrollY);
-    };
-  }, []);
+  const submit = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (loading || !email.trim()) return;
+    setLoading(true);
+    setError('');
+    try {
+      await onSubmit({ email: email.trim(), role });
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error && err.message ? err.message : t('userManagement.failedToInvite'));
+    } finally {
+      setLoading(false);
+    }
+  };
 
   return (
-    <div className="modal-overlay" onClick={onClose}>
-      <div
-        className="generic-modal"
-        onClick={(e) => e.stopPropagation()}
-        style={{ maxWidth: "600px" }}
-      >
-        <div className="generic-modal-header">
-          <h2>{t('userManagement.inviteUser')}</h2>
-          <button className="close-button" onClick={onClose} aria-label={t('common.close')}>
-            ×
+    <ModalDialog title={t('userManagement.inviteUser')} busy={loading} onClose={onClose} maxWidth={500}>
+      <form className="generic-modal-content account-form" onSubmit={submit}>
+        <p>{smtpConfigured ? t('userManagement.invitationEmailDescription') : t('userManagement.linkOnlyModeDescription')}</p>
+        <div>
+          <label className="branding-label" htmlFor="invite-email">{t('userManagement.email')}</label>
+          <input className="branding-input" type="email" id="invite-email" required value={email}
+            disabled={loading} onChange={e => setEmail(e.target.value)} placeholder="user@example.com" />
+        </div>
+        <div>
+          <label className="branding-label" htmlFor="invite-role">{t('userManagement.role')}</label>
+          <select className="branding-input" id="invite-role" value={role} disabled={loading} onChange={e => setRole(e.target.value)}>
+            {['viewer', 'manager', 'admin'].map(role => <option key={role} value={role}>{t(`userManagement.${role}`)}</option>)}
+          </select>
+        </div>
+        {error && <p role="alert" className="account-error">{error}</p>}
+        <div className="account-submit">
+          <button type="button" className="btn-secondary" disabled={loading} onClick={onClose}>{t('common.cancel')}</button>
+          <button type="submit" className="btn-primary" disabled={loading || !email.trim()}>
+            {smtpConfigured
+              ? t(loading ? 'userManagement.sending' : 'userManagement.sendInvitation')
+              : t(loading ? 'userManagement.creating' : 'userManagement.createInviteLink')}
           </button>
         </div>
-        <div className="generic-modal-content">
-          <NewUserForm
-            newUser={newUser}
-            loading={loading}
-            smtpConfigured={smtpConfigured}
-            onChange={onChange}
-            onCancel={onClose}
-            onSubmit={onSubmit}
-          />
-        </div>
-      </div>
-    </div>
+      </form>
+    </ModalDialog>
   );
-};
-
+}

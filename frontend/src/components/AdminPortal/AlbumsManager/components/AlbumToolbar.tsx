@@ -1,47 +1,38 @@
-/**
- * AlbumToolbar Component
- * Toolbar with folder creation and save/cancel buttons
- */
-
-import React from 'react';
 import { useTranslation } from 'react-i18next';
-import { FolderPlusIcon } from '../../../icons';
+import { FolderPlusIcon, PlusCircleIcon } from '../../../icons';
 
 interface AlbumToolbarProps {
   localFoldersCount: number;
   onCreateFolder: () => void;
+  onCreateAlbum: () => void;
+  uploadBlocked?: boolean;
   canEdit: boolean;
 }
 
-const AlbumToolbar: React.FC<AlbumToolbarProps> = ({
-  localFoldersCount,
-  onCreateFolder,
-  canEdit,
-}) => {
+export default function AlbumToolbar({
+  localFoldersCount, onCreateFolder, onCreateAlbum, uploadBlocked, canEdit,
+}: AlbumToolbarProps) {
   const { t } = useTranslation();
-  // If user cannot edit, don't show the toolbar at all
-  if (!canEdit) {
-    return null;
-  }
+  if (!canEdit) return null;
 
   return (
     <div className="album-toolbar">
-      {/* Top - Create Folder Button */}
       <div className="album-toolbar-top">
-        <button 
-          className="btn-action btn-upload" 
-          onClick={onCreateFolder} 
-          style={{ fontSize: '0.85rem', padding: '0.5rem 1rem' }}
+        <button
+          type="button"
+          className="photos-btn photos-btn-primary album-toolbar-create"
+          onClick={onCreateAlbum}
+          disabled={uploadBlocked}
+          title={uploadBlocked ? t('albumsManager.uploadInProgress') : undefined}
         >
-          <FolderPlusIcon width="16" height="16" />
+          <PlusCircleIcon width="18" height="18" />
+          {t('albumsManager.createAlbum')}
+        </button>
+        <button type="button" className="photos-btn photos-btn-secondary" onClick={onCreateFolder}>
+          <FolderPlusIcon width="18" height="18" />
           {localFoldersCount === 0 ? t('albumsManager.createFirstFolder') : t('albumsManager.newFolder')}
         </button>
       </div>
-      
-      {/* Bottom - Save/Cancel buttons and unsaved indicator */}
     </div>
   );
-};
-
-export default AlbumToolbar;
-
+}

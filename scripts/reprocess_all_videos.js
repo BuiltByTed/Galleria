@@ -1,152 +1,108 @@
 #!/usr/bin/env node
-
-/**
- * Re-encode all videos with current quality settings
- * This will re-process videos using the configuration in config.json
- */
-
-import fs from 'fs';
-import path from 'path';
-import { fileURLToPath } from 'url';
-import { createRequire } from 'module';
+/** Run with node --import tsx. Keep the current video playable while encoding. */
+import fs from 'node:fs';
+import path from 'node:path';
 import Database from 'better-sqlite3';
+import { processVideo } from '../backend/src/utils/video-processor.ts';
+import { hasPosterCollision, isVideoFilename, videoPosterFilename } from '../backend/src/utils/media-disk-cleanup.ts';
+import { dataDir, mediaPath } from './lib/files.js';
 
-// Import processVideo dynamically using tsx to run TypeScript
-// Note: We'll use tsx to run this script, so we can import .ts files
-const { processVideo } = await import('../backend/src/utils/video-processor.ts');
-
-const require = createRequire(import.meta.url);
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-
-const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, '..', 'data');
-const PHOTOS_DIR = path.join(DATA_DIR, 'photos');
-const VIDEO_DIR = path.join(DATA_DIR, 'video');
-const DB_PATH = path.join(DATA_DIR, 'gallery.db');
-
-// Initialize database
-const db = new Database(DB_PATH);
-db.pragma('journal_mode = WAL');
-db.pragma('synchronous = NORMAL');
-db.pragma('foreign_keys = ON');
-
-console.log('\n🎬 VIDEO REPROCESSING WITH CURRENT SETTINGS\n');
-console.log('=' .repeat(60));
-console.log('⚠️  This will re-encode ALL videos with current quality settings');
-console.log('=' .repeat(60) + '\n');
-
-// Get all video files from database
-const videos = db.prepare(`
-  SELECT album, filename 
-  FROM image_metadata 
-  WHERE filename LIKE '%.mp4' 
-     OR filename LIKE '%.mov' 
-     OR filename LIKE '%.avi'
-     OR filename LIKE '%.mkv'
-     OR filename LIKE '%.webm'
-  ORDER BY album, filename
-`).all();
-
-if (videos.length === 0) {
-  console.log('✓ No videos found to reprocess\n');
-  process.exit(0);
+const db = new Database(path.join(dataDir, 'gallery.db'), { readonly: true });
+const videos = db.prepare("SELECT id, album, filename FROM image_metadata WHERE media_type='video' ORDER BY album, filename").all();
+const stillRegistered = db.prepare("SELECT 1 FROM image_metadata WHERE id=? AND album=? AND filename=? AND media_type='video'");
+const config = JSON.parse(fs.readFileSync(path.join(dataDir, 'config.json'), 'utf8'));
+const video = config.environment?.optimization?.video;
+if (Object.keys(video?.resolutions || {}).some(name => !/^\d{2,5}p$/.test(name))) {
+  throw new Error('Invalid resolution name');
 }
 
-console.log(`📹 Found ${videos.length} video(s) to reprocess\n`);
+function publish(staging, album, filename) {
+  const poster = videoPosterFilename(filename);
+  const files = [
+    ['video', album, filename],
+    ['optimized', 'thumbnail', album, poster],
+    ['optimized', 'modal', album, poster]
+  ];
+  const moves = [];
+  function move(from, to) {
+    fs.renameSync(from, to);
+    moves.push({ from, to });
+  }
+  try {
+    for (const parts of files) {
+      const target = mediaPath(...parts);
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      if (fs.existsSync(target)) move(target, path.join(staging, 'old-' + moves.length));
+      move(path.join(staging, ...parts), target);
+    }
+  } catch (err) {
+    for (const { from, to } of moves.reverse()) fs.renameSync(to, from);
+    throw err;
+  }
+}
 
 let processed = 0;
 let errors = 0;
 let skipped = 0;
+let cancelled = false;
+// The API stops the whole job group, including ffmpeg. Give finally a
+// chance to discard incomplete encodes rather than orphaning large files.
+process.once('SIGTERM', () => { cancelled = true; });
 
-// Process each video
-for (const video of videos) {
-  const { album, filename } = video;
-  const sourcePath = path.join(PHOTOS_DIR, album, filename);
-  
-  console.log(`\n📁 ${album}/${filename}`);
-  
-  // Check if source file exists
-  if (!fs.existsSync(sourcePath)) {
-    console.log(`   ❌ Source file not found, skipping...`);
-    skipped++;
-    continue;
-  }
-  
+for (const { id, album, filename } of videos) {
+  let staging;
+  let published = false;
   try {
-    // Delete existing video data to force full reprocessing
-    const videoDir = path.join(VIDEO_DIR, album, filename);
-    if (fs.existsSync(videoDir)) {
-      console.log(`   🗑️  Removing existing video data...`);
-      fs.rmSync(videoDir, { recursive: true, force: true });
+    if (!isVideoFilename(filename)) throw new Error('Unsupported video filename');
+    const source = mediaPath('photos', album, filename);
+    const original = fs.statSync(source, { throwIfNoEntry: false });
+    if (!original?.isFile()) {
+      skipped++;
+      continue;
     }
-    
-    // Delete existing thumbnails
-    const thumbnailPath = path.join(DATA_DIR, 'optimized', 'thumbnail', album, filename.replace(/\.[^.]+$/, '.jpg'));
-    const modalPath = path.join(DATA_DIR, 'optimized', 'modal', album, filename.replace(/\.[^.]+$/, '.jpg'));
-    
-    if (fs.existsSync(thumbnailPath)) {
-      fs.unlinkSync(thumbnailPath);
+    staging = fs.mkdtempSync(path.join(dataDir, '.reprocess-'));
+    fs.writeFileSync(path.join(staging, 'config.json'), JSON.stringify({
+      environment: { optimization: { video } }
+    }), { mode: 0o600 });
+
+    console.log('Re-encoding', album, filename);
+    let lastStage;
+    let percent;
+    await processVideo(source, album, filename, staging, progress => {
+      const current = Math.floor(progress.progress / 25) * 25;
+      if (progress.stage === lastStage && current === percent) return;
+      lastStage = progress.stage;
+      percent = current;
+      console.log(lastStage, current + '%');
+    });
+
+    if (cancelled) break;
+    const current = fs.statSync(source);
+    if (current.ino !== original.ino || current.mtimeMs !== original.mtimeMs ||
+        !stillRegistered.get(id, album, filename) || hasPosterCollision(path.dirname(source), filename)) {
+      throw new Error('Media changed during encoding or has an ambiguous poster');
     }
-    if (fs.existsSync(modalPath)) {
-      fs.unlinkSync(modalPath);
-    }
-    
-    console.log(`   🔄 Re-encoding with current settings...`);
-    
-    // Track which stages we've already logged
-    let lastStage = '';
-    let lastReportedProgress = 0;
-    
-    // Process video with current settings
-    await processVideo(
-      sourcePath,
-      album,
-      filename,
-      DATA_DIR,
-      (progress) => {
-        // Only log when starting a new stage or every 25% within a stage
-        const progressRounded = Math.floor(progress.progress / 25) * 25;
-        
-        if (progress.stage !== lastStage) {
-          // New stage started
-          const stageEmoji = {
-            'rotation': '🔄',
-            '240p': '📺',
-            '360p': '📺',
-            '720p': '📺',
-            '1080p': '📺',
-            'thumbnail': '🖼️',
-            'modal-preview': '🖼️'
-          };
-          const emoji = stageEmoji[progress.stage] || '⚙️';
-          console.log(`   ${emoji} ${progress.stage}...`);
-          lastStage = progress.stage;
-          lastReportedProgress = 0;
-        } else if (progressRounded > lastReportedProgress && progressRounded < 100) {
-          // Report significant progress within stage (25%, 50%, 75%)
-          console.log(`      ${progressRounded}%`);
-          lastReportedProgress = progressRounded;
-        }
-      }
-    );
-    
-    console.log(`   ✅ Complete`);
+    publish(staging, album, filename);
+    published = true;
     processed++;
-    
   } catch (err) {
-    console.log(`\r   ❌ Error: ${err.message}`);
+    if (cancelled) break;
+    console.error('Failed to reprocess video', id, err.message);
     errors++;
+  } finally {
+    // Retain old outputs for recovery in the event that rollback itself failed.
+    if (staging) {
+      if (published || !fs.readdirSync(staging).some(name => name.startsWith('old-'))) {
+        fs.rmSync(staging, { recursive: true, force: true });
+      } else {
+        console.error('Unable to restore previous video. Retained recovery files in', staging);
+      }
+    }
   }
 }
 
-// Summary
-console.log('\n' + '='.repeat(60));
-console.log('📊 SUMMARY:');
-console.log(`   ✅ Reprocessed: ${processed}`);
-console.log(`   ⏭️  Skipped:     ${skipped}`);
-console.log(`   ❌ Errors:      ${errors}`);
-console.log('='.repeat(60) + '\n');
-
 db.close();
-process.exit(errors > 0 ? 1 : 0);
-
+console.log('Reprocessed:', processed);
+console.log('Skipped:', skipped);
+console.log('Errors:', errors);
+if (errors || cancelled) process.exitCode = 1;

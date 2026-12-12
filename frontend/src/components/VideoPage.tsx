@@ -1,139 +1,82 @@
-/**
- * VideoPage component for direct video links
- * Shows a single video with title, description, and back to album button
- */
-
-import React, { useState, useEffect } from 'react';
-import { useParams, useNavigate } from 'react-router-dom';
+/** Direct video routes are reserved for authenticated users. */
+import { useState, useEffect } from 'react';
+import { Link, Navigate, useParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { useAuth } from '../contexts/AuthContext';
 import { API_URL } from '../config';
-import { Photo } from '../types/photo';
+import type { Photo } from '../types/photo';
 import VideoPlayer from './ContentModal/VideoPlayer';
-import { ArrowLeftIcon } from './icons';
-import './VideoPage.css';
+import LinkifiedText from './LinkifiedText';
 import { fetchWithRateLimitCheck } from '../utils/fetchWrapper';
+import { findLinkedPhoto } from '../utils/photoHelpers';
+import './VideoPage.css';
 
-const VideoPage: React.FC = () => {
-  const { t } = useTranslation();
+export default function VideoPage() {
   const { album, filename } = useParams<{ album: string; filename: string }>();
-  const navigate = useNavigate();
-  const { isAuthenticated } = useAuth();
-  const [video, setVideo] = useState<Photo | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const { isAuthenticated, isLoading } = useAuth();
+  if (isLoading) return <Loading />;
+  if (!isAuthenticated || !album || !filename) return <Navigate to="/404" replace />;
+  return <DirectVideo key={JSON.stringify([album, filename])} album={album} filename={filename} />;
+}
+
+function Loading() {
+  const { t } = useTranslation();
+  return (
+    <main className="photo-grid-loading" role="status">
+      <div className="loading-spinner" />
+      <p>{t('common.loading')}</p>
+    </main>
+  );
+}
+
+function DirectVideo({ album, filename }: { album: string; filename: string }) {
+  const { t } = useTranslation();
+  const [result, setResult] = useState<Photo | 'missing' | 'error' | null>(null);
+  const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
     const fetchVideo = async () => {
-      // Require authentication for direct video links
-      if (!isAuthenticated) {
-        setError('NOT_AUTHENTICATED');
-        setLoading(false);
-        return;
-      }
-
-      if (!album || !filename) {
-        setError(t('videoPage.invalidUrl'));
-        setLoading(false);
-        return;
-      }
-
-      try {
-        setLoading(true);
-        
-        // Decode URI components
-        const decodedAlbum = decodeURIComponent(album);
-        const decodedFilename = decodeURIComponent(filename);
-        
-        // Fetch album photos to find this video
-        const response = await fetchWithRateLimitCheck(
-          `${API_URL}/api/albums/${encodeURIComponent(decodedAlbum)}/photos`
-        );
-        
-        if (!response.ok) {
-          if (response.status === 404) {
-            throw new Error(t('videoPage.albumNotFound'));
-          }
-          throw new Error(t('videoPage.failedToLoad'));
-        }
-        
-        const data = await response.json();
-        const photos: Photo[] = Array.isArray(data) ? data : (data.photos || []);
-        
-        // Find the video by filename
-        const foundVideo = photos.find(p => {
-          const photoFilename = p.id.split('/').pop() || p.id;
-          return photoFilename === decodedFilename && p.media_type === 'video';
-        });
-        
-        if (!foundVideo) {
-          throw new Error(t('videoPage.videoNotFound'));
-        }
-        
-        setVideo(foundVideo);
-        setError(null);
-      } catch (err) {
-        const errorMessage = err instanceof Error ? err.message : t('videoPage.unknownError');
-        setError(errorMessage);
-        setVideo(null);
-      } finally {
-        setLoading(false);
-      }
+      // Route parameters have already been decoded by React Router.
+      const response = await fetchWithRateLimitCheck(
+        `${API_URL}/api/albums/${encodeURIComponent(album)}/photos`, { signal, cache: 'no-store' }
+      );
+      if (signal.aborted) return;
+      if ([400, 401, 403, 404].includes(response.status)) return setResult('missing');
+      if (!response.ok) return setResult('error');
+      const data = await response.json();
+      if (signal.aborted) return;
+      const video = findLinkedPhoto(Array.isArray(data) ? data : data.photos, filename);
+      setResult(video?.media_type === 'video' ? video : 'missing');
     };
+    fetchVideo().catch(() => {
+      if (!signal.aborted) setResult('error');
+    });
+    return () => controller.abort();
+  }, [album, filename, attempt]);
 
-    fetchVideo();
-  }, [album, filename, t, isAuthenticated, navigate]);
-
-  const handleBackToAlbum = () => {
-    if (album) {
-      navigate(`/album/${encodeURIComponent(decodeURIComponent(album))}`);
-    } else {
-      navigate('/');
-    }
-  };
-
-  if (loading) {
-    return (
-      <div className="video-page-loading">
-        <div className="loading-spinner"></div>
-        <p>{t('common.loading')}</p>
-      </div>
-    );
-  }
-
-  if (error || !video) {
-    // Redirect to 404 for any error
-    navigate('/404', { replace: true });
-    return null;
-  }
-
+  if (!result) return <Loading />;
+  if (result === 'missing') return <Navigate to="/404" replace />;
   return (
-    <div className="video-page">
-      <div className="video-page-header">
-        <button onClick={handleBackToAlbum} className="back-button">
-          <ArrowLeftIcon width={20} height={20} />
-          {t('videoPage.backToAlbum')}
-        </button>
-      </div>
-
-      <div className="video-page-content">
-        <div className="video-page-player">
-          <VideoPlayer
-            album={video.album}
-            filename={filename || ''}
-          />
+    <main className="video-page">
+      <Link to={`/album/${encodeURIComponent(album)}`}>{t('videoPage.backToAlbum')}</Link>
+      {result === 'error' ? (
+        <div className="gallery-empty" role="alert">
+          <p>{t('videoPage.failedToLoad')}</p>
+          <button className="gallery-action" onClick={() => { setResult(null); setAttempt(n => n + 1); }}>
+            {t('common.retry')}
+          </button>
         </div>
-
-        <div className="video-page-info">
-          <h1 className="video-page-title">{video.title}</h1>
-          {video.description && (
-            <p className="video-page-description">{video.description}</p>
-          )}
-        </div>
-      </div>
-    </div>
+      ) : (
+        <>
+          <div className="video-page-player">
+            <VideoPlayer album={result.album} filename={filename} videoTitle={result.title} posterUrl={result.modal} />
+          </div>
+          <h1>{result.title || filename}</h1>
+          {result.description && <p><LinkifiedText text={result.description} /></p>}
+        </>
+      )}
+    </main>
   );
-};
-
-export default VideoPage;
-
+}

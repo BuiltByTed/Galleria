@@ -1,30 +1,16 @@
-/**
- * Fetch wrapper that detects rate limiting (429) and auth errors (401)
- * and handles them appropriately.
- * 
- * Automatically includes credentials (cookies) for authentication.
- */
-
+/** Include session cookies by default and route rate limits to the app's handler. */
 export async function fetchWithRateLimitCheck(
   input: RequestInfo | URL,
   init?: RequestInit
 ): Promise<Response> {
-  // Merge init options with credentials: 'include' to ensure cookies are sent
-  const mergedInit: RequestInit = {
+  const response = await fetch(input, {
     ...init,
-    credentials: 'include', // Always include credentials for session cookies
-  };
-  
-  const response = await fetch(input, mergedInit);
-  
-  // Check for rate limiting
+    credentials: init?.credentials ?? (input instanceof Request ? input.credentials : 'include'),
+  });
+
   if (response.status === 429) {
-    if ((window as any).handleRateLimit) {
-      (window as any).handleRateLimit();
-    }
+    if (typeof window !== 'undefined') window.handleRateLimit?.();
     throw new Error('Rate limited');
   }
-  
   return response;
 }
-

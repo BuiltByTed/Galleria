@@ -7,50 +7,32 @@ import { Router, Request, Response } from "express";
 import { csrfProtection } from "../security.js";
 import { requireManager } from '../auth/middleware.js';
 import { 
-  createShareLink, 
+  createShareLink,
+  getAlbumState,
+  getImageMetadata,
   getShareLinkBySecret, 
   isShareLinkExpired,
   deleteShareLink,
   deleteShareLinksForAlbum,
   getShareLinksForAlbum
 } from "../database.js";
-import { error, warn, info, debug, verbose } from '../utils/logger.js';
-import { sendNotificationToUser } from '../push-notifications.js';
-import { translateNotification } from '../i18n-backend.js';
-import { getAllUsers } from '../database-users.js';
+import { getSharedVideo } from '../utils/album-access.js';
+import { isMediaPathPart } from '../utils/media-file.js';
+import { error, info } from '../utils/logger.js';
+import { notifyShareEvent } from '../utils/share-notifications.js';
 
 const router = Router();
 
-/**
- * Helper to send push notification to all admin users
- */
-async function notifyAllAdmins(title: string, body: string, tag: string, notificationType?: any, variables?: Record<string, any>): Promise<void> {
-  try {
-    const admins = getAllUsers().filter(u => u.role === 'admin');
-    
-    for (const admin of admins) {
-      const translatedTitle = await translateNotification(title, variables);
-      const translatedBody = await translateNotification(body, variables);
-      
-      await sendNotificationToUser(admin.id, {
-        title: translatedTitle,
-        body: translatedBody,
-        icon: '/icon-192.png',
-        badge: '/icon-192.png',
-        tag,
-        requireInteraction: false
-      }, notificationType);
-    }
-  } catch (err) {
-    error('[ShareLinks] Failed to send admin notification:', err);
-  }
-}
+router.use((_req, res, next) => {
+  res.set('Cache-Control', 'private, no-store');
+  next();
+});
 
 /**
  * Sanitize album name
  */
 const sanitizeName = (name: string): string | null => {
-  if (!name || name.includes("..") || name.includes("/") || name.includes("\\")) {
+  if (typeof name !== "string") {
     return null;
   }
   if (!/^[a-zA-Z0-9 _-]+$/.test(name)) {
@@ -59,14 +41,29 @@ const sanitizeName = (name: string): string | null => {
   return name.trim();
 };
 
+// Only an omitted field means an album link. Never silently broaden an invalid video request.
+function resolveVideoId(album: string, filename: unknown, res: Response): number | null | undefined {
+  if (filename === undefined) return null;
+  if (!isMediaPathPart(filename)) {
+    res.status(400).json({ error: 'Invalid video filename' });
+    return;
+  }
+  const video = getImageMetadata(album, filename);
+  if (video?.media_type !== 'video') {
+    res.status(404).json({ error: 'Video not found' });
+    return;
+  }
+  return video.id;
+}
+
 /**
  * Create a new share link for an album
  * POST /api/share-links/create
- * Body: { album: string, expirationMinutes: number | null }
+ * Body: { album: string, expirationMinutes: number | null, videoFilename?: string }
  */
 router.post("/create", csrfProtection, requireManager, async (req: Request, res: Response): Promise<void> => {
   try {
-    const { album, expirationMinutes } = req.body;
+    const { album, expirationMinutes, videoFilename } = req.body ?? {};
     
     if (!album) {
       res.status(400).json({ error: 'Album name is required' });
@@ -79,18 +76,31 @@ router.post("/create", csrfProtection, requireManager, async (req: Request, res:
       return;
     }
 
-    // Calculate expiration date if provided
+    if (!getAlbumState(sanitizedAlbum)) {
+      res.status(404).json({ error: 'Album not found' });
+      return;
+    }
+
+    const videoId = resolveVideoId(sanitizedAlbum, videoFilename, res);
+    if (videoId === undefined) return;
+
+    // Use elapsed time so daylight saving changes do not affect link lifetime.
     let expiresAt: string | null = null;
     if (expirationMinutes !== null && expirationMinutes !== undefined) {
-      const expirationDate = new Date();
-      expirationDate.setMinutes(expirationDate.getMinutes() + expirationMinutes);
+      const expirationDate = new Date(typeof expirationMinutes === 'number'
+        ? Date.now() + expirationMinutes * 60_000 : NaN);
+      if (!Number.isSafeInteger(expirationMinutes) || expirationMinutes < 1 ||
+          !Number.isFinite(expirationDate.getTime())) {
+        res.status(400).json({ error: 'Invalid link lifetime' });
+        return;
+      }
       expiresAt = expirationDate.toISOString();
     }
 
     // Create the share link
-    const shareLink = createShareLink(sanitizedAlbum, expiresAt);
+    const shareLink = createShareLink(sanitizedAlbum, expiresAt, videoId);
     
-    info(`Created share link for album "${sanitizedAlbum}": ${shareLink.secret_key} (expires: ${expiresAt || 'never'})`);
+    info(`Created share link for album "${sanitizedAlbum}" (expires: ${expiresAt || 'never'})`);
 
     // Schedule expiry timer if link has an expiration date
     if (expiresAt) {
@@ -98,22 +108,14 @@ router.post("/create", csrfProtection, requireManager, async (req: Request, res:
       scheduleNewShareLinkExpiry(shareLink.id);
     }
 
-    // Send push notification to all admins
-    await notifyAllAdmins(
-      'notifications.backend.shareLinkCreatedTitle',
-      'notifications.backend.shareLinkCreatedBody',
-      'share-link-created',
-      'shareLinkCreated',
-      {
-        albumName: sanitizedAlbum,
-        createdBy: (req.user as any).name || (req.user as any).email
-      }
-    ).catch(err => error('[ShareLinks] Failed to send share link creation notification:', err));
+    const creator = req.user as { name?: string; email: string };
+    void notifyShareEvent('shareLinkCreated', sanitizedAlbum, creator.name || creator.email);
 
     res.json({
       success: true,
       shareLink: {
         id: shareLink.id,
+        videoFilename: videoFilename ?? null,
         album: shareLink.album,
         secretKey: shareLink.secret_key,
         expiresAt: shareLink.expires_at,
@@ -163,9 +165,16 @@ router.get("/validate/:secretKey", async (req: Request, res: Response): Promise<
       return;
     }
 
+    const video = getSharedVideo(shareLink);
+    if (shareLink.video_id !== null && !video) {
+      res.status(404).json({ error: 'Video not found', valid: false });
+      return;
+    }
+
     // Valid share link
     res.json({
       valid: true,
+      videoFilename: video?.filename ?? null,
       album: shareLink.album,
       expiresAt: shareLink.expires_at
     });
@@ -179,8 +188,8 @@ router.get("/validate/:secretKey", async (req: Request, res: Response): Promise<
 });
 
 /**
- * Get all share links for an album (admin only)
- * GET /api/share-links/album/:album
+ * Get album-wide links or links restricted to a specific video (manager access)
+ * GET /api/share-links/album/:album?videoFilename=...
  */
 router.get("/album/:album", requireManager, async (req: Request, res: Response): Promise<void> => {
   try {
@@ -192,12 +201,17 @@ router.get("/album/:album", requireManager, async (req: Request, res: Response):
       return;
     }
 
-    const shareLinks = getShareLinksForAlbum(sanitizedAlbum);
+    const { videoFilename } = req.query;
+    const videoId = resolveVideoId(sanitizedAlbum, videoFilename, res);
+    if (videoId === undefined) return;
+    const shareLinks = getShareLinksForAlbum(sanitizedAlbum).filter(link => link.video_id === videoId);
     
     res.json({
       success: true,
+      videoFilename: videoFilename ?? null,
       shareLinks: shareLinks.map(link => ({
         id: link.id,
+        videoFilename: videoFilename ?? null,
         album: link.album,
         secretKey: link.secret_key,
         expiresAt: link.expires_at,
@@ -212,7 +226,7 @@ router.get("/album/:album", requireManager, async (req: Request, res: Response):
 });
 
 /**
- * Delete all share links for an album (admin only)
+ * Delete all share links for an album (manager access)
  * DELETE /api/share-links/album/:album
  */
 router.delete("/album/:album", csrfProtection, requireManager, async (req: Request, res: Response): Promise<void> => {
@@ -253,13 +267,13 @@ router.delete("/album/:album", csrfProtection, requireManager, async (req: Reque
 });
 
 /**
- * Delete a single share link by id (admin only)
+ * Delete a single share link by id (manager access)
  * DELETE /api/share-links/:id
  */
 router.delete("/:id", csrfProtection, requireManager, async (req: Request, res: Response): Promise<void> => {
   try {
-    const id = parseInt(req.params.id, 10);
-    if (!Number.isFinite(id) || id < 1) {
+    const id = Number(req.params.id);
+    if (!/^[1-9]\d*$/.test(req.params.id) || !Number.isSafeInteger(id)) {
       res.status(400).json({ error: 'Invalid share link id' });
       return;
     }

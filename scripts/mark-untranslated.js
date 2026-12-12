@@ -7,7 +7,8 @@
  * so they can be auto-translated.
  */
 
-import { readFileSync, writeFileSync, readdirSync } from "fs";
+import { getNestedValue, setNestedValue, readLocale, writeJson } from "./translation-utils.js";
+import { readFileSync, readdirSync } from "fs";
 import { join, dirname } from "path";
 import { fileURLToPath } from "url";
 
@@ -16,6 +17,7 @@ const __dirname = dirname(__filename);
 
 const LOCALES_DIR = join(__dirname, "../frontend/src/i18n/locales");
 const REFERENCE_LANG = "en";
+const whitelist = JSON.parse(readFileSync(join(__dirname, "language-whitelist.json"), "utf8"));
 
 // Universal words that shouldn't be translated
 const UNIVERSAL_WORDS = new Set([
@@ -43,28 +45,6 @@ const colors = {
 
 function log(message, color = "reset") {
   console.log(`${colors[color]}${message}${colors.reset}`);
-}
-
-/**
- * Get value from nested object using dot notation
- */
-function getNestedValue(obj, path) {
-  return path.split(".").reduce((current, key) => current?.[key], obj);
-}
-
-/**
- * Set value in nested object using dot notation
- */
-function setNestedValue(obj, path, value) {
-  const keys = path.split(".");
-  const lastKey = keys.pop();
-  const target = keys.reduce((current, key) => {
-    if (!(key in current)) {
-      current[key] = {};
-    }
-    return current[key];
-  }, obj);
-  target[lastKey] = value;
 }
 
 /**
@@ -132,9 +112,9 @@ function isUniversalWord(str) {
 function loadTranslationFile(lang) {
   try {
     const filePath = join(LOCALES_DIR, `${lang}.json`);
-    const content = readFileSync(filePath, "utf-8");
-    return JSON.parse(content);
+    return readLocale(filePath);
   } catch (error) {
+    process.exitCode = 1;
     log(`Error loading ${lang}.json: ${error.message}`, "yellow");
     return null;
   }
@@ -146,10 +126,10 @@ function loadTranslationFile(lang) {
 function saveTranslationFile(lang, data) {
   try {
     const filePath = join(LOCALES_DIR, `${lang}.json`);
-    const content = JSON.stringify(data, null, 2) + "\n";
-    writeFileSync(filePath, content, "utf-8");
+    writeJson(filePath, data);
     return true;
   } catch (error) {
+    process.exitCode = 1;
     log(`Error saving ${lang}.json: ${error.message}`, "yellow");
     return false;
   }
@@ -181,27 +161,13 @@ function markUntranslatedKeys(lang, referenceData, referenceKeys) {
     const value = getNestedValue(data, key);
     const referenceValue = getNestedValue(referenceData, key);
 
-    // Only process string values that match English exactly
-    if (
-      typeof value === "string" &&
-      typeof referenceValue === "string" &&
-      value === referenceValue &&
-      value !== "" &&
-      !value.startsWith("[EN] ") &&
-      !isUniversalWord(value)
-    ) {
-      // Mark with [EN] prefix
-      setNestedValue(data, key, `[EN] ${value}`);
-      markedCount++;
-    } else if (
-      typeof value === "string" &&
-      typeof referenceValue === "string" &&
-      value === referenceValue &&
-      !isUniversalWord(value)
-    ) {
-      // This is a universal word or already marked, skip it
+    if (!value || value !== referenceValue || value.startsWith("[EN] ")) continue;
+    if (isUniversalWord(value) || whitelist._common?.includes(value) || whitelist[lang]?.includes(value)) {
       skippedCount++;
+      continue;
     }
+    setNestedValue(data, key, `[EN] ${value}`);
+    markedCount++;
   }
 
   if (markedCount > 0) {

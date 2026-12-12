@@ -6,6 +6,7 @@
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import path from 'path';
+import { serializeGeneration } from '../utils/serialize-generation.js';
 import { info, error as logError } from '../utils/logger.js';
 
 const execFileAsync = promisify(execFile);
@@ -22,14 +23,14 @@ export interface HomepageHTMLResult {
  * @param appRoot - Root directory of the application
  * @returns Result object with success status
  */
-export async function generateHomepageHTML(appRoot: string): Promise<HomepageHTMLResult> {
+export const generateHomepageHTML = serializeGeneration(async (appRoot: string): Promise<HomepageHTMLResult> => {
   try {
     const scriptPath = path.join(appRoot, 'scripts', 'generate-homepage-html.js');
     
     info('[HomepageHTML] Regenerating pre-rendered homepage HTML...');
     
     // Run the generation script
-    const { stdout, stderr } = await execFileAsync('node', [scriptPath], {
+    const { stdout, stderr } = await execFileAsync(process.execPath, [scriptPath], {
       cwd: appRoot,
       timeout: 30000, // 30 second timeout
     });
@@ -61,5 +62,4 @@ export async function generateHomepageHTML(appRoot: string): Promise<HomepageHTM
       error: errorMessage 
     };
   }
-}
-
+});

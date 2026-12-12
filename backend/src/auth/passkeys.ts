@@ -11,11 +11,8 @@ import {
   type VerifiedRegistrationResponse,
   type VerifiedAuthenticationResponse,
 } from "@simplewebauthn/server";
-import type {
-  RegistrationResponseJSON,
-  AuthenticationResponseJSON,
-} from "@simplewebauthn/types";
-import config, { isEnvSet, getCurrentConfig } from "../config.js";
+import { getCurrentConfig } from "../config.js";
+import type { Passkey } from "../database-users.js";
 import { publicSiteUrl } from "../../../shared/deployment.js";
 import { debug, warn } from "../utils/logger.js";
 
@@ -59,12 +56,10 @@ export async function generatePasskeyRegistrationOptions(
   userId: number,
   userEmail: string,
   userName: string,
-  existingPasskeys: any[] = []
+  existingPasskeys: Pick<Passkey, "credentialID">[] = []
 ) {
   const { rpID, rpName } = getRPConfig();
 
-  // Encode user ID as base64url to ensure it's valid for WebAuthn
-  // Convert to Uint8Array as expected by v9 API
   const userIdBuffer = new Uint8Array(Buffer.from(`user-${userId}`, "utf-8"));
 
   const options = await generateRegistrationOptions({
@@ -74,15 +69,13 @@ export async function generatePasskeyRegistrationOptions(
     userName: userEmail,
     userDisplayName: userName || userEmail,
     attestationType: "none",
-    // @ts-ignore - v9 API type mismatch, works at runtime
     excludeCredentials: existingPasskeys.map((passkey) => ({
       id: passkey.credentialID,
-      type: "public-key",
-      transports: passkey.transports,
     })),
     authenticatorSelection: {
-      residentKey: "preferred",
-      userVerification: "preferred",
+      // Authentication uses discoverable credentials with no allow list.
+      residentKey: "required",
+      userVerification: "required",
       // Remove platform restriction to allow security keys too
     },
   });
@@ -94,7 +87,7 @@ export async function generatePasskeyRegistrationOptions(
  * Verify passkey registration response
  */
 export async function verifyPasskeyRegistration(
-  response: RegistrationResponseJSON,
+  response: Parameters<typeof verifyRegistrationResponse>[0]["response"],
   expectedChallenge: string
 ): Promise<VerifiedRegistrationResponse> {
   const { rpID, origin } = getRPConfig();
@@ -104,6 +97,7 @@ export async function verifyPasskeyRegistration(
     expectedChallenge,
     expectedOrigin: origin,
     expectedRPID: rpID,
+    requireUserVerification: true,
   });
 
   return verification;
@@ -129,7 +123,7 @@ export async function generatePasskeyAuthenticationOptions(
   // (e.g. 1Password) offer stored passkeys without server-side credential lists.
   const options = await generateAuthenticationOptions({
     rpID,
-    userVerification: "preferred",
+    userVerification: "required",
     allowCredentials: [],
   });
 
@@ -140,7 +134,7 @@ export async function generatePasskeyAuthenticationOptions(
  * Verify passkey authentication response
  */
 export async function verifyPasskeyAuthentication(
-  response: AuthenticationResponseJSON,
+  response: Parameters<typeof verifyAuthenticationResponse>[0]["response"],
   expectedChallenge: string,
   credentialPublicKey: string,
   credentialCounter: number
@@ -152,12 +146,13 @@ export async function verifyPasskeyAuthentication(
     expectedChallenge,
     expectedOrigin: origin,
     expectedRPID: rpID,
-    authenticator: {
-      credentialPublicKey: Buffer.from(credentialPublicKey, "base64url"),
-      credentialID: Buffer.from(response.id, "base64url"),
+    requireUserVerification: true,
+    credential: {
+      publicKey: new Uint8Array(Buffer.from(credentialPublicKey, "base64url")),
+      id: response.id,
       counter: credentialCounter,
     },
-  } as any); // v9 API uses 'authenticator' despite type definitions
+  });
 
   return verification;
 }

@@ -80,3 +80,24 @@ test('destroySessionsForUser resolves 0 when store has no all()', async () => {
   const count = await destroySessionsForUser(store, 1);
   assert.equal(count, 0);
 });
+
+test('revokes credential and Passport sessions from better-sqlite3-session-store rows', async () => {
+  const destroyed: string[] = [];
+  const store: SessionStoreLike = {
+    all(cb) {
+      cb(null, [
+        { sid: 'other', sess: JSON.stringify({ userId: 2 }) },
+        { sid: 'bad', sess: '{' },
+        { sid: 'credentials', sess: JSON.stringify({ userId: 1 }) },
+        { sid: 'google', sess: JSON.stringify({ passport: { user: { email: 'one@example.com' } } }) },
+        { userId: 1 }, // Never treat an array index as a session ID.
+      ]);
+    },
+    destroy(sid, cb) {
+      destroyed.push(sid);
+      cb?.();
+    },
+  };
+  assert.equal(await destroySessionsForUser(store, 1, 'one@example.com'), 2);
+  assert.deepEqual(destroyed.sort(), ['credentials', 'google']);
+});

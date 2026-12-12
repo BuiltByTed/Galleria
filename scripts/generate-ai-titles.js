@@ -1,399 +1,133 @@
 #!/usr/bin/env node
+/** Generate titles only for registered media. Never treat video posters as independent photos. */
+import Database from 'better-sqlite3';
+import fs from 'node:fs';
+import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import OpenAI from 'openai';
+import sharp from 'sharp';
+import pLimit from 'p-limit';
+import { dataDir, mediaPath } from './lib/files.js';
+import { isImage } from './lib/image.js';
 
-/**
- * Generate AI Titles Script
- * Scans all images in the optimized/thumbnail directory and generates titles for them
- */
+async function generate(openai, input, language) {
+  const jpeg = await sharp(input).rotate()
+    .resize(512, 512, { fit: 'inside', withoutEnlargement: true })
+    .jpeg({ quality: 85 }).toBuffer();
 
-import OpenAI from "openai";
-import fs from "fs";
-import path from "path";
-import { fileURLToPath } from "url";
-import pLimit from "p-limit";
-
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-
-// Load config
-const CONFIG_PATH = path.join(__dirname, "../data/config.json");
-
-// Database setup
-import { createRequire } from "module";
-const require = createRequire(import.meta.url);
-const Database = require("better-sqlite3");
-const DB_PATH = path.join(__dirname, "../data/gallery.db");
-
-let processedCount = 0;
-let skippedCount = 0;
-let errorCount = 0;
-
-// Check if we're running in a TTY or piped/SSE
-const isTTY = process.stdout.isTTY;
-
-/**
- * Convert text to title case
- * Capitalizes first letter of each word, except for common small words (unless first/last)
- */
-function toTitleCase(str) {
-  const smallWords = new Set([
-    'a', 'an', 'and', 'as', 'at', 'but', 'by', 'for', 'in', 'of', 'on', 'or', 'the', 'to', 'with'
-  ]);
-  
-  const words = str.split(' ');
-  
-  return words.map((word, index) => {
-    // Always capitalize first and last word
-    if (index === 0 || index === words.length - 1) {
-      return word.charAt(0).toUpperCase() + word.slice(1).toLowerCase();
-    }
-    
-    // Keep small words lowercase
-    const lowerWord = word.toLowerCase();
-    if (smallWords.has(lowerWord)) {
-      return lowerWord;
-    }
-    
-    // Capitalize other words
-    return word.charAt(0).toUpperCase() + word.slice(1).toLowerCase();
-  }).join(' ');
-}
-
-function initDatabase() {
-  const db = new Database(DB_PATH);
-
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS image_metadata (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      album TEXT NOT NULL,
-      filename TEXT NOT NULL,
-      title TEXT,
-      description TEXT,
-      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-      UNIQUE(album, filename)
-    )
-  `);
-
-  db.exec(`
-    CREATE INDEX IF NOT EXISTS idx_album_filename 
-    ON image_metadata(album, filename)
-  `);
-
-  return db;
-}
-
-async function generateImageTitle(
-  openai,
-  thumbnailPath,
-  album,
-  filename,
-  db,
-  languageName,
-  retryCount = 0
-) {
-  try {
-    // Read the thumbnail image and convert to base64
-    const imageBuffer = fs.readFileSync(thumbnailPath);
-    const base64Image = imageBuffer.toString("base64");
-    const mimeType = thumbnailPath.endsWith(".png")
-      ? "image/png"
-      : "image/jpeg";
-
-    // Call OpenAI Vision API
-    const response = await openai.chat.completions.create({
-      model: "gpt-4o-mini",
-      messages: [
-        {
-          role: "user",
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const response = await openai.chat.completions.create({
+        model: 'gpt-4o-mini',
+        messages: [{
+          role: 'user',
           content: [
-            {
-              type: "text",
-              text: `Generate a short, descriptive title for this photograph in ${languageName} (maximum 8 words). Be specific and descriptive, capturing the key subject and mood. Return only the title in ${languageName}, no quotes or extra text.`,
-            },
-            {
-              type: "image_url",
-              image_url: {
-                url: `data:${mimeType};base64,${base64Image}`,
-                detail: "low",
-              },
-            },
-          ],
-        },
-      ],
-      max_tokens: 50,
-    });
-
-    let title = response.choices[0]?.message?.content?.trim();
-
-    if (!title) {
-      console.error(`  ✗ Failed to generate title (empty response)`);
-      errorCount++;
-      return null;
-    }
-
-    // Clean the title: remove quotes and convert to title case
-    title = title.replace(/^["']|["']$/g, "");
-    title = title.trim(); // Trim again after removing quotes
-    title = toTitleCase(title);
-
-    // Save to database
-    const stmt = db.prepare(`
-      INSERT INTO image_metadata (album, filename, title, description)
-      VALUES (?, ?, ?, NULL)
-      ON CONFLICT(album, filename) 
-      DO UPDATE SET 
-        title = excluded.title,
-        updated_at = CURRENT_TIMESTAMP
-    `);
-
-    stmt.run(album, filename, title);
-
-    if (isTTY) {
-      console.log(`  ✓ "${title}"`);
-    }
-    processedCount++;
-
-    return title;
-  } catch (error) {
-    // Handle rate limiting with exponential backoff
-    if (error.status === 429 && retryCount < 5) {
-      const retryAfter = error.headers?.["retry-after"];
-      let waitTime = retryAfter
-        ? parseInt(retryAfter) * 1000
-        : Math.pow(2, retryCount) * 1000; // Exponential backoff: 1s, 2s, 4s, 8s, 16s
-
-      // Double the wait time to be extra safe
-      waitTime = waitTime * 2;
-
-      const waitSeconds = Math.ceil(waitTime / 1000);
-
-      // Countdown with output for each second
-      for (let i = waitSeconds; i > 0; i--) {
-        console.log(`WAITING:${i}`);
-        await new Promise((resolve) => setTimeout(resolve, 1000));
+            { type: 'text', text: 'Generate a concise, descriptive 3-8 word image title in ' + language + '. Output only the title, with natural capitalization.' },
+            { type: 'image_url', image_url: { url: 'data:image/jpeg;base64,' + jpeg.toString('base64'), detail: 'low' } }
+          ]
+        }],
+        max_tokens: 50
+      });
+      const title = response.choices[0]?.message?.content?.trim().replace(/^["']|["']$/g, '').trim();
+      if (!title) throw new Error('No title returned');
+      return title;
+    } catch (error) {
+      if (error.status !== 429 || attempt >= 5) throw error;
+      const retryAfter = Number(error.headers?.get?.('retry-after'));
+      const wait = Math.min(120, Math.max(2 ** (attempt + 1), Math.ceil(retryAfter) || 0));
+      for (let remaining = wait; remaining > 0; remaining--) {
+        console.log('WAITING:' + remaining);
+        await delay(1000);
       }
-
-      return generateImageTitle(
-        openai,
-        thumbnailPath,
-        album,
-        filename,
-        db,
-        languageName,
-        retryCount + 1
-      );
     }
-
-    console.error(`  ✗ Error:`, error.message);
-    errorCount++;
-    return null;
   }
 }
 
-async function scanAndGenerateTitles() {
-  // Parse command line arguments
-  const forceRegenerate = process.argv.includes("--force");
-
-  // Read config to get OpenAI API key and language
-  const configData = fs.readFileSync(CONFIG_PATH, "utf8");
-  const config = JSON.parse(configData);
-
-  const apiKey = config.openai?.apiKey;
-  const language = config.branding?.language || "en";
-
-  if (!apiKey || apiKey.trim() === "") {
-    console.error("ERROR: OpenAI API key not configured in config.json");
-    process.exit(1);
+async function main(db) {
+  const force = process.argv.includes('--force');
+  const config = JSON.parse(fs.readFileSync(path.join(dataDir, 'config.json'), 'utf8'));
+  const apiKey = config.openai?.apiKey?.trim();
+  if (!apiKey) throw new Error('OpenAI API key not configured');
+  const locale = config.branding?.language || 'en';
+  const code = /^[a-z]{2}(-[a-z]{2})?$/i.test(locale) ? locale.slice(0, 2).toLowerCase() : 'en';
+  const language = new Intl.DisplayNames(['en'], { type: 'language', fallback: 'none' }).of(code) ?? 'English';
+  const openai = new OpenAI({ apiKey, timeout: 30000, maxRetries: 0 });
+  const rows = db.prepare(
+    'SELECT id, album, filename, title, media_type FROM image_metadata'
+  ).all();
+  // Video posters and JPEG originals can share a path in older galleries.
+  const posterKey = (album, name) => JSON.stringify([album, name.toLowerCase()]);
+  const posterCounts = new Map();
+  for (const row of rows) {
+    const name = row.media_type === 'video' ? row.filename.replace(/\.[^.]+$/, '.jpg') : row.filename;
+    const key = posterKey(row.album, name);
+    posterCounts.set(key, (posterCounts.get(key) ?? 0) + 1);
   }
+  const items = rows.filter(row => force || !row.title?.trim());
+  console.log('Found', items.length, 'images that need titles');
 
-  // Language name mapping for prompts
-  const languageNames = {
-    en: "English",
-    es: "Spanish",
-    fr: "French",
-    de: "German",
-    ja: "Japanese",
-    nl: "Dutch",
-    it: "Italian",
-    pt: "Portuguese",
-    ru: "Russian",
-    zh: "Chinese (Simplified)",
-    ko: "Korean",
-    pl: "Polish",
-    tr: "Turkish",
-    sv: "Swedish",
-    no: "Norwegian",
-  };
-
-  const languageName = languageNames[language] || "English";
-  console.log(`Language: ${languageName} (${language})`);
-
-  // Initialize OpenAI client
-  const openai = new OpenAI({ apiKey });
-
-  // Initialize database
-  const db = initDatabase();
-  console.log("✓ Database initialized");
-
-  // Load all existing titles into memory (one query instead of thousands)
-  let existingTitles = new Set();
-  if (!forceRegenerate) {
-    console.log("Loading existing titles from database...");
-    const existingRows = db
-      .prepare(
-        "SELECT album, filename FROM image_metadata WHERE title IS NOT NULL"
-      )
-      .all();
-    existingTitles = new Set(
-      existingRows.map((row) => `${row.album}:${row.filename}`)
-    );
-    console.log(`✓ Found ${existingTitles.size} existing titles`);
-  } else {
-    console.log(
-      "⚠️  FORCE REGENERATE MODE: Will overwrite all existing titles"
-    );
-  }
-
-  // Scan optimized/thumbnail directory
-  const thumbnailDir = path.join(__dirname, "../data/optimized/thumbnail");
-
-  if (!fs.existsSync(thumbnailDir)) {
-    console.error("ERROR: Thumbnail directory not found:", thumbnailDir);
-    process.exit(1);
-  }
-
-  // Get all album directories
-  const albums = fs
-    .readdirSync(thumbnailDir, { withFileTypes: true })
-    .filter((dirent) => dirent.isDirectory())
-    .map((dirent) => dirent.name);
-
-  console.log(`Found ${albums.length} albums`);
-  console.log("Scanning for images that need titles...\n");
-
-  // First pass: identify all images that need titles
-  const imagesToProcess = [];
-
-  for (const album of albums) {
-    const albumPath = path.join(thumbnailDir, album);
-    const images = fs
-      .readdirSync(albumPath)
-      .filter((file) => /\.(jpg|jpeg|png)$/i.test(file));
-
-    for (const filename of images) {
-      const key = `${album}:${filename}`;
-      
-      if (existingTitles.has(key)) {
-        skippedCount++;
-      } else {
-        const thumbnailPath = path.join(albumPath, filename);
-        imagesToProcess.push({ album, filename, thumbnailPath });
-      }
-    }
-  }
-
-  if (forceRegenerate) {
-    console.log(`✓ Found ${imagesToProcess.length} images to regenerate`);
-  } else {
-    console.log(
-      `✓ Found ${imagesToProcess.length} images that need titles (skipping ${skippedCount} with existing titles)`
-    );
-  }
-
-  if (imagesToProcess.length === 0) {
-    console.log("\nNo images to process!");
-    db.close();
-    return;
-  }
-
-  console.log("\nStarting AI title generation...\n");
-
-  // Concurrent processing with rate limiting
-  // OpenAI Tier 1: 500 RPM (requests per minute)
-  // Target 400 RPM to be safe = 6.67 requests/second
-  // With 2 concurrent and 300ms delay = 6.67 req/sec = 400 RPM
-  const concurrency = 2;
-  const limit = pLimit(concurrency);
-
-  // Add delay between requests to respect rate limits
-  const delayBetweenRequests = 300; // 300ms delay = safe rate
-
+  const update = db.prepare(
+    'UPDATE image_metadata SET title = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND album = ? AND filename = ? AND title IS ?'
+  );
+  const current = db.prepare(
+    'SELECT 1 FROM image_metadata WHERE id = ? AND album = ? AND filename = ? AND title IS ?'
+  );
+  const limit = pLimit(2);
   let completed = 0;
-  const total = imagesToProcess.length;
+  let processed = 0;
+  let errors = 0;
 
-  // Second pass: generate titles for images that need them (in parallel)
-  const tasks = imagesToProcess.map((item, index) =>
+  await Promise.all(items.map(({ id, album, filename, title, media_type }, index) =>
     limit(async () => {
-      const { album, filename, thumbnailPath } = item;
-
-      if (isTTY) {
-        console.log(`[${index + 1}/${total}] Processing: ${album}/${filename}`);
-      }
-
-      // Add small delay between requests to avoid bursting
-      if (index > 0) {
-        await new Promise((resolve) =>
-          setTimeout(resolve, delayBetweenRequests)
-        );
-      }
-
-      const generatedTitle = await generateImageTitle(
-        openai,
-        thumbnailPath,
-        album,
-        filename,
-        db,
-        languageName
-      );
-      completed++;
-
-      // Report progress for non-TTY (SSE streaming)
-      if (!isTTY) {
-        const percent = Math.floor((completed / total) * 100);
-        console.log(
-          `[${completed}/${total}] (${percent}%) ${album}/${filename}`
-        );
-        // Send title update for real-time UI updates
-        if (generatedTitle) {
-          console.log(
-            `TITLE_UPDATE:${JSON.stringify({
-              album,
-              filename,
-              title: generatedTitle,
-            })}`
-          );
+      if (index > 0) await delay(300);
+      try {
+        if (!current.get(id, album, filename, title)) return;
+        const original = mediaPath('photos', album, filename);
+        const source = fs.statSync(original);
+        if (!source.isFile()) throw new Error('Missing original');
+        const video = media_type === 'video';
+        if (video ? !/\.(mp4|mov|avi|mkv|webm)$/i.test(filename) : !isImage(filename)) {
+          throw new Error('Invalid media type');
         }
+        const poster = video ? filename.replace(/\.[^.]+$/, '.jpg') : filename;
+        const thumbnail = mediaPath('optimized', 'thumbnail', album, poster);
+        const ambiguous = posterCounts.get(posterKey(album, poster)) !== 1;
+        if (video && ambiguous) throw new Error('Video poster is ambiguous');
+        // Resize a photo locally when its preview is missing or stale. Never
+        // send originals or private EXIF metadata to the provider.
+        const preview = fs.statSync(thumbnail, { throwIfNoEntry: false });
+        const usePreview = !ambiguous && preview?.isFile() && preview.mtimeMs >= source.mtimeMs;
+        if (video && !preview?.isFile()) throw new Error('Missing poster');
+        const input = video || usePreview ? thumbnail : original;
+        const generated = await generate(openai, input, language);
+        // An edit, move or deletion while awaiting the provider wins.
+        if (update.run(generated, id, album, filename, title).changes) {
+          processed++;
+          console.log('TITLE_UPDATE:' + JSON.stringify({ album, filename, title: generated }));
+        }
+      } catch {
+        // Provider error bodies can contain secrets or image data.
+        errors++;
+        console.error('Failed to generate title for media ID', id);
+      } finally {
+        completed++;
+        const percent = Math.floor(completed / items.length * 100);
+        console.log('[' + completed + '/' + items.length + '] (' + percent + '%)');
       }
     })
-  );
-
-  await Promise.all(tasks);
-
-  db.close();
-
-  if (isTTY) {
-    console.log("\n" + "=".repeat(50));
-  } else {
-    console.log("");
-  }
-  console.log("AI Title Generation Complete!");
-  if (isTTY) {
-    console.log("=".repeat(50));
-  }
-  console.log(`Processed: ${processedCount}`);
-  console.log(`Skipped: ${skippedCount}`);
-  console.log(`Errors: ${errorCount}`);
-  if (isTTY) {
-    console.log("=".repeat(50));
-  }
+  ));
+  console.log('Processed:', processed);
+  console.log('Skipped:', rows.length - processed - errors);
+  console.log('Errors:', errors);
+  if (errors > 0) process.exitCode = 1;
 }
 
-// Main execution
-scanAndGenerateTitles()
-  .then(() => {
-    process.exit(0);
-  })
-  .catch((error) => {
-    console.error("Fatal error:", error);
-    process.exit(1);
-  });
+const db = new Database(path.join(dataDir, 'gallery.db'), { fileMustExist: true });
+try {
+  await main(db);
+} catch {
+  console.error('Title generation failed. Check configuration and gallery storage.');
+  process.exitCode = 1;
+} finally {
+  db.close();
+}

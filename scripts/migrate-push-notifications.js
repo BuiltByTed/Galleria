@@ -5,20 +5,17 @@
  * allowing the server to send push notifications to authenticated users.
  */
 
-import { fileURLToPath } from 'url';
-import { dirname, join } from 'path';
+import { dataDir } from './lib/files.js';
+import { join } from 'path';
 import { createRequire } from 'module';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = dirname(__filename);
 const require = createRequire(import.meta.url);
 
 // Import Database constructor from better-sqlite3
 const Database = require('better-sqlite3');
 
 // Determine data directory and database path
-const DATA_DIR = process.env.DATA_DIR || join(__dirname, '..', 'data');
-const DB_PATH = join(DATA_DIR, 'gallery.db');
+const DB_PATH = join(dataDir, 'gallery.db');
 
 console.log(`[Migration] Using database: ${DB_PATH}`);
 

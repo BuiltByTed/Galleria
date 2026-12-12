@@ -61,3 +61,16 @@ test('rejects empty or unrelated sessions', () => {
   assert.equal(sessionBelongsToUser({}, userId, email), false);
   assert.equal(sessionBelongsToUser({ passport: {} }, userId, email), false);
 });
+
+test('matches an explicit local account ID independently of a Google subject', () => {
+  const session = { passport: { user: { id: '72', accountId: 42, email: 'renamed@example.com' } } };
+  assert.equal(sessionBelongsToUser(session, 42, email), true);
+  assert.equal(sessionBelongsToUser(session, 72, email), false);
+  assert.equal(sessionBelongsToUser({ passport: { user: 'VICTIM@example.com' } }, userId, email), true);
+});
+
+test('does not coerce malformed local IDs into valid user IDs', () => {
+  for (const value of ['42.0', ' 42', '4.2e1', '0x2a']) {
+    assert.equal(sessionBelongsToUser({ userId: value }, userId), false);
+  }
+});

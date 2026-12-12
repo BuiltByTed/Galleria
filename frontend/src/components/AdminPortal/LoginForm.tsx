@@ -1,19 +1,10 @@
-/**
- * LoginForm Component
- * Handles all authentication UI (Google OAuth, Passkey, Credentials)
- */
-
-import { useState, useEffect } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { useNavigate, useLocation } from 'react-router-dom';
+import { Link, useLocation } from 'react-router-dom';
 import { API_URL } from '../../config';
-import { AuthMethod } from './types';
-import {
-  GoogleLogoIcon,
-  HomeIcon,
-  LockIcon,
-} from '../icons/';
-import packageJson from '../../../../package.json';
+import { GoogleLogoIcon, HomeIcon, LockIcon } from '../icons/';
+import { PasswordInput } from './PasswordInput';
+import './LoginForm.css';
 
 interface LoginFormProps {
   availableAuthMethods: {
@@ -21,386 +12,254 @@ interface LoginFormProps {
     passkey: boolean;
     password: boolean;
   };
-  onLoginSuccess: () => void;
+  onLoginSuccess: () => void | Promise<void>;
 }
 
-export default function LoginForm({ availableAuthMethods, onLoginSuccess }: LoginFormProps) {
+export default function LoginForm(props: LoginFormProps) {
+  const { pathname } = useLocation();
+  // A route change (including history navigation) must discard passwords and MFA state.
+  return <LoginScreen key={pathname} {...props} pathname={pathname} />;
+}
+
+function LoginScreen({ availableAuthMethods, onLoginSuccess, pathname }: LoginFormProps & { pathname: string }) {
   const { t } = useTranslation();
-  const navigate = useNavigate();
-  const location = useLocation();
-  const [activeAuthTab, setActiveAuthTab] = useState<AuthMethod>(null);
+  const passwordOnly = availableAuthMethods.password && !availableAuthMethods.google && !availableAuthMethods.passkey;
+  const passwordForm = passwordOnly || (pathname === '/admin/login/password' && availableAuthMethods.password);
+  const passkeyForm = pathname === '/admin/login/passkey' && availableAuthMethods.passkey;
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [mfaToken, setMfaToken] = useState('');
   const [requiresMFA, setRequiresMFA] = useState(false);
+  const [backupMode, setBackupMode] = useState(false);
   const [loginLoading, setLoginLoading] = useState(false);
   const [loginError, setLoginError] = useState<string | null>(null);
+  const request = useRef<AbortController | null>(null);
 
-  // Read URL and set auth tab on mount/navigation (when user uses back button or direct URL)
-  useEffect(() => {
-    const path = location.pathname;
-    
-    if (path === '/admin/login/passkey') {
-      setActiveAuthTab('passkey');
-    } else if (path === '/admin/login/password') {
-      setActiveAuthTab('credentials');
-    } else if (path === '/admin/login') {
-      setActiveAuthTab(null);
-    }
-  }, [location.pathname]);
+  useEffect(() => () => request.current?.abort(), []);
 
-  // Load saved passkey email when switching to passkey tab
-  useEffect(() => {
-    if (activeAuthTab === 'passkey') {
-      const savedEmail = localStorage.getItem('passkeyEmail');
-      if (savedEmail) {
-        setUsername(savedEmail);
-      }
-    }
-  }, [activeAuthTab]);
-
-  // Sync URL with auth tab state (when user clicks buttons)
-  const updateAuthRoute = (method: AuthMethod) => {
-    if (method === 'passkey') {
-      navigate('/admin/login/passkey');
-    } else if (method === 'credentials') {
-      navigate('/admin/login/password');
-    } else {
-      navigate('/admin/login');
-    }
-    setActiveAuthTab(method);
-  };
-
-  // Handle credential login
+  const validCode = backupMode ? /^[A-F0-9]{8}$/.test(mfaToken) : /^\d{6}$/.test(mfaToken);
   const handleCredentialsLogin = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (request.current || (requiresMFA && !validCode)) return;
+    request.current = new AbortController();
+    const { signal } = request.current;
     setLoginError(null);
     setLoginLoading(true);
-
     try {
       const res = await fetch(`${API_URL}/api/auth-extended/login`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         credentials: 'include',
+        signal,
         body: JSON.stringify({
-          username,
+          username: username.trim(),
           password,
-          mfaToken: mfaToken || undefined,
+          mfaToken: backupMode ? `${mfaToken.slice(0, 4)}-${mfaToken.slice(4)}` : mfaToken || undefined,
         }),
       });
-
       const data = await res.json();
-
+      if (signal.aborted) return;
       if (!res.ok) {
+        setMfaToken('');
         if (data.requiresMFA) {
           setRequiresMFA(true);
-          setLoginError(null);
         } else {
           setLoginError(data.error || t('login.loginFailed'));
         }
-        setLoginLoading(false);
         return;
       }
-
-      // Success
-      setLoginLoading(false);
-      onLoginSuccess();
-    } catch (err) {
-      setLoginError(t('login.networkError'));
+      setPassword('');
+      setMfaToken('');
+      setRequiresMFA(false);
+      setBackupMode(false);
+      await onLoginSuccess();
+    } catch {
+      if (!signal.aborted) setLoginError(t('login.networkError'));
+    } finally {
+      request.current = null;
       setLoginLoading(false);
     }
   };
 
-  // Handle passkey login
   const handlePasskeyLogin = async () => {
+    if (request.current) return;
+    request.current = new AbortController();
+    const { signal } = request.current;
     setLoginError(null);
     setLoginLoading(true);
-
     try {
-      // Get authentication options with email to narrow down passkeys
+      // Discoverable credentials are selected on the device. No identifier is needed.
       const optionsRes = await fetch(`${API_URL}/api/auth-extended/passkey/auth-options`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: username || undefined }),
+        credentials: 'include',
+        signal,
       });
-
-      if (!optionsRes.ok) {
-        throw new Error(t('login.failedToGetAuthOptions'));
-      }
-
-      const { sessionId, ...options } = await optionsRes.json();
-
-      // Start WebAuthn authentication
+      if (!optionsRes.ok) throw new Error(t('login.failedToGetAuthOptions'));
+      const { sessionId, ...optionsJSON } = await optionsRes.json();
       const { startAuthentication } = await import('@simplewebauthn/browser');
-      const credential = await startAuthentication(options);
-
-      // Verify authentication
+      if (signal.aborted) return;
+      const credential = await startAuthentication({ optionsJSON });
+      if (signal.aborted) return;
       const verifyRes = await fetch(`${API_URL}/api/auth-extended/passkey/auth-verify`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         credentials: 'include',
+        signal,
         body: JSON.stringify({ credential, sessionId }),
       });
-
-      const data = await verifyRes.json();
-
       if (!verifyRes.ok) {
+        const data = await verifyRes.json();
         setLoginError(data.error || t('login.passkeyAuthFailed'));
-        setLoginLoading(false);
         return;
       }
-
-      // Store email for next time
-      if (username) {
-        localStorage.setItem('passkeyEmail', username);
-      }
-
-      // Success
-      setLoginLoading(false);
-      onLoginSuccess();
-    } catch (err: any) {
-      if (err.name === 'NotAllowedError') {
-        setLoginError(t('login.authCancelled'));
-      } else {
-        setLoginError(err.message || t('login.passkeyAuthFailed'));
-      }
+      if (!signal.aborted) await onLoginSuccess();
+    } catch (err) {
+      if (signal.aborted) return;
+      setLoginError(err instanceof Error && err.name === 'NotAllowedError'
+        ? t('login.authCancelled') : t('login.passkeyAuthFailed'));
+    } finally {
+      request.current = null;
       setLoginLoading(false);
     }
   };
 
   return (
-    <div className="auth-section">
+    <div className="auth-section account-login">
       <div className="auth-card">
-        <div className="auth-icon">
-          <LockIcon width="48" height="48" />
+        <div className="auth-icon" aria-hidden="true">
+          <LockIcon width="36" height="36" />
         </div>
-        
-        <h2>{t('login.signInToGalleria')}</h2>
-        <p className="auth-description">
-          {t('login.chooseAuthMethod')}
-        </p>
-
-        {loginError && (
-          <div className="login-error">
-            {loginError}
-          </div>
-        )}
-
-        {/* Auth Method Selection - Main Screen */}
-        {!activeAuthTab && (
-          <div className="auth-actions">
-            {availableAuthMethods.google && (
-              <a 
-                href={`${API_URL}/api/auth/google`} 
-                className="btn-login btn-login-google"
-              >
-                <GoogleLogoIcon width="20" height="20" style={{ marginRight: '12px' }} />
-                {t('login.signInWithGoogle')}
-              </a>
-            )}
-            
-            {availableAuthMethods.passkey && (
-              <button
-                onClick={() => updateAuthRoute('passkey')}
-                className="btn-login btn-login-passkey"
-              >
-                <span style={{ fontSize: '1.2rem', marginRight: '12px' }}>🔑</span>
-                {t('login.signInWithPasskey')}
-              </button>
-            )}
-            
-            {availableAuthMethods.password && (
-              <button
-                onClick={() => updateAuthRoute('credentials')}
-                className="btn-login btn-login-password"
-              >
-                <LockIcon width="20" height="20" style={{ marginRight: '12px' }} />
-                {t('login.signInWithPassword')}
-              </button>
-            )}
-          </div>
-        )}
-
-        {/* Google OAuth - Hidden (only via button) */}
-        {activeAuthTab === 'google' && availableAuthMethods.google && (
-          <div className="auth-actions">
-            <a href={`${API_URL}/api/auth/google`} className="btn-login">
-              <GoogleLogoIcon width="20" height="20" style={{ marginRight: '12px' }} />
-              {t('login.signInWithGoogle')}
-            </a>
-          </div>
-        )}
-
-        {/* Email/Password */}
-        {activeAuthTab === 'credentials' && (
-          <div className="auth-actions">
-            {!requiresMFA ? (
-              <form onSubmit={handleCredentialsLogin} className="auth-form-full">
-                <div className="auth-input-group">
-                  <label className="auth-input-label">
-                    {t('login.usernameOrEmail', 'Username or email')}
-                  </label>
-                  <input
-                    type="text"
-                    className="auth-input"
-                    value={username}
-                    onChange={(e) => setUsername(e.target.value)}
-                    required
-                    autoComplete="username"
-                    disabled={loginLoading}
-                    placeholder={t('login.enterUsernameOrEmail', 'Enter your username or email')}
-                    autoFocus
-                  />
-                </div>
-                <div className="auth-input-group auth-input-group-spaced">
-                  <label className="auth-input-label">
-                    {t('login.password')}
-                  </label>
-                  <input
-                    type="password"
-                    className="auth-input"
-                    value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                    required
-                    autoComplete="current-password"
-                    disabled={loginLoading}
-                    placeholder={t('login.enterPassword')}
-                  />
-                </div>
-                <button
-                  type="submit"
-                  className="btn-login btn-login-full"
-                  disabled={loginLoading}
-                >
-                  {loginLoading ? t('login.signingIn') : t('login.signIn')}
-                </button>
-              </form>
-            ) : (
-              <form onSubmit={handleCredentialsLogin} className="auth-form-full">
-                <div className="mfa-info-box">
-                  <p className="mfa-info-box-title">
-                    {t('login.mfaRequired')}
+        <h2>{requiresMFA ? t('login.mfaRequired') : t('login.signInToGalleria')}</h2>
+        {loginError && <div role="alert" className="login-error">{loginError}</div>}
+        <div className="auth-actions">
+          {passwordForm ? (
+            <form onSubmit={handleCredentialsLogin} className="auth-form-full">
+              {!requiresMFA ? (
+                <>
+                  <div className="auth-input-group">
+                    <label htmlFor="login-username" className="auth-input-label">
+                      {t('login.usernameOrEmail', 'Username or email')}
+                    </label>
+                    <input
+                      type="text"
+                      id="login-username"
+                      name="username"
+                      className="auth-input"
+                      value={username}
+                      onChange={(e) => setUsername(e.target.value)}
+                      required
+                      autoComplete="username"
+                      autoCapitalize="none"
+                      spellCheck={false}
+                      disabled={loginLoading}
+                      autoFocus
+                    />
+                  </div>
+                  <div className="auth-input-group">
+                    <label htmlFor="login-password" className="auth-input-label">{t('login.password')}</label>
+                    <PasswordInput
+                      id="login-password"
+                      className="auth-input"
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      required
+                      autoComplete="current-password"
+                      disabled={loginLoading}
+                    />
+                  </div>
+                  <button type="submit" className="btn-login btn-login-full" disabled={loginLoading || !username.trim()}>
+                    {loginLoading ? t('login.signingIn') : t('login.signIn')}
+                  </button>
+                  <Link to="/reset-password" className="login-link">{t('auth.forgotPassword')}</Link>
+                </>
+              ) : (
+                <>
+                  <p className="auth-description">
+                    {!backupMode && t('login.mfaEnterCode')} <strong>{username}</strong>
                   </p>
-                  <p className="mfa-info-box-text">
-                    {t('login.mfaEnterCode')}
-                  </p>
-                  <p className="mfa-info-box-email">
-                    {username}
-                  </p>
-                </div>
-                {/* Hidden username field for password managers */}
-                <input
-                  type="text"
-                  name="username"
-                  value={username}
-                  autoComplete="username"
-                  readOnly
-                  style={{ display: 'none' }}
-                  tabIndex={-1}
-                  aria-hidden="true"
-                />
-                <div className="auth-input-group">
-                  <label className="auth-input-label">
-                    {t('login.authenticationCode')}
-                  </label>
-                  <input
-                    type="text"
-                    className="auth-input mfa-token-input"
-                    name="totp"
-                    value={mfaToken}
-                    onChange={(e) => setMfaToken(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                    placeholder="000000"
-                    required
-                    autoComplete="one-time-code"
-                    disabled={loginLoading}
-                    maxLength={6}
-                    autoFocus
-                  />
-                </div>
-                <button
-                  type="submit"
-                  className="btn-login btn-login-full"
-                  disabled={loginLoading || mfaToken.length !== 6}
-                  style={{ marginBottom: '0.5rem' }}
-                >
-                  {loginLoading ? t('login.verifying') : t('login.verifyAndSignIn')}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setRequiresMFA(false);
+                  <input type="text" name="username" value={username} autoComplete="username" readOnly hidden />
+                  <div className="auth-input-group">
+                    <label htmlFor="login-code" className="auth-input-label">
+                      {backupMode ? t('login.backupCode', 'Backup code') : t('login.authenticationCode')}
+                    </label>
+                    <input
+                      key={backupMode ? 'backup' : 'totp'}
+                      type="text"
+                      id="login-code"
+                      className="auth-input mfa-token-input"
+                      name={backupMode ? 'backup' : 'totp'}
+                      value={mfaToken}
+                      onChange={(e) => setMfaToken(backupMode
+                        ? e.target.value.toUpperCase().replace(/[\s-]/g, '').slice(0, 8)
+                        : e.target.value.replace(/\D/g, '').slice(0, 6))}
+                      placeholder={backupMode ? 'XXXX-XXXX' : '000000'}
+                      inputMode={backupMode ? 'text' : 'numeric'}
+                      spellCheck={false}
+                      required
+                      autoComplete="one-time-code"
+                      disabled={loginLoading}
+                      autoFocus
+                    />
+                  </div>
+                  <button type="submit" className="btn-login btn-login-full" disabled={loginLoading || !validCode}>
+                    {loginLoading ? t('login.verifying') : t('login.verifyAndSignIn')}
+                  </button>
+                  <button type="button" className="login-link" disabled={loginLoading} onClick={() => {
+                    setBackupMode(!backupMode);
                     setMfaToken('');
                     setLoginError(null);
-                    updateAuthRoute(null);
-                  }}
-                  disabled={loginLoading}
-                  className="btn-back"
-                >
-                  {t('common.back')}
-                </button>
-              </form>
-            )}
-          </div>
-        )}
-
-        {/* Passkey */}
-        {activeAuthTab === 'passkey' && (
-          <div className="auth-actions">
-            <form onSubmit={(e) => { e.preventDefault(); handlePasskeyLogin(); }} className="auth-form-full">
-              <div className="auth-input-group">
-                <label className="auth-input-label">
-                  {t('login.usernameOrEmail', 'Username or email')}
-                </label>
-                <input
-                  type="text"
-                  className="auth-input"
-                  value={username}
-                  onChange={(e) => setUsername(e.target.value)}
-                  required
-                  autoComplete="username webauthn"
-                  disabled={loginLoading}
-                  placeholder={t('login.enterUsernameOrEmail', 'Enter your username or email')}
-                  autoFocus
-                />
-              </div>
-              <button
-                type="submit"
-                className="btn-login btn-login-full"
-                disabled={loginLoading || !username}
-                style={{ marginBottom: '0.5rem' }}
-              >
-                {loginLoading ? t('login.authenticating') : t('login.signInWithPasskey')}
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  updateAuthRoute(null);
-                  setUsername('');
-                  setLoginError(null);
-                }}
-                disabled={loginLoading}
-                className="btn-back"
-              >
-                {t('common.back')}
-              </button>
+                  }}>
+                    {backupMode ? t('login.useAuthenticator', 'Use an authenticator code') : t('login.useBackupCode', 'Use a backup code')}
+                  </button>
+                </>
+              )}
             </form>
-          </div>
-        )}
-
-        {/* Return to Gallery Link */}
-        <div className="auth-return-link">
-          <a href="/" className="btn-home">
-            <HomeIcon width="18" height="18" style={{ marginRight: '8px' }} />
-            {t('login.returnToGallery')}
-          </a>
+          ) : (
+            <>
+              {!passkeyForm && availableAuthMethods.google && (
+                <a href={`${API_URL}/api/auth/google`} className="btn-login btn-login-google">
+                  <GoogleLogoIcon width="20" height="20" />
+                  {t('login.signInWithGoogle')}
+                </a>
+              )}
+              {availableAuthMethods.passkey && (
+                <button type="button" onClick={handlePasskeyLogin} disabled={loginLoading} className="btn-login btn-login-passkey">
+                  {loginLoading ? t('login.authenticating') : t('login.signInWithPasskey')}
+                </button>
+              )}
+              {!passkeyForm && availableAuthMethods.password && (
+                <Link to="/admin/login/password" className="btn-login btn-login-password">
+                  {t('login.signInWithPassword')}
+                </Link>
+              )}
+              {!Object.values(availableAuthMethods).some(Boolean) && (
+                <>
+                  <p role="alert">{t('login.networkError')}</p>
+                  <button type="button" className="btn-login" onClick={() => window.location.reload()}>
+                    {t('common.retry')}
+                  </button>
+                </>
+              )}
+            </>
+          )}
+          {passwordOnly && requiresMFA && (
+            <button type="button" className="login-link" disabled={loginLoading} onClick={() => {
+              setPassword('');
+              setMfaToken('');
+              setLoginError(null);
+              setBackupMode(false);
+              setRequiresMFA(false);
+            }}>{t('common.back')}</button>
+          )}
+          {!passwordOnly && (passwordForm || passkeyForm) && <Link to="/admin/login" className="login-link">{t('common.back')}</Link>}
         </div>
-      </div>
-      
-      {/* Version Display */}
-      <div className="auth-version">
-        Galleria v{packageJson.version}
+        <div className="auth-return-link">
+          <Link to="/" className="login-link">
+            <HomeIcon width="18" height="18" />
+            {t('login.returnToGallery')}
+          </Link>
+        </div>
       </div>
     </div>
   );
 }
-

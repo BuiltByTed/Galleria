@@ -19,20 +19,20 @@ function createDependencies(
   return {
     pathExists: () => true,
     removeDirectory: () => undefined,
-    cancelShareLinkTimers: async () => undefined,
+    collectShareLinkTimers: () => undefined,
     deleteAlbumMetadata: () => undefined,
     deleteAlbumState: () => true,
     ...overrides,
   };
 }
 
-test("deleteAlbumsFromFolder deletes every album before resolving", async () => {
+test("deleteAlbumsFromFolder deletes every album before resolving", () => {
   const events: string[] = [];
   const dependencies = createDependencies({
     removeDirectory: targetPath => {
       events.push(`remove:${targetPath}`);
     },
-    cancelShareLinkTimers: async albumName => {
+    collectShareLinkTimers: albumName => {
       events.push(`cancel:${albumName}`);
     },
     deleteAlbumMetadata: albumName => {
@@ -50,7 +50,7 @@ test("deleteAlbumsFromFolder deletes every album before resolving", async () => 
     },
   });
 
-  await deleteAlbumsFromFolder(
+  deleteAlbumsFromFolder(
     [{ name: "First" }, { name: "Second" }],
     directories,
     dependencies
@@ -80,7 +80,7 @@ test("deleteAlbumsFromFolder deletes every album before resolving", async () => 
   ]);
 });
 
-test("deleteAlbumsFromFolder aborts and reports a filesystem failure", async () => {
+test("deleteAlbumsFromFolder aborts and reports a filesystem failure", () => {
   const attemptedPaths: string[] = [];
   const deletedStates: string[] = [];
   const failure = new Error("permission denied");
@@ -98,8 +98,8 @@ test("deleteAlbumsFromFolder aborts and reports a filesystem failure", async () 
     },
   });
 
-  await assert.rejects(
-    deleteAlbumsFromFolder(
+  assert.throws(
+    () => deleteAlbumsFromFolder(
       [{ name: "Broken" }, { name: "Untouched" }],
       directories,
       dependencies
@@ -120,7 +120,7 @@ test("deleteAlbumsFromFolder aborts and reports a filesystem failure", async () 
   assert.deepEqual(deletedStates, []);
 });
 
-test("deleteAlbumsFromFolder treats a missing album-state delete as failure", async () => {
+test("deleteAlbumsFromFolder treats a missing album-state delete as failure", () => {
   const attemptedStates: string[] = [];
   const dependencies = createDependencies({
     deleteAlbumState: albumName => {
@@ -129,8 +129,8 @@ test("deleteAlbumsFromFolder treats a missing album-state delete as failure", as
     },
   });
 
-  await assert.rejects(
-    deleteAlbumsFromFolder(
+  assert.throws(
+    () => deleteAlbumsFromFolder(
       [{ name: "Stale" }, { name: "Untouched" }],
       directories,
       dependencies
@@ -146,7 +146,7 @@ test("deleteAlbumsFromFolder treats a missing album-state delete as failure", as
   assert.deepEqual(attemptedStates, ["Stale"]);
 });
 
-test("deleteAlbumsFromFolder aborts and reports a database exception", async () => {
+test("deleteAlbumsFromFolder aborts and reports a database exception", () => {
   const attemptedMetadata: string[] = [];
   const failure = new Error("database is locked");
   const dependencies = createDependencies({
@@ -156,8 +156,8 @@ test("deleteAlbumsFromFolder aborts and reports a database exception", async () 
     },
   });
 
-  await assert.rejects(
-    deleteAlbumsFromFolder(
+  assert.throws(
+    () => deleteAlbumsFromFolder(
       [{ name: "Locked" }, { name: "Untouched" }],
       directories,
       dependencies
@@ -171,4 +171,16 @@ test("deleteAlbumsFromFolder aborts and reports a database exception", async () 
   );
 
   assert.deepEqual(attemptedMetadata, ["Locked"]);
+});
+
+test("deleteAlbumsFromFolder validates all album paths before the first removal", () => {
+  const removed: string[] = [];
+  const dependencies = createDependencies({ removeDirectory: target => { removed.push(target); } });
+  for (const name of ["", ".", "..", "bad/name", "bad\\name", "bad\0name"]) {
+    assert.throws(
+      () => deleteAlbumsFromFolder([{ name: "Valid" }, { name }], directories, dependencies),
+      FolderAlbumDeletionError
+    );
+  }
+  assert.deepEqual(removed, []);
 });

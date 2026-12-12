@@ -13,7 +13,7 @@ export const normalizeAlbumName = (albumName: string): string => {
     'japan': 'Japan',
     'random': 'Random'
   };
-  return albumMap[albumName.toLowerCase()] || albumName;
+  return Object.prototype.hasOwnProperty.call(albumMap, albumName) ? albumMap[albumName] : albumName;
 };
 
 /**
@@ -39,7 +39,7 @@ export const formatLocalDate = (date: Date): string => {
  * Format duration in milliseconds to HH:MM:SS format (for detailed metrics)
  */
 export const formatDurationDetailed = (ms: number): string => {
-  const totalSeconds = Math.floor(ms / 1000);
+  const totalSeconds = Number.isFinite(ms) ? Math.max(0, Math.floor(ms / 1000)) : 0;
   const hours = Math.floor(totalSeconds / 3600);
   const minutes = Math.floor((totalSeconds % 3600) / 60);
   const seconds = totalSeconds % 60;

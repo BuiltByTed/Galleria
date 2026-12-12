@@ -1,92 +1,75 @@
-/**
- * Utility functions for managing config updates
- */
+import { useEffect, useState } from 'react';
+import { useTranslation } from 'react-i18next';
+import { API_URL } from '../../../../config';
+import type { ConfigData, SectionProps } from '../types';
 
-import { ConfigData } from '../types';
+export const maskSecret = (value: string) => value ? '********' : '';
 
-export const updateConfig = (
-  config: ConfigData,
-  setConfig: (config: ConfigData) => void,
-  path: string[],
-  value: any
-) => {
-  if (!config) return;
+/** Load each draft once, ignoring superseded responses on navigation or retry. */
+export function useConfig() {
+  const [config, setConfig] = useState<ConfigData | null>(null);
+  const [originalConfig, setOriginalConfig] = useState<ConfigData | null>(null);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
 
-  const newConfig = { ...config };
-  let current: any = newConfig;
+  useEffect(() => {
+    const controller = new AbortController();
+    fetch(`${API_URL}/api/config`, {
+      credentials: 'include',
+      cache: 'no-store',
+      signal: controller.signal,
+    })
+      .then(async response => {
+        if (!response.ok) throw new Error();
+        const data = await response.json();
+        if (!data?.environment) throw new Error();
+        if (controller.signal.aborted) return;
+        setConfig(data);
+        setOriginalConfig(structuredClone(data));
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setLoadFailed(true);
+      });
+    return () => controller.abort();
+  }, [attempt]);
 
-  for (let i = 0; i < path.length - 1; i++) {
-    current[path[i]] = { ...current[path[i]] };
-    current = current[path[i]];
+  function retry() {
+    setLoadFailed(false);
+    setAttempt(previous => previous + 1);
   }
 
-  current[path[path.length - 1]] = value;
-  setConfig(newConfig);
-};
+  return { config, setConfig, originalConfig, setOriginalConfig, loadFailed, retry };
+}
 
-export const updateArrayItem = (
-  config: ConfigData,
-  setConfig: (config: ConfigData) => void,
-  path: string[],
-  index: number,
-  value: string
-) => {
-  if (!config) return;
+/** Only write the settings being edited. Never persist a stale page-wide snapshot. */
+export function useConfigSave(setMessage: SectionProps['setMessage']) {
+  const { t } = useTranslation();
+  const [saving, setSaving] = useState(false);
 
-  const newConfig = { ...config };
-  let current: any = newConfig;
-
-  for (let i = 0; i < path.length - 1; i++) {
-    current[path[i]] = { ...current[path[i]] };
-    current = current[path[i]];
+  async function save(patch: object, section: string) {
+    if (saving) return false;
+    setSaving(true);
+    try {
+      const response = await fetch(`${API_URL}/api/config`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify(patch),
+      });
+      if (!response.ok) {
+        const data = await response.json().catch(() => null);
+        setMessage({ type: 'error', text: data?.error || t('settings.failedToSave') });
+        return false;
+      }
+      setMessage({ type: 'success', text: t('settings.saved', { section }) });
+      return true;
+    } catch {
+      setMessage({ type: 'error', text: t('common.networkError') });
+      return false;
+    } finally {
+      setSaving(false);
+    }
   }
 
-  const array = [...current[path[path.length - 1]]];
-  array[index] = value;
-  current[path[path.length - 1]] = array;
-  setConfig(newConfig);
-};
-
-export const addArrayItem = (
-  config: ConfigData,
-  setConfig: (config: ConfigData) => void,
-  path: string[]
-) => {
-  if (!config) return;
-
-  const newConfig = { ...config };
-  let current: any = newConfig;
-
-  for (let i = 0; i < path.length - 1; i++) {
-    current[path[i]] = { ...current[path[i]] };
-    current = current[path[i]];
-  }
-
-  const array = [...current[path[path.length - 1]]];
-  array.push("");
-  current[path[path.length - 1]] = array;
-  setConfig(newConfig);
-};
-
-export const removeArrayItem = (
-  config: ConfigData,
-  setConfig: (config: ConfigData) => void,
-  path: string[],
-  index: number
-) => {
-  if (!config) return;
-
-  const newConfig = { ...config };
-  let current: any = newConfig;
-
-  for (let i = 0; i < path.length - 1; i++) {
-    current[path[i]] = { ...current[path[i]] };
-    current = current[path[i]];
-  }
-
-  const array = [...current[path[path.length - 1]]];
-  array.splice(index, 1);
-  current[path[path.length - 1]] = array;
-  setConfig(newConfig);
-};
-
+  return { save, saving };
+}

@@ -15,7 +15,7 @@ export interface FolderAlbumDirectories {
 export interface FolderAlbumDeletionDependencies {
   pathExists(targetPath: string): boolean;
   removeDirectory(targetPath: string): void;
-  cancelShareLinkTimers(albumName: string): Promise<void>;
+  collectShareLinkTimers(albumName: string): void;
   deleteAlbumMetadata(albumName: string): void;
   deleteAlbumState(albumName: string): boolean;
   onVideoDirectoryDeleted?(albumName: string): void;
@@ -35,19 +35,28 @@ export class FolderAlbumDeletionError extends Error {
 }
 
 /**
- * Deletes each album completely, stopping at the first failure so the caller
- * can preserve the containing folder and return a non-success response.
+ * Synchronous so all mutations can be part of one SQLite transaction.
+ * The caller stages the directories and purges them only after commit.
  */
-export async function deleteAlbumsFromFolder(
+export function deleteAlbumsFromFolder(
   albums: FolderAlbum[],
   directories: FolderAlbumDirectories,
   dependencies: FolderAlbumDeletionDependencies
-): Promise<void> {
+): void {
   const {
     photosDir,
     optimizedDir,
     videoDir,
   } = directories;
+
+  // Validate every stored name before removing anything. A legacy or
+  // malformed row must never turn recursive removal into a parent deletion.
+  for (const { name } of albums) {
+    if (typeof name !== 'string' || !name.trim() || name === '.' || name === '..' ||
+        /[\\/\0]/.test(name)) {
+      throw new FolderAlbumDeletionError(name, new Error('Invalid album directory name'));
+    }
+  }
 
   for (const album of albums) {
     try {
@@ -75,7 +84,7 @@ export async function deleteAlbumsFromFolder(
         }
       }
 
-      await dependencies.cancelShareLinkTimers(album.name);
+      dependencies.collectShareLinkTimers(album.name);
       dependencies.deleteAlbumMetadata(album.name);
 
       if (!dependencies.deleteAlbumState(album.name)) {

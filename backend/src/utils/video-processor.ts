@@ -3,16 +3,26 @@
  * Handles video rotation, HLS encoding, and thumbnail generation
  */
 
-import { spawn } from 'child_process';
+import { spawn, type ChildProcess } from 'child_process';
 import fs from 'fs';
 import path from 'path';
-import { promisify } from 'util';
+import { mkdir, writeFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { isMediaSegment, isVideoName } from './job-media.js';
+import { videoPosterFilename } from './media-disk-cleanup.js';
 import { info, error, warn } from './logger.js';
 
-const mkdir = promisify(fs.mkdir);
-const unlink = promisify(fs.unlink);
-const access = promisify(fs.access);
-const writeFile = promisify(fs.writeFile);
+// Treat uploads as individual local video files, never as playlists or URLs.
+export const videoInputOptions = [
+  '-protocol_whitelist', 'file',
+  '-format_whitelist', 'mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi'
+];
+
+// ChildProcess timeout timers are not released on an ENOENT spawn failure in Node 20.
+function limitRuntime(child: ChildProcess, milliseconds: number) {
+  const timeout = setTimeout(() => child.kill('SIGKILL'), milliseconds).unref();
+  child.once('close', () => clearTimeout(timeout));
+}
 
 /**
  * Hardware encoder types supported
@@ -57,13 +67,14 @@ export async function getVideoMetadata(videoPath: string): Promise<VideoMetadata
     const args = [
       '-v', 'error',
       '-select_streams', 'v:0',
-      '-show_entries', 'stream=width,height,duration,rotation',
-      '-show_entries', 'format=duration',
+      ...videoInputOptions,
+      '-show_entries', 'stream=width,height,duration:stream_side_data=rotation:stream_tags=rotate:format=duration',
       '-of', 'json',
       videoPath
     ];
 
     const ffprobe = spawn('ffprobe', args);
+    limitRuntime(ffprobe, 30000);
     let stdout = '';
     let stderr = '';
 
@@ -72,7 +83,7 @@ export async function getVideoMetadata(videoPath: string): Promise<VideoMetadata
     });
 
     ffprobe.stderr.on('data', (data) => {
-      stderr += data.toString();
+      stderr = (stderr + data.toString()).slice(-8192);
     });
 
     // Reject on spawn failure (e.g. ffprobe missing / ENOENT) so callers do not hang
@@ -93,13 +104,16 @@ export async function getVideoMetadata(videoPath: string): Promise<VideoMetadata
           reject(new Error('ffprobe returned no video stream'));
           return;
         }
-        const format = data.format;
-
+        if (!(stream.width > 0 && stream.height > 0)) {
+          reject(new Error('Video has no usable dimensions'));
+          return;
+        }
+        const matrix = stream.side_data_list?.find((entry: { rotation?: number }) => entry.rotation != null);
         resolve({
-          width: stream.width || 1920,
-          height: stream.height || 1080,
-          duration: parseFloat(stream.duration || format?.duration || '0'),
-          rotation: stream.rotation || 0
+          width: stream.width,
+          height: stream.height,
+          duration: Number(stream.duration) || Number(data.format?.duration) || 0,
+          rotation: Number(matrix?.rotation ?? stream.tags?.rotate) || 0
         });
       } catch (err) {
         reject(new Error(`Failed to parse ffprobe output: ${err}`));
@@ -152,23 +166,14 @@ export async function detectHardwareEncoder(): Promise<HardwareEncoder> {
  */
 async function checkEncoderAvailable(encoder: HardwareEncoder): Promise<boolean> {
   return new Promise((resolve) => {
-    // Run ffmpeg with the encoder to see if it's supported
-    const ffmpeg = spawn('ffmpeg', ['-hide_banner', '-encoders']);
-    let stdout = '';
-
-    ffmpeg.stdout.on('data', (data) => {
-      stdout += data.toString();
-    });
-
-    ffmpeg.on('close', () => {
-      // Check if encoder is listed in available encoders
-      const encoderRegex = new RegExp(`\\s${encoder}\\s`, 'i');
-      resolve(encoderRegex.test(stdout));
-    });
-
-    ffmpeg.on('error', () => {
-      resolve(false);
-    });
+    // A compiled-in encoder does not imply a working driver or GPU.
+    const ffmpeg = spawn('ffmpeg', [
+      '-nostdin', '-loglevel', 'error', '-f', 'lavfi', '-i', 'color=s=320x240:d=0.1',
+      '-frames:v', '1', '-c:v', encoder, '-f', 'null', '-'
+    ], { stdio: 'ignore' });
+    limitRuntime(ffmpeg, 8000);
+    ffmpeg.once('error', () => resolve(false));
+    ffmpeg.once('close', code => resolve(code === 0));
   });
 }
 
@@ -197,39 +202,13 @@ export async function rotateVideo(
   }
 
   return new Promise((resolve, reject) => {
-    let transpose = '';
-    
-    // Convert rotation to transpose filter
-    // 90 degrees clockwise = transpose=1
-    // 90 degrees counter-clockwise = transpose=2
-    // 180 degrees = transpose=1,transpose=1
-    switch (metadata.rotation) {
-      case 90:
-        transpose = 'transpose=1';
-        break;
-      case -90:
-      case 270:
-        transpose = 'transpose=2';
-        break;
-      case 180:
-      case -180:
-        transpose = 'transpose=1,transpose=1';
-        break;
-      default:
-        // Unknown rotation, just copy
-        fs.promises.copyFile(inputPath, outputPath)
-          .then(() => resolve())
-          .catch(reject);
-        return;
-    }
-
+    // FFmpeg applies the display matrix automatically while transcoding. A
+    // second transpose would turn portrait phone footage sideways again.
     const args = [
-      '-i', inputPath,
-      '-vf', transpose,
-      '-c:a', 'copy',
+      '-nostdin', ...videoInputOptions, '-i', inputPath,
+      '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac',
       '-metadata:s:v:0', 'rotate=0',
-      '-y',
-      outputPath
+      '-y', outputPath
     ];
 
     info(`[VideoProcessor] Rotating video ${metadata.rotation} degrees`);
@@ -237,11 +216,11 @@ export async function rotateVideo(
     let stderr = '';
 
     ffmpeg.stderr.on('data', (data) => {
-      stderr += data.toString();
+      stderr = (stderr + data.toString()).slice(-8192);
       
       // Parse progress from ffmpeg output
       if (onProgress && metadata.duration > 0) {
-        const timeMatch = stderr.match(/time=(\d+):(\d+):(\d+\.\d+)/);
+        const timeMatch = data.toString().match(/time=(\d+):(\d+):(\d+\.\d+)/);
         if (timeMatch) {
           const hours = parseInt(timeMatch[1]);
           const minutes = parseInt(timeMatch[2]);
@@ -284,8 +263,9 @@ export async function generateHLS(
   // Create output directory
   await mkdir(outputDir, { recursive: true });
 
-  return new Promise(async (resolve, reject) => {
-    const playlistPath = path.join(outputDir, 'playlist.m3u8');
+  const hwEncoder = hardwareAcceleration ? await detectHardwareEncoder() : HardwareEncoder.NONE;
+  const playlistPath = path.join(outputDir, 'playlist.m3u8');
+  await new Promise<void>((resolve, reject) => {
     const segmentPattern = path.join(outputDir, 'segment%03d.ts');
 
     // Calculate GOP size to match segment duration
@@ -299,8 +279,6 @@ export async function generateHLS(
     let encoderArgs: string[] = [];
     
     if (hardwareAcceleration) {
-      const hwEncoder = await detectHardwareEncoder();
-      
       if (hwEncoder !== HardwareEncoder.NONE) {
         encoder = hwEncoder;
         info(`[VideoProcessor] Using hardware encoder: ${encoder}`);
@@ -385,7 +363,7 @@ export async function generateHLS(
     }
 
     // Build ffmpeg arguments
-    const args = [];
+    const args = ['-nostdin', ...videoInputOptions];
     
     // Add hardware acceleration input flags if using NVIDIA encoder
     if (hardwareAcceleration && encoder === HardwareEncoder.NVIDIA) {
@@ -408,7 +386,7 @@ export async function generateHLS(
     if (hardwareAcceleration && encoder === HardwareEncoder.NVIDIA) {
       args.push('-vf', `scale_cuda=-2:${resolution.height}`);
     } else {
-      args.push('-vf', `scale=-2:${resolution.height}`);
+      args.push('-vf', `scale=-2:${resolution.height},format=yuv420p`);
     }
     
     // Add remaining arguments
@@ -429,7 +407,7 @@ export async function generateHLS(
       '-hls_segment_filename', segmentPattern,
       '-hls_segment_type', 'mpegts', // Explicitly use MPEG-TS segments
       '-start_number', '0',
-      '-hls_flags', 'independent_segments+split_by_time', // Independent segments for HLS
+      '-hls_flags', 'independent_segments+temp_file',
       '-avoid_negative_ts', 'make_zero', // Ensure timestamps start at 0
       '-vsync', 'cfr', // Constant frame rate - prevents timing issues
       '-y',
@@ -451,7 +429,7 @@ export async function generateHLS(
 
     ffmpeg.stderr.on('data', (data) => {
       const chunk = data.toString();
-      stderr += chunk;
+      stderr = (stderr + chunk).slice(-8192);
       
       // Extract duration from ffmpeg output (only check once)
       if (duration === 0) {
@@ -485,16 +463,36 @@ export async function generateHLS(
     });
 
     ffmpeg.on('close', (code) => {
-      if (code !== 0) {
+      if (code !== 0 && encoder !== 'libx264') {
+        // Hardware decoding may not support this particular input codec.
+        warn(`[VideoProcessor] ${encoder} failed, retrying with software encoding`);
+        resolve(generateHLS(inputPath, outputDir, resolution, segmentDuration, false, value => {
+          if (value < 100) onProgress?.(value);
+        }));
+      } else if (code !== 0) {
         error(`[VideoProcessor] HLS generation failed for ${resolution.name}:`, stderr);
         reject(new Error(`HLS generation failed: ${stderr}`));
       } else {
-        if (onProgress) onProgress(100);
-        info(`[VideoProcessor] ${resolution.name} HLS playlist generated successfully`);
         resolve();
       }
     });
   });
+
+  // FFmpeg can round the target duration of a subsecond clip down to zero.
+  // HLS clients require a positive target duration to load the playlist.
+  const playlist = await fs.promises.readFile(playlistPath, 'utf8');
+  if (!playlist.includes('#EXTINF:')) throw new Error('No video segments generated');
+  if (playlist.includes('#EXT-X-TARGETDURATION:0')) {
+    const tmp = path.join(outputDir, '.' + randomUUID());
+    try {
+      await writeFile(tmp, playlist.replace('#EXT-X-TARGETDURATION:0', '#EXT-X-TARGETDURATION:1'), { flag: 'wx' });
+      await fs.promises.rename(tmp, playlistPath);
+    } finally {
+      await fs.promises.rm(tmp, { force: true });
+    }
+  }
+  onProgress?.(100);
+  info(`[VideoProcessor] ${resolution.name} HLS playlist generated successfully`);
 }
 
 /**
@@ -504,12 +502,14 @@ export async function extractThumbnail(
   videoPath: string,
   outputPath: string,
   size: number,
-  onProgress?: (progress: number) => void
+  onProgress?: (progress: number) => void,
+  atSeconds = 0
 ): Promise<void> {
   return new Promise((resolve, reject) => {
     const args = [
+      '-nostdin', '-abort_on', 'empty_output', ...videoInputOptions,
       '-i', videoPath,
-      '-ss', '00:00:01',
+      '-ss', atSeconds.toString(),
       '-vframes', '1',
       '-vf', `scale=${size}:-2`,
       '-y',
@@ -518,10 +518,11 @@ export async function extractThumbnail(
 
     info(`[VideoProcessor] Extracting ${size}px thumbnail`);
     const ffmpeg = spawn('ffmpeg', args);
+    limitRuntime(ffmpeg, 120000);
     let stderr = '';
 
     ffmpeg.stderr.on('data', (data) => {
-      stderr += data.toString();
+      stderr = (stderr + data.toString()).slice(-8192);
       if (onProgress) onProgress(50); // Simple progress indication
     });
 
@@ -543,6 +544,21 @@ export async function extractThumbnail(
   });
 }
 
+// A stale link in a derivatives directory must not redirect an encoder's writes.
+// Trust DATA_DIR itself, which may be a mounted or symlinked storage volume.
+function checkOutput(root: string, ...parts: string[]): string {
+  let output = root;
+  for (const [index, part] of parts.entries()) {
+    output = path.join(output, part);
+    const existing = fs.lstatSync(output, { throwIfNoEntry: false });
+    if (!existing) continue;
+    if (index === parts.length - 1 ? !existing.isFile() : !existing.isDirectory()) {
+      throw new Error('Invalid video output path');
+    }
+  }
+  return output;
+}
+
 /**
  * Process a video: rotate, generate HLS playlists, and extract thumbnails
  */
@@ -553,13 +569,15 @@ export async function processVideo(
   dataDir: string,
   onProgress?: (update: VideoProcessingProgress) => void
 ): Promise<void> {
-  const videoDir = path.join(dataDir, 'video', album, filename);
-  const optimizedDir = path.join(dataDir, 'optimized');
-  
-  // Create directories
-  await mkdir(videoDir, { recursive: true });
-  await mkdir(path.join(optimizedDir, 'thumbnail', album), { recursive: true });
-  await mkdir(path.join(optimizedDir, 'modal', album), { recursive: true });
+  if (!isMediaSegment(album) || !isVideoName(filename)) throw new Error('Invalid video name');
+  const poster = videoPosterFilename(filename);
+  const rotatedPath = checkOutput(dataDir, 'video', album, filename, 'original.mp4');
+  const masterPlaylistPath = checkOutput(dataDir, 'video', album, filename, 'master.m3u8');
+  const thumbnailPath = checkOutput(dataDir, 'optimized', 'thumbnail', album, poster);
+  const modalPath = checkOutput(dataDir, 'optimized', 'modal', album, poster);
+  await mkdir(path.dirname(rotatedPath), { recursive: true });
+  await mkdir(path.dirname(thumbnailPath), { recursive: true });
+  await mkdir(path.dirname(modalPath), { recursive: true });
 
   try {
     // Step 1: Get video metadata
@@ -575,7 +593,6 @@ export async function processVideo(
       });
     }
     
-    const rotatedPath = path.join(videoDir, 'original.mp4');
     await rotateVideo(inputPath, rotatedPath, metadata, (progress) => {
       if (onProgress) {
         onProgress({
@@ -585,6 +602,10 @@ export async function processVideo(
         });
       }
     });
+
+    const display = metadata.rotation ? await getVideoMetadata(rotatedPath) : metadata;
+    // Seeking one second into shorter clips silently creates no image.
+    const thumbnailTime = display.duration > 1.1 ? 1 : 0;
 
     // Step 3: Generate HLS playlists for different resolutions
     // Load resolution settings, segment duration, and hardware acceleration from config
@@ -606,7 +627,7 @@ export async function processVideo(
     // If config.json doesn't have video settings, try config.defaults.json
     if (!resolutionConfig) {
       try {
-        const defaultsPath = path.join(dataDir, '..', 'config', 'config.defaults.json');
+        const defaultsPath = new URL('../../../config/config.defaults.json', import.meta.url);
         const defaultsData = await fs.promises.readFile(defaultsPath, 'utf-8');
         const defaults = JSON.parse(defaultsData);
         resolutionConfig = defaults.environment?.optimization?.video?.resolutions;
@@ -625,13 +646,19 @@ export async function processVideo(
     
     info(`[VideoProcessor] Hardware acceleration: ${hardwareAcceleration ? 'enabled' : 'disabled'}`);
 
-    // Build resolutions array from config (only enabled resolutions)
-    const resolutions: VideoResolution[] = [];
+    if (!Number.isInteger(segmentDuration) || segmentDuration < 1 || segmentDuration > 10) {
+      throw new Error('Invalid segment duration');
+    }
+    const enabled: VideoResolution[] = [];
     for (const [name, config] of Object.entries(resolutionConfig)) {
       const resConfig = config as any;
-      // Only include enabled resolutions that are <= source resolution
-      if (resConfig.enabled && resConfig.height <= metadata.height) {
-        resolutions.push({
+      if (resConfig.enabled === true) {
+        if (!['240p', '360p', '720p', '1080p'].includes(name) || name !== `${resConfig.height}p`
+            || !/^[1-9]\d{0,5}k$/i.test(resConfig.videoBitrate)
+            || !/^[1-9]\d{0,2}k$/i.test(resConfig.audioBitrate)) {
+          throw new Error('Invalid video resolution or bitrate');
+        }
+        enabled.push({
           name,
           height: resConfig.height,
           videoBitrate: resConfig.videoBitrate,
@@ -640,15 +667,14 @@ export async function processVideo(
       }
     }
 
-    // Sort by height ascending
-    resolutions.sort((a, b) => a.height - b.height);
-
-    if (resolutions.length === 0) {
-      throw new Error('No video resolutions enabled in configuration or all resolutions exceed source video height');
-    }
+    enabled.sort((a, b) => a.height - b.height);
+    if (!enabled.length) throw new Error('No video resolutions enabled in configuration');
+    const resolutions = enabled.filter(resolution => resolution.height <= display.height);
+    // Produce one playable variant even for clips smaller than the lowest configured tier.
+    if (!resolutions.length) resolutions.push(enabled[0]);
 
     for (const resolution of resolutions) {
-      const resolutionDir = path.join(videoDir, resolution.name);
+      const resolutionDir = path.dirname(checkOutput(dataDir, 'video', album, filename, resolution.name, 'playlist.m3u8'));
       const stage = resolution.name as '240p' | '360p' | '720p' | '1080p';
       
       if (onProgress) {
@@ -672,7 +698,6 @@ export async function processVideo(
 
     // Step 3.5: Generate master playlist for adaptive streaming
     info('[VideoProcessor] Generating master HLS playlist');
-    const masterPlaylistPath = path.join(videoDir, 'master.m3u8');
     let masterContent = '#EXTM3U\n#EXT-X-VERSION:3\n\n';
     
     for (const resolution of resolutions) {
@@ -681,8 +706,8 @@ export async function processVideo(
       const audioBitrateKbps = parseInt(resolution.audioBitrate);
       const totalBandwidth = (videoBitrateKbps + audioBitrateKbps) * 1000;
       
-      // Calculate width based on 16:9 aspect ratio
-      const width = Math.round(resolution.height * (16 / 9));
+      // Match ffmpeg's scale=-2, which rounds the requested width to an even pixel.
+      const width = 2 * Math.round(resolution.height * display.width / display.height / 2);
       
       masterContent += `#EXT-X-STREAM-INF:BANDWIDTH=${totalBandwidth},RESOLUTION=${width}x${resolution.height}\n`;
       masterContent += `${resolution.name}/playlist.m3u8\n\n`;
@@ -700,7 +725,6 @@ export async function processVideo(
       });
     }
 
-    const thumbnailPath = path.join(optimizedDir, 'thumbnail', album, filename.replace(/\.[^.]+$/, '.jpg'));
     await extractThumbnail(rotatedPath, thumbnailPath, 512, (progress) => {
       if (onProgress) {
         onProgress({
@@ -709,7 +733,7 @@ export async function processVideo(
           message: 'Extracting thumbnail...'
         });
       }
-    });
+    }, thumbnailTime);
 
     // Step 5: Extract modal-sized preview
     if (onProgress) {
@@ -720,7 +744,6 @@ export async function processVideo(
       });
     }
 
-    const modalPath = path.join(optimizedDir, 'modal', album, filename.replace(/\.[^.]+$/, '.jpg'));
     await extractThumbnail(rotatedPath, modalPath, 2048, (progress) => {
       if (onProgress) {
         onProgress({
@@ -729,7 +752,7 @@ export async function processVideo(
           message: 'Extracting preview image...'
         });
       }
-    });
+    }, thumbnailTime);
 
     // Keep rotated file for thumbnail extraction
     // Don't delete rotatedPath - it's needed for thumbnail updates via the admin panel

@@ -1,511 +1,97 @@
-/**
- * Image Optimization Section Component
- * Manages image quality and optimization settings
- */
-
-import React from 'react';
+import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { API_URL } from '../../../../config';
-import { ConfigData } from '../types';
-import { trackConfigSettingsSaved } from '../../../../utils/analytics';
-import { error } from '../../../../utils/logger';
+import { OptimizationCard } from './OptimizationCard';
+import { useOptimizationSave, type OptimizationProps } from './useOptimizationSave';
 
+const imageSizes = [
+  { key: 'thumbnail', min: 128, max: 4096, fallback: { quality: 60, maxDimension: 640 } },
+  { key: 'modal', min: 512, max: 8192, fallback: { quality: 90, maxDimension: 2048 } },
+  { key: 'download', min: 1024, max: 16383, fallback: { quality: 100, maxDimension: 4096 } },
+] as const;
 
-interface ImageOptimizationSectionProps {
-  config: ConfigData | null;
-  originalConfig: ConfigData | null;
-  setConfig: (config: ConfigData) => void;
-  setOriginalConfig: (config: ConfigData) => void;
-  savingSection: string | null;
-  setSavingSection: (section: string | null) => void;
-  setMessage: (message: { type: "success" | "error"; text: string }) => void;
-}
+type Size = typeof imageSizes[number]['key'];
+type SizeDraft = { quality: number; maxDimension: string };
 
-const ImageOptimizationSection: React.FC<ImageOptimizationSectionProps> = ({
-  config,
-  originalConfig,
-  setConfig,
-  setOriginalConfig,
-  savingSection,
-  setSavingSection,
-  setMessage,
-}) => {
+export default function ImageOptimizationSection(props: OptimizationProps) {
   const { t } = useTranslation();
-
-  const updateConfig = (path: string[], value: any) => {
-    if (!config) return;
-
-    // Deep clone the config to avoid mutation issues
-    const newConfig = JSON.parse(JSON.stringify(config));
-    let current: any = newConfig;
-
-    for (let i = 0; i < path.length - 1; i++) {
-      // Ensure the path exists
-      if (!current[path[i]]) {
-        current[path[i]] = {};
-      }
-      current = current[path[i]];
-    }
-
-    current[path[path.length - 1]] = value;
-    setConfig(newConfig);
-  };
-
-  const handleSaveSection = async (sectionName: string) => {
-    if (!config) return;
-
-    setSavingSection(sectionName);
-
-    try {
-      const res = await fetch(`${API_URL}/api/config`, {
-        method: "PUT",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        credentials: "include",
-        body: JSON.stringify(config),
-      });
-
-      if (res.ok) {
-        // Track config settings save
-        trackConfigSettingsSaved(sectionName);
-        
-        setMessage({ type: "success", text: t('settings.saved', { section: sectionName }) });
-        // Update original config after successful save
-        setOriginalConfig(structuredClone(config));
-      } else {
-        const errorData = await res
-          .json()
-          .catch(() => ({ error: t('common.unknownError') }));
-        setMessage({
-          type: "error",
-          text: errorData.error || t('settings.failedToSave'),
-        });
-      }
-    } catch (err) {
-      const errorMessage =
-        err instanceof Error ? err.message : t('settings.errorSaving');
-      setMessage({ type: "error", text: errorMessage });
-      error("Failed to save config:", err);
-    } finally {
-      setSavingSection(null);
-    }
-  };
-
-  const hasUnsavedChanges = (sectionName: string): boolean => {
-    if (!config || !originalConfig) return false;
-
-    switch (sectionName) {
-      case "Thumbnail":
-        return (
-          JSON.stringify(config.environment.optimization.images.thumbnail) !==
-          JSON.stringify(originalConfig.environment.optimization.images.thumbnail)
-        );
-      case "Modal":
-        return (
-          JSON.stringify(config.environment.optimization.images.modal) !==
-          JSON.stringify(originalConfig.environment.optimization.images.modal)
-        );
-      case "Download":
-        return (
-          JSON.stringify(config.environment.optimization.images.download) !==
-          JSON.stringify(originalConfig.environment.optimization.images.download)
-        );
-      default:
-        return false;
-    }
-  };
-
+  const save = useOptimizationSave(props);
+  const [drafts, setDrafts] = useState<Partial<Record<Size, SizeDraft>>>({});
+  const [parallelJobs, setParallelJobs] = useState<string>();
+  const { config, savingSection } = props;
   if (!config) return null;
 
+  const images = config.environment.optimization?.images;
+  const concurrency = config.environment.optimization?.concurrency ?? 4;
+  const concurrencyTitle = t('imageOptimization.maxParallelJobs');
+  const busy = savingSection !== null;
+  const reset = (key: Size) => setDrafts(previous => ({ ...previous, [key]: undefined }));
+
   return (
-    <>
-        {/* Grid of optimization subsections */}
-        <div className="config-grid-inner">
-          {/* Thumbnail Settings */}
-          <div className="settings-section">
-            <div
+    <div className="config-grid-inner">
+      {imageSizes.map(({ key, min, max, fallback }) => {
+        const title = t(`imageOptimization.${key}`);
+        const saved = images?.[key] ?? fallback;
+        const draft = drafts[key] ?? { quality: saved.quality, maxDimension: String(saved.maxDimension) };
+        const update = (patch: Partial<SizeDraft>) =>
+          setDrafts(previous => ({ ...previous, [key]: { ...draft, ...patch } }));
+        const { quality, maxDimension } = draft;
+        return (
+          <OptimizationCard
+            key={key}
+            title={title}
+            changed={quality !== saved.quality || maxDimension !== String(saved.maxDimension)}
+            savingSection={savingSection}
+            onCancel={() => reset(key)}
+            onSave={async () => {
+              const size = { quality, maxDimension: Number(maxDimension) };
+              if (await save(title, { images: { [key]: size } })) reset(key);
+            }}
+          >
+            <label className="branding-label" htmlFor={`${key}-quality`}>
+              {t('imageOptimization.quality')} · {quality}%
+            </label>
+            <input
+              id={`${key}-quality`} type="range" min="1" max="100"
+              value={quality} disabled={busy}
+              onChange={event => update({ quality: event.target.valueAsNumber })}
+              className="quality-slider"
               style={{
-                display: "flex",
-                justifyContent: "space-between",
-                alignItems: "center",
-                marginBottom: "0.75rem",
+                height: '6px', borderRadius: '3px', width: '100%', cursor: 'pointer',
+                background: `linear-gradient(to right, var(--primary-color) ${quality}%, #ffffff26 ${quality}%)`,
               }}
-            >
-              <label className="settings-section-label">{t('imageOptimization.thumbnail')}</label>
-              {hasUnsavedChanges("Thumbnail") && (
-                <div style={{ display: "flex", gap: "0.5rem" }}>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setConfig(originalConfig!);
-                    }}
-                    disabled={savingSection !== null}
-                    className="btn-secondary"
-                    style={{
-                      padding: "0.4rem 0.8rem",
-                      fontSize: "0.85rem",
-                    }}
-                  >
-                    {t('common.cancel')}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleSaveSection("Thumbnail")}
-                    disabled={savingSection !== null}
-                    className="btn-primary"
-                    style={{
-                      padding: "0.4rem 0.8rem",
-                      fontSize: "0.85rem",
-                    }}
-                  >
-                    {savingSection === "Thumbnail" ? t('common.saving') : t('common.save')}
-                  </button>
-                </div>
-              )}
-            </div>
-            <div className="branding-group">
-              <label className="branding-label">
-                {t('imageOptimization.quality')}: {config.environment.optimization.images.thumbnail.quality}
-              </label>
-              <input
-                type="range"
-                value={
-                  config.environment.optimization.images.thumbnail.quality
-                }
-                onChange={(e) =>
-                  updateConfig(
-                    [
-                      "environment",
-                      "optimization",
-                      "images",
-                      "thumbnail",
-                      "quality",
-                    ],
-                    parseInt(e.target.value)
-                  )
-                }
-                className="quality-slider"
-                min="1"
-                max="100"
-                style={{
-                  width: '100%',
-                  height: '6px',
-                  borderRadius: '3px',
-                  outline: 'none',
-                  background: `linear-gradient(to right, var(--primary-color) 0%, var(--primary-color) ${config.environment.optimization.images.thumbnail.quality}%, rgba(255, 255, 255, 0.1) ${config.environment.optimization.images.thumbnail.quality}%, rgba(255, 255, 255, 0.1) 100%)`,
-                  cursor: 'pointer',
-                }}
-              />
-            </div>
-            <div className="branding-group">
-              <label className="branding-label">{t('imageOptimization.maxDimension')}</label>
-              <input
-                type="number"
-                value={
-                  config.environment.optimization.images.thumbnail
-                    .maxDimension
-                }
-                onChange={(e) =>
-                  updateConfig(
-                    [
-                      "environment",
-                      "optimization",
-                      "images",
-                      "thumbnail",
-                      "maxDimension",
-                    ],
-                    parseInt(e.target.value)
-                  )
-                }
-                className="branding-input"
-              />
-            </div>
-          </div>
-
-          {/* Modal Settings */}
-          <div className="settings-section">
-            <div
-              style={{
-                display: "flex",
-                justifyContent: "space-between",
-                alignItems: "center",
-                marginBottom: "0.75rem",
-              }}
-            >
-              <label className="settings-section-label">{t('imageOptimization.modal')}</label>
-              {hasUnsavedChanges("Modal") && (
-                <div style={{ display: "flex", gap: "0.5rem" }}>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setConfig(originalConfig!);
-                    }}
-                    disabled={savingSection !== null}
-                    className="btn-secondary"
-                    style={{
-                      padding: "0.4rem 0.8rem",
-                      fontSize: "0.85rem",
-                    }}
-                  >
-                    {t('common.cancel')}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleSaveSection("Modal")}
-                    disabled={savingSection !== null}
-                    className="btn-primary"
-                    style={{
-                      padding: "0.4rem 0.8rem",
-                      fontSize: "0.85rem",
-                    }}
-                  >
-                    {savingSection === "Modal" ? t('common.saving') : t('common.save')}
-                  </button>
-                </div>
-              )}
-            </div>
-            <div className="branding-group">
-              <label className="branding-label">
-                {t('imageOptimization.quality')}: {config.environment.optimization.images.modal.quality}
-              </label>
-              <input
-                type="range"
-                value={config.environment.optimization.images.modal.quality}
-                onChange={(e) =>
-                  updateConfig(
-                    [
-                      "environment",
-                      "optimization",
-                      "images",
-                      "modal",
-                      "quality",
-                    ],
-                    parseInt(e.target.value)
-                  )
-                }
-                className="quality-slider"
-                min="1"
-                max="100"
-                style={{
-                  width: '100%',
-                  height: '6px',
-                  borderRadius: '3px',
-                  outline: 'none',
-                  background: `linear-gradient(to right, var(--primary-color) 0%, var(--primary-color) ${config.environment.optimization.images.modal.quality}%, rgba(255, 255, 255, 0.1) ${config.environment.optimization.images.modal.quality}%, rgba(255, 255, 255, 0.1) 100%)`,
-                  cursor: 'pointer',
-                }}
-              />
-            </div>
-            <div className="branding-group">
-              <label className="branding-label">{t('imageOptimization.maxDimension')}</label>
-              <input
-                type="number"
-                value={
-                  config.environment.optimization.images.modal.maxDimension
-                }
-                onChange={(e) =>
-                  updateConfig(
-                    [
-                      "environment",
-                      "optimization",
-                      "images",
-                      "modal",
-                      "maxDimension",
-                    ],
-                    parseInt(e.target.value)
-                  )
-                }
-                className="branding-input"
-              />
-            </div>
-          </div>
-
-          {/* Download Settings */}
-          <div className="settings-section">
-            <div
-              style={{
-                display: "flex",
-                justifyContent: "space-between",
-                alignItems: "center",
-                marginBottom: "0.75rem",
-              }}
-            >
-              <label className="settings-section-label">{t('imageOptimization.download')}</label>
-              {hasUnsavedChanges("Download") && (
-                <div style={{ display: "flex", gap: "0.5rem" }}>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setConfig(originalConfig!);
-                    }}
-                    disabled={savingSection !== null}
-                    className="btn-secondary"
-                    style={{
-                      padding: "0.4rem 0.8rem",
-                      fontSize: "0.85rem",
-                    }}
-                  >
-                    {t('common.cancel')}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleSaveSection("Download")}
-                    disabled={savingSection !== null}
-                    className="btn-primary"
-                    style={{
-                      padding: "0.4rem 0.8rem",
-                      fontSize: "0.85rem",
-                    }}
-                  >
-                    {savingSection === "Download" ? t('common.saving') : t('common.save')}
-                  </button>
-                </div>
-              )}
-            </div>
-            <div className="branding-group">
-              <label className="branding-label">
-                {t('imageOptimization.quality')}: {config.environment.optimization.images.download.quality}
-              </label>
-              <input
-                type="range"
-                value={
-                  config.environment.optimization.images.download.quality
-                }
-                onChange={(e) =>
-                  updateConfig(
-                    [
-                      "environment",
-                      "optimization",
-                      "images",
-                      "download",
-                      "quality",
-                    ],
-                    parseInt(e.target.value)
-                  )
-                }
-                className="quality-slider"
-                min="1"
-                max="100"
-                style={{
-                  width: '100%',
-                  height: '6px',
-                  borderRadius: '3px',
-                  outline: 'none',
-                  background: `linear-gradient(to right, var(--primary-color) 0%, var(--primary-color) ${config.environment.optimization.images.download.quality}%, rgba(255, 255, 255, 0.1) ${config.environment.optimization.images.download.quality}%, rgba(255, 255, 255, 0.1) 100%)`,
-                  cursor: 'pointer',
-                }}
-              />
-            </div>
-            <div className="branding-group">
-              <label className="branding-label">{t('imageOptimization.maxDimension')}</label>
-              <input
-                type="number"
-                value={
-                  config.environment.optimization.images.download
-                    .maxDimension
-                }
-                onChange={(e) =>
-                  updateConfig(
-                    [
-                      "environment",
-                      "optimization",
-                      "images",
-                      "download",
-                      "maxDimension",
-                    ],
-                    parseInt(e.target.value)
-                  )
-                }
-                className="branding-input"
-              />
-            </div>
-          </div>
-
-          {/* Max Parallel Jobs */}
-          <div className="settings-section">
-            <div
-              style={{
-                display: "flex",
-                justifyContent: "space-between",
-                alignItems: "center",
-                marginBottom: "0.75rem",
-              }}
-            >
-              <label className="settings-section-label">{t('imageOptimization.maxParallelJobs')}</label>
-              {hasUnsavedChanges("Concurrency") && (
-                <div style={{ display: "flex", gap: "0.5rem" }}>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setConfig(originalConfig!);
-                    }}
-                    disabled={savingSection !== null}
-                    className="btn-secondary"
-                    style={{
-                      padding: "0.4rem 0.8rem",
-                      fontSize: "0.85rem",
-                    }}
-                  >
-                    {t('common.cancel')}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleSaveSection("Concurrency")}
-                    disabled={savingSection !== null}
-                    className="btn-primary"
-                    style={{
-                      padding: "0.4rem 0.8rem",
-                      fontSize: "0.85rem",
-                    }}
-                  >
-                    {savingSection === "Concurrency" ? t('common.saving') : t('common.save')}
-                  </button>
-                </div>
-              )}
-            </div>
-            <p
-              style={{
-                fontSize: "0.85rem",
-                color: "#888",
-                marginTop: "0",
-                marginBottom: "1rem",
-              }}
-            >
-              {t('imageOptimization.concurrencyDescription1')}
-            </p>
-            <div className="branding-group">
-              <input
-                type="number"
-                value={config.environment.optimization.concurrency}
-                onChange={(e) => {
-                  const value = e.target.value;
-                  if (value === '') {
-                    updateConfig(["environment", "optimization", "concurrency"], '' as any);
-                  } else {
-                    updateConfig(["environment", "optimization", "concurrency"], parseInt(value));
-                  }
-                }}
-                onBlur={(e) => {
-                  const value = e.target.value;
-                  if (value === '' || isNaN(parseInt(value))) {
-                    updateConfig(["environment", "optimization", "concurrency"], 8);
-                  } else {
-                    const parsed = parseInt(value);
-                    if (parsed < 1) updateConfig(["environment", "optimization", "concurrency"], 1);
-                    else if (parsed > 256) updateConfig(["environment", "optimization", "concurrency"], 256);
-                    else updateConfig(["environment", "optimization", "concurrency"], parsed);
-                  }
-                }}
-                className="branding-input"
-                min="1"
-                max="256"
-              />
-            </div>
-          </div>
-        </div>
-    </>
+            />
+            <label className="branding-label" htmlFor={`${key}-dimension`}>
+              {t('imageOptimization.maxDimension')} (px)
+            </label>
+            <input
+              id={`${key}-dimension`} type="number" min={min} max={max} required
+              value={maxDimension} disabled={busy}
+              onChange={event => update({ maxDimension: event.target.value })}
+              className="branding-input"
+            />
+          </OptimizationCard>
+        );
+      })}
+      <OptimizationCard
+        title={concurrencyTitle}
+        changed={parallelJobs !== undefined && parallelJobs !== String(concurrency)}
+        savingSection={savingSection}
+        onCancel={() => setParallelJobs(undefined)}
+        onSave={async () => {
+          if (await save(concurrencyTitle, { concurrency: Number(parallelJobs) })) setParallelJobs(undefined);
+        }}
+      >
+        <p className="branding-description" id="parallel-jobs-description">
+          {t('imageOptimization.concurrencyDescription1')}
+        </p>
+        <input
+          type="number" min="1" max="256" required
+          aria-label={concurrencyTitle} aria-describedby="parallel-jobs-description"
+          value={parallelJobs ?? concurrency} disabled={busy}
+          onChange={event => setParallelJobs(event.target.value)}
+          className="branding-input"
+        />
+      </OptimizationCard>
+    </div>
   );
-};
-
-export default ImageOptimizationSection;
+}

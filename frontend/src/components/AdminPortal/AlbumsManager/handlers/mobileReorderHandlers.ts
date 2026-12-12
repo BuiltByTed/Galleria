@@ -4,14 +4,15 @@
  */
 
 import { Album, Folder } from '../types';
+import { reorderAlbums } from '../utils/dragDropHelpers';
 
 interface MobileReorderHandlersParams {
   localAlbums: Album[];
   setLocalAlbums: React.Dispatch<React.SetStateAction<Album[]>>;
   localFolders: Folder[];
   setLocalFolders: React.Dispatch<React.SetStateAction<Folder[]>>;
-  saveAlbumOrder: (albumsToSave?: Album[], silent?: boolean) => Promise<boolean>;
-  saveFolderOrder: (foldersToSave: Folder[]) => Promise<boolean>;
+  saveAlbumOrder: (albumsToSave: Album[]) => Promise<void>;
+  saveFolderOrder: (foldersToSave: Folder[]) => Promise<void>;
 }
 
 export const createMobileReorderHandlers = ({
@@ -22,51 +23,14 @@ export const createMobileReorderHandlers = ({
   saveAlbumOrder,
   saveFolderOrder,
 }: MobileReorderHandlersParams) => {
-  /**
-   * Move an album up in its current context (folder or uncategorized)
-   */
-  const handleAlbumMoveUp = async (albumName: string) => {
-    const albumIndex = localAlbums.findIndex(a => a.name === albumName);
-    if (albumIndex <= 0) return; // Already at the top
-    
-    const album = localAlbums[albumIndex];
-    const prevAlbum = localAlbums[albumIndex - 1];
-    
-    // Only allow moving within the same folder context
-    if (album.folder_id !== prevAlbum.folder_id) return;
-    
-    // Swap positions
-    const newAlbums = [...localAlbums];
-    [newAlbums[albumIndex - 1], newAlbums[albumIndex]] = [newAlbums[albumIndex], newAlbums[albumIndex - 1]];
-    
-    setLocalAlbums(newAlbums);
-    
-    // Save immediately
-    await saveAlbumOrder(newAlbums, true);
+  const moveAlbum = async (name: string, direction: -1 | 1) => {
+    const reordered = reorderAlbums(localAlbums, name, direction);
+    if (reordered === localAlbums) return;
+    setLocalAlbums(reordered);
+    await saveAlbumOrder(reordered);
   };
-
-  /**
-   * Move an album down in its current context (folder or uncategorized)
-   */
-  const handleAlbumMoveDown = async (albumName: string) => {
-    const albumIndex = localAlbums.findIndex(a => a.name === albumName);
-    if (albumIndex < 0 || albumIndex >= localAlbums.length - 1) return; // Already at the bottom or not found
-    
-    const album = localAlbums[albumIndex];
-    const nextAlbum = localAlbums[albumIndex + 1];
-    
-    // Only allow moving within the same folder context
-    if (album.folder_id !== nextAlbum.folder_id) return;
-    
-    // Swap positions
-    const newAlbums = [...localAlbums];
-    [newAlbums[albumIndex], newAlbums[albumIndex + 1]] = [newAlbums[albumIndex + 1], newAlbums[albumIndex]];
-    
-    setLocalAlbums(newAlbums);
-    
-    // Save immediately
-    await saveAlbumOrder(newAlbums, true);
-  };
+  const handleAlbumMoveUp = (name: string) => moveAlbum(name, -1);
+  const handleAlbumMoveDown = (name: string) => moveAlbum(name, 1);
 
   /**
    * Move a folder up in the folder list

@@ -1,94 +1,37 @@
-/**
- * Simple toast notification system for analytics debugging
- */
-
-export interface Toast {
-  id: string;
-  message: string;
-  type: 'info' | 'success' | 'error';
-  duration?: number;
-}
-
-let toastContainer: HTMLDivElement | null = null;
-let toastId = 0;
-
-function getOrCreateContainer(): HTMLDivElement {
-  if (!toastContainer) {
-    toastContainer = document.createElement('div');
-    toastContainer.id = 'analytics-toast-container';
-    toastContainer.style.cssText = `
+/** Small, non-blocking notifications for actions outside the SSE queue. */
+export function showToast(message: string, type: 'info' | 'success' | 'error' = 'info', duration = 3000) {
+  let container = document.getElementById('analytics-toast-container');
+  if (!container) {
+    container = document.createElement('div');
+    container.id = 'analytics-toast-container';
+    container.style.cssText = `
       position: fixed;
-      bottom: 20px;
-      right: 20px;
+      bottom: max(1rem, env(safe-area-inset-bottom));
+      right: 1rem;
       z-index: 10000;
-      display: flex;
-      flex-direction: column;
-      gap: 10px;
+      display: grid;
+      gap: .625rem;
+      max-width: min(22rem, 100vw - 2rem);
       pointer-events: none;
     `;
-    document.body.appendChild(toastContainer);
+    document.body.appendChild(container);
   }
-  return toastContainer;
-}
 
-export function showToast(message: string, type: 'info' | 'success' | 'error' = 'info', duration = 3000) {
-  const container = getOrCreateContainer();
-  const id = `toast-${toastId++}`;
-  
   const toast = document.createElement('div');
-  toast.id = id;
+  toast.setAttribute('role', type === 'error' ? 'alert' : 'status');
   toast.style.cssText = `
-    background: ${type === 'error' ? '#ef4444' : type === 'success' ? '#22c55e' : '#3b82f6'};
+    background: ${type === 'error' ? '#a0242f' : type === 'success' ? '#176037' : '#2359aa'};
     color: white;
-    padding: 12px 16px;
-    border-radius: 8px;
-    box-shadow: 0 4px 6px rgba(0, 0, 0, 0.1);
-    font-size: 14px;
-    max-width: 300px;
-    pointer-events: auto;
-    animation: slideIn 0.3s ease-out;
-    opacity: 0.95;
+    padding: .75rem 1rem;
+    border-radius: .5rem;
+    box-shadow: 0 4px 6px #0003;
+    font: .9375rem/1.5 system-ui, sans-serif;
+    overflow-wrap: anywhere;
   `;
-  
   toast.textContent = message;
   container.appendChild(toast);
-  
-  // Auto-remove after duration
-  setTimeout(() => {
-    toast.style.animation = 'slideOut 0.3s ease-out';
-    setTimeout(() => {
-      if (toast.parentNode) {
-        toast.parentNode.removeChild(toast);
-      }
-    }, 300);
+  window.setTimeout(() => {
+    toast.remove();
+    if (!container.childElementCount) container.remove();
   }, duration);
-}
-
-// Add CSS animations
-if (typeof document !== 'undefined') {
-  const style = document.createElement('style');
-  style.textContent = `
-    @keyframes slideIn {
-      from {
-        transform: translateX(400px);
-        opacity: 0;
-      }
-      to {
-        transform: translateX(0);
-        opacity: 0.95;
-      }
-    }
-    
-    @keyframes slideOut {
-      from {
-        transform: translateX(0);
-        opacity: 0.95;
-      }
-      to {
-        transform: translateX(400px);
-        opacity: 0;
-      }
-    }
-  `;
-  document.head.appendChild(style);
 }

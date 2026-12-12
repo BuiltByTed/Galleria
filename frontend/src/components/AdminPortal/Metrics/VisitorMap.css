@@ -21,7 +21,7 @@
 }
 
 /* Override Leaflet default styles to match dark theme */
-.visitor-map .leaflet-container {
+.visitor-map.leaflet-container {
   background: #000000;
   font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Roboto', 'Oxygen',
     'Ubuntu', 'Cantarell', 'Fira Sans', 'Droid Sans', 'Helvetica Neue', sans-serif;
@@ -46,7 +46,13 @@
 }
 
 .visitor-map .leaflet-control-attribution {
-  display: none !important;
+  background: #161719eb;
+  color: #e5e7eb;
+  font-size: 0.75rem;
+}
+
+.visitor-map .leaflet-control-attribution a {
+  color: #a5d7ff;
 }
 
 /* Popup Styles */
@@ -113,7 +119,7 @@
 /* Legend */
 .visitor-map-legend {
   position: absolute;
-  bottom: 10px;
+  bottom: 2.25rem;
   right: 10px;
   background: linear-gradient(135deg, rgba(45, 45, 45, 0.95) 0%, rgba(38, 38, 38, 0.95) 100%);
   border: 1px solid #535353;
@@ -233,7 +239,7 @@
   }
 
   .visitor-map-legend {
-    bottom: 20px;
+    bottom: 2.5rem;
     right: 5px;
     padding: 0.5rem 0.75rem;
     font-size: 0.75rem;

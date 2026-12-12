@@ -6,7 +6,11 @@
  */
 export function originsEqual(a: string, b: string): boolean {
   try {
-    return new URL(a).origin === new URL(b).origin;
+    const left = new URL(a);
+    const right = new URL(b);
+    return [left, right].every(url =>
+      (url.protocol === 'https:' || url.protocol === 'http:') && !url.username && !url.password
+    ) && left.origin === right.origin;
   } catch {
     return false;
   }

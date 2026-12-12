@@ -1,83 +1,26 @@
-/**
- * Session ownership helpers for auth wipe / content-path checks.
- * Credential logins store session.userId (DB numeric id).
- * Passport (Google OAuth) stores session.passport.user as
- * { id: googleProfileId, email, name, picture } — never the DB id alone.
- */
+import type { SessionRecord } from '../auth/session-invalidation.js';
 
-/**
- * True if a store session blob belongs to the given user id/email.
- * Used when deleting a user to destroy their open sessions.
- */
+/** Match both current credential/Google sessions and legacy serialized IDs. */
 export function sessionBelongsToUser(
-  session: any,
+  session: SessionRecord | null | undefined,
   userId: number,
-  email: string
+  email?: string | null
 ): boolean {
-  if (!session || !Number.isFinite(userId)) {
-    return false;
-  }
+  if (!session || !Number.isSafeInteger(userId) || userId < 1) return false;
+  const matchesId = (value: unknown) => value === userId || value === String(userId);
+  const matchesEmail = (value: unknown) =>
+    !!email && typeof value === 'string' && value.toLowerCase() === email.toLowerCase();
 
-  const normalizedEmail = typeof email === 'string' ? email.toLowerCase() : '';
-
-  // Credential sessions
-  if (session.userId != null && Number(session.userId) === userId) {
+  if (matchesId(session.userId) || matchesId(session.user?.id) || matchesEmail(session.user?.email)) {
     return true;
   }
 
-  if (session.user) {
-    if (session.user.id != null && Number(session.user.id) === userId) {
-      return true;
-    }
-    if (
-      normalizedEmail &&
-      typeof session.user.email === 'string' &&
-      session.user.email.toLowerCase() === normalizedEmail
-    ) {
-      return true;
-    }
-  }
+  const profile = session.passport?.user;
+  if (profile == null) return false;
+  if (typeof profile !== 'object') return matchesId(profile) || matchesEmail(profile);
 
-  // Passport sessions
-  const passportUser = session.passport?.user;
-  if (passportUser == null) {
-    return false;
-  }
-
-  // Object form (current Passport serializeUser stores full user object)
-  if (typeof passportUser === 'object') {
-    if (
-      normalizedEmail &&
-      typeof passportUser.email === 'string' &&
-      passportUser.email.toLowerCase() === normalizedEmail
-    ) {
-      return true;
-    }
-    // Numeric id only if it is the DB id (credential-style), not a Google profile string
-    if (typeof passportUser.id === 'number' && passportUser.id === userId) {
-      return true;
-    }
-    if (
-      typeof passportUser.id === 'string' &&
-      /^\d+$/.test(passportUser.id) &&
-      Number(passportUser.id) === userId
-    ) {
-      return true;
-    }
-    return false;
-  }
-
-  // Legacy: bare id serialized as passport.user
-  if (typeof passportUser === 'number' && passportUser === userId) {
-    return true;
-  }
-  if (
-    typeof passportUser === 'string' &&
-    /^\d+$/.test(passportUser) &&
-    Number(passportUser) === userId
-  ) {
-    return true;
-  }
-
-  return false;
+  // Google profile IDs can be numeric strings. Prefer the explicit local
+  // account ID when available, retaining email matching for older profiles.
+  if (profile.accountId != null) return matchesId(profile.accountId);
+  return matchesEmail(profile.email) || matchesId(profile.id);
 }

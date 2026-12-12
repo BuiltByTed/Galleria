@@ -3,6 +3,8 @@
  */
 
 .license-page {
+  color: #fff;
+  overflow-wrap: anywhere;
   padding: 2rem 1rem 0 1rem;
   margin-top: 1rem;
   margin-bottom: 0;
@@ -106,6 +108,7 @@
 }
 
 /* Photo Grid Light Theme */
+[data-photo-grid-theme="light"] .license-page,
 [data-photo-grid-theme="light"] .license-container h1 {
   color: #1e1e1e;
 }

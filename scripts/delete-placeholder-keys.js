@@ -7,7 +7,8 @@
  * since they're now hardcoded in the UI components
  */
 
-import { readFileSync, writeFileSync, readdirSync } from "fs";
+import { getNestedValue, deleteNestedKey, readLocale, writeJson } from "./translation-utils.js";
+import { readdirSync } from "fs";
 import { join, dirname } from "path";
 import { fileURLToPath } from "url";
 
@@ -41,40 +42,11 @@ const KEYS_TO_DELETE = [
 ];
 
 /**
- * Get value from nested object using dot notation path
- */
-function getNestedValue(obj, path) {
-  return path.split(".").reduce((current, key) => current?.[key], obj);
-}
-
-/**
- * Delete key from nested object using dot notation path
- */
-function deleteNestedKey(obj, path) {
-  const keys = path.split(".");
-  const lastKey = keys.pop();
-  
-  let current = obj;
-  for (const key of keys) {
-    if (!(key in current)) return false;
-    current = current[key];
-  }
-  
-  if (lastKey in current) {
-    delete current[lastKey];
-    return true;
-  }
-  
-  return false;
-}
-
-/**
  * Process a single locale file
  */
 function processLocaleFile(filePath, langCode) {
   try {
-    const content = readFileSync(filePath, "utf8");
-    const data = JSON.parse(content);
+    const data = readLocale(filePath);
     
     let deleted = 0;
     
@@ -94,7 +66,7 @@ function processLocaleFile(filePath, langCode) {
     }
     
     if (deleted > 0) {
-      writeFileSync(filePath, JSON.stringify(data, null, 2) + "\n", "utf8");
+      writeJson(filePath, data);
       return { deleted, error: null };
     }
     
@@ -121,6 +93,7 @@ function processDirectory(dirName, dirPath) {
     const result = processLocaleFile(filePath, langCode);
     
     if (result.error) {
+      process.exitCode = 1;
       console.log(`  ❌ ${langCode}.json - Error: ${result.error}`);
       results.push({ langCode, deleted: 0, error: result.error });
       continue;

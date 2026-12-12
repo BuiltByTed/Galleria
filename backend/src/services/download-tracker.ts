@@ -6,34 +6,31 @@
 import { Request, Response, NextFunction } from 'express';
 import { sendNotificationToUser } from '../push-notifications.js';
 import { translateNotification } from '../i18n-backend.js';
-import { getAllUsers } from '../database-users.js';
-import { error, info } from '../utils/logger.js';
-import path from 'path';
+import { getActiveAdminIds } from '../database-users.js';
+import { error } from '../utils/logger.js';
 
 /**
  * Middleware to track downloads and send notifications
  * Place before express.static to intercept download requests
  */
 export function downloadTrackingMiddleware(req: Request, res: Response, next: NextFunction): void {
-  // Only track /optimized/download/ requests
-  if (!req.path.startsWith('/download/')) {
+  const match = /^\/download\/([^/]+)\/([^/]+)$/.exec(req.path);
+  if (req.method !== 'GET' || !match) return next();
+
+  let album: string;
+  let filename: string;
+  try {
+    album = decodeURIComponent(match[1]);
+    filename = decodeURIComponent(match[2]);
+  } catch {
     return next();
   }
 
-  // Extract album and filename from path: /download/AlbumName/photo.jpg
-  const pathParts = req.path.split('/').filter(p => p);
-  if (pathParts.length < 3) {
-    return next();
-  }
-
-  const [, album, filename] = pathParts;
-
-  // Send notification asynchronously (don't block download)
-  // Decode both album and filename to handle special characters and spaces
-  notifyDownload(decodeURIComponent(album), decodeURIComponent(filename)).catch(err => {
-    error('[DownloadTracker] Failed to send notification:', err);
+  // Only notify once a complete file has finished sending. A missing file,
+  // cache revalidation, partial range, or aborted response is not a download.
+  res.once('finish', () => {
+    if (res.statusCode === 200) void notifyDownload(album, filename);
   });
-
   next();
 }
 
@@ -42,9 +39,9 @@ export function downloadTrackingMiddleware(req: Request, res: Response, next: Ne
  */
 async function notifyDownload(album: string, filename: string): Promise<void> {
   try {
-    const admins = getAllUsers().filter(u => u.role === 'admin');
+    const admins = getActiveAdminIds();
 
-    for (const admin of admins) {
+    for (const adminId of admins) {
       const title = await translateNotification('notifications.backend.photoDownloadedTitle', {
         albumName: album,
         filename
@@ -54,7 +51,7 @@ async function notifyDownload(album: string, filename: string): Promise<void> {
         filename
       });
 
-      await sendNotificationToUser(admin.id, {
+      await sendNotificationToUser(adminId, {
         title,
         body,
         tag: 'photo-downloaded',
@@ -66,8 +63,6 @@ async function notifyDownload(album: string, filename: string): Promise<void> {
         }
       }, 'photoDownloaded');
     }
-
-    info(`[DownloadTracker] Download tracked: ${album}/${filename}`);
   } catch (err) {
     error('[DownloadTracker] Failed to send download notification:', err);
   }

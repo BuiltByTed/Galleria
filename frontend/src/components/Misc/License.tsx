@@ -6,60 +6,56 @@
 import { useState, useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
 import { API_URL } from '../../config';
-import { getLicenseById, getDefaultLicense } from '../../utils/licenses';
+import { getLicenseById } from '../../utils/licenses';
 import './License.css';
-import { error as logError } from '../../utils/logger';
 
 function License() {
   const { t } = useTranslation();
-  const [siteName, setSiteName] = useState<string>('');
-  const [currentYear, setCurrentYear] = useState<number>(new Date().getFullYear());
-  const [photoLicense, setPhotoLicense] = useState<string>('cc-by');
+  const [branding, setBranding] = useState<{ siteName: string; photoLicense: string }>();
   const [loading, setLoading] = useState(true);
+  const [retry, setRetry] = useState(0);
 
   useEffect(() => {
-    // Scroll to top when page loads
-    window.scrollTo(0, 0);
-
-    const fetchData = async () => {
+    const controller = new AbortController();
+    const load = async () => {
       try {
-        // Fetch branding to get site name and license
-        const brandingResponse = await fetch(`${API_URL}/api/branding`);
-        if (brandingResponse.ok) {
-          const brandingData = await brandingResponse.json();
-          const name = brandingData.siteName || '';
-          setSiteName(name);
-          setPhotoLicense(brandingData.photoLicense || 'cc-by');
-          
-          // Update document title
-          document.title = `${t('license.title')} - ${name}`;
+        const response = await fetch(`${API_URL}/api/branding`, { signal: controller.signal, cache: 'no-store' });
+        if (!response.ok) return;
+        const data = await response.json();
+        if (!controller.signal.aborted && typeof data?.siteName === 'string' && data.siteName.trim()) {
+          setBranding(data);
         }
-
-        // Fetch current year
-        const yearResponse = await fetch(`${API_URL}/api/current-year`);
-        if (yearResponse.ok) {
-          const yearData = await yearResponse.json();
-          setCurrentYear(yearData.year);
-        }
-      } catch (err) {
-        logError('Failed to fetch license data:', err);
+      } catch {
+        // Never publish the default license when branding cannot be retrieved.
       } finally {
-        setLoading(false);
+        if (!controller.signal.aborted) setLoading(false);
       }
     };
+    void load();
+    return () => controller.abort();
+  }, [retry]);
 
-    fetchData();
-
-    // Trigger footer to show
-    window.dispatchEvent(new Event('show-footer'));
-
-    // Cleanup: reset title when component unmounts
-    return () => {
-      document.title = siteName || t('license.photographyPortfolio');
-    };
-  }, [siteName, t]);
-
-  const license = getLicenseById(photoLicense) || getDefaultLicense();
+  const license = branding && getLicenseById(branding.photoLicense);
+  if (loading || !license || !branding) {
+    return (
+      <div className="license-page">
+        <div className="license-container">
+          <h1>{t('license.title')}</h1>
+          {loading ? <p role="status">{t('common.loading')}</p> : (
+            <>
+              <p role="alert">{t('license.unavailable', 'The license is currently unavailable.')}</p>
+              <button type="button" className="retry-button" onClick={() => {
+                setLoading(true);
+                setRetry(retry + 1);
+              }}>{t('common.retry')}</button>
+            </>
+          )}
+        </div>
+      </div>
+    );
+  }
+  const { siteName } = branding;
+  const currentYear = new Date().getFullYear();
 
   // Get translated license description
   const getLicenseDescription = (licenseId: string): string => {
@@ -92,16 +88,6 @@ function License() {
     };
     return fullTextMap[licenseId] || license.fullText;
   };
-
-  if (loading) {
-    return (
-      <div className="license-page">
-        <div className="license-container">
-          <p>{t('common.loading')}</p>
-        </div>
-      </div>
-    );
-  }
 
   return (
     <div className="license-page">

@@ -5,7 +5,8 @@
  * Replaces them with the correct English values from en.json
  */
 
-import { readFileSync, writeFileSync, existsSync, readdirSync } from "fs";
+import { getNestedValue, setNestedValue, readLocale, writeJson } from "./translation-utils.js";
+import { existsSync, readdirSync } from "fs";
 import { join, dirname } from "path";
 import { fileURLToPath } from "url";
 
@@ -22,31 +23,6 @@ const TRANSLATION_DIRS = [
     path: join(__dirname, "../backend/src/i18n/locales"),
   },
 ];
-
-/**
- * Get value from nested object using dot notation path
- */
-function getNestedValue(obj, path) {
-  return path.split(".").reduce((current, key) => current?.[key], obj);
-}
-
-/**
- * Set value in nested object using dot notation path
- */
-function setNestedValue(obj, path, value) {
-  const keys = path.split(".");
-  let current = obj;
-
-  for (let i = 0; i < keys.length - 1; i++) {
-    const key = keys[i];
-    if (!(key in current) || typeof current[key] !== "object") {
-      current[key] = {};
-    }
-    current = current[key];
-  }
-
-  current[keys[keys.length - 1]] = value;
-}
 
 /**
  * Recursively find all [EN] placeholders
@@ -75,15 +51,16 @@ function processDirectory(dirName, dirPath) {
   const enFilePath = join(dirPath, "en.json");
   if (!existsSync(enFilePath)) {
     console.log(`  ❌ en.json not found`);
+    process.exitCode = 1;
     return [];
   }
 
   let enData;
   try {
-    const enContent = readFileSync(enFilePath, "utf8");
-    enData = JSON.parse(enContent);
+    enData = readLocale(enFilePath);
   } catch (err) {
     console.log(`  ❌ Error reading en.json: ${err.message}`);
+    process.exitCode = 1;
     return [];
   }
 
@@ -95,8 +72,7 @@ function processDirectory(dirName, dirPath) {
     const filePath = join(dirPath, file);
 
     try {
-      const content = readFileSync(filePath, "utf8");
-      const data = JSON.parse(content);
+      const data = readLocale(filePath);
 
       const placeholders = findEnPlaceholders(data);
       let fixed = 0;
@@ -112,7 +88,7 @@ function processDirectory(dirName, dirPath) {
       }
 
       if (fixed > 0) {
-        writeFileSync(filePath, JSON.stringify(data, null, 2) + "\n", "utf8");
+        writeJson(filePath, data);
         console.log(`  ✓ ${langCode}.json - Fixed ${fixed} placeholder(s)`);
         results.push({ langCode, fixed });
       } else {
@@ -121,6 +97,7 @@ function processDirectory(dirName, dirPath) {
       }
     } catch (err) {
       console.log(`  ❌ ${langCode}.json - Error: ${err.message}`);
+      process.exitCode = 1;
       results.push({ langCode, fixed: 0, error: err.message });
     }
   }

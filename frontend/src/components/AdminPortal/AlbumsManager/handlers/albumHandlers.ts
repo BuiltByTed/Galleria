@@ -14,8 +14,7 @@ import {
   trackAlbumHomepageToggle,
   trackAlbumMovedToFolder 
 } from '../../../../utils/analytics';
-import { sanitizeName, isValidAlbumName } from '../utils/albumHelpers';
-import { error } from '../../../../utils/logger';
+import { isValidAlbumName } from '../utils/albumHelpers';
 
 
 interface AlbumHandlersProps {
@@ -27,12 +26,6 @@ interface AlbumHandlersProps {
   selectAlbum: (albumName: string) => void;
   setMessage: (message: { type: 'success' | 'error'; text: string }) => void;
   loadAlbums: () => Promise<void>;
-  saveAlbumOrder: (albumsToSave?: Album[], silent?: boolean) => Promise<boolean>;
-  setShowRenameModal: (show: boolean) => void;
-  setRenamingAlbum: (album: string | null) => void;
-  setNewAlbumName: (name: string) => void;
-  renamingAlbum: string | null;
-  newAlbumName: string;
   showConfirmation: (config: ConfirmModalConfig) => void;
   closePhotosPanel?: () => void; // Optional handler to trigger closing animation
   t: TFunction;
@@ -54,25 +47,12 @@ export const createAlbumHandlers = (props: AlbumHandlersProps) => {
     selectAlbum,
     setMessage,
     loadAlbums,
-    saveAlbumOrder,
-    setShowRenameModal,
-    setRenamingAlbum,
-    setNewAlbumName,
-    renamingAlbum,
-    newAlbumName,
     showConfirmation,
     closePhotosPanel,
     t,
   } = props;
 
   const handleDeleteAlbum = async (albumName: string): Promise<void> => {
-    // Save any unsaved changes before deleting (silently, no success message)
-    const saveSuccess = await saveAlbumOrder(localAlbums, true);
-    if (!saveSuccess) {
-      setMessage({ type: 'error', text: t('albumsManager.failedToSaveChangesBeforeDeletingAlbum') });
-      return;
-    }
-
     showConfirmation({
       message: t('albumsManager.deleteAlbumConfirm', { albumName }),
       confirmText: t('albumsManager.deleteAlbum'),
@@ -99,93 +79,16 @@ export const createAlbumHandlers = (props: AlbumHandlersProps) => {
               }
             }
             await loadAlbums();
-            window.dispatchEvent(new Event('albums-updated'));
+            window.dispatchEvent(new CustomEvent('albums-updated', { detail: { skipReload: true } }));
           } else {
             const error = await res.json();
             setMessage({ type: 'error', text: error.error || t('albumsManager.failedToDeleteAlbum') });
           }
-        } catch (err) {
+        } catch {
           setMessage({ type: 'error', text: t('albumsManager.networkErrorOccurred') });
         }
       },
     });
-  };
-
-  const handleTogglePublished = async (
-    albumName: string,
-    currentPublished: boolean,
-    event?: React.MouseEvent
-  ): Promise<void> => {
-    if (event) {
-      event.stopPropagation();
-    }
-
-    const newPublishedState = !currentPublished;
-
-    try {
-      const res = await fetchWithRateLimitCheck(
-        `${API_URL}/api/albums/${encodeURIComponent(albumName)}/publish`,
-        {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
-          credentials: 'include',
-          body: JSON.stringify({ published: newPublishedState }),
-        }
-      );
-
-      if (res.ok) {
-        trackAlbumPublishToggle(albumName, newPublishedState);
-        setMessage({
-          type: 'success',
-          text: `Album "${albumName}" ${newPublishedState ? 'published' : 'unpublished'}`,
-        });
-        await loadAlbums();
-        window.dispatchEvent(new Event('albums-updated'));
-      } else {
-        const error = await res.json();
-        setMessage({ type: 'error', text: error.error || t('albumsManager.failedToUpdateAlbum') });
-      }
-    } catch (err) {
-      setMessage({ type: 'error', text: 'Network error occurred' });
-    }
-  };
-
-  const handleToggleHomepage = async (
-    albumName: string,
-    currentShowOnHomepage: boolean,
-    event?: React.MouseEvent
-  ): Promise<void> => {
-    if (event) {
-      event.stopPropagation();
-    }
-
-    const newShowOnHomepageState = !currentShowOnHomepage;
-
-    try {
-      const res = await fetchWithRateLimitCheck(
-        `${API_URL}/api/albums/${encodeURIComponent(albumName)}/show-on-homepage`,
-        {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
-          credentials: 'include',
-          body: JSON.stringify({ showOnHomepage: newShowOnHomepageState }),
-        }
-      );
-
-      if (res.ok) {
-        trackAlbumHomepageToggle(albumName, newShowOnHomepageState);
-        setMessage({
-          type: 'success',
-          text: `Album "${albumName}" ${newShowOnHomepageState ? 'added to' : 'removed from'} homepage`,
-        });
-        await loadAlbums();
-      } else {
-        const error = await res.json();
-        setMessage({ type: 'error', text: error.error || t('albumsManager.failedToUpdateAlbum') });
-      }
-    } catch (err) {
-      setMessage({ type: 'error', text: 'Network error occurred' });
-    }
   };
 
   const handleUpdateVisibility = async (
@@ -243,93 +146,27 @@ export const createAlbumHandlers = (props: AlbumHandlersProps) => {
         text: t('albumsManager.visibilityUpdated', { albumName }),
       });
       await loadAlbums();
-      window.dispatchEvent(new Event('albums-updated'));
+      window.dispatchEvent(new CustomEvent('albums-updated', { detail: { skipReload: true } }));
       return true;
-    } catch (err) {
+    } catch {
       setMessage({ type: 'error', text: t('albumsManager.networkErrorOccurred') });
       return false;
     }
   };
 
-  const handleOpenRenameModal = (albumName: string): void => {
-    setRenamingAlbum(albumName);
-    setNewAlbumName(albumName);
-    setShowRenameModal(true);
-  };
-
-  const handleRenameAlbum = async (): Promise<void> => {
-    if (!renamingAlbum) return;
-
-    const sanitized = sanitizeName(newAlbumName);
-
-    if (!isValidAlbumName(sanitized)) {
-      setMessage({
-        type: 'error',
-        text: 'Album name can only contain letters, numbers, spaces, hyphens, and underscores',
-      });
-      return;
-    }
-
-    if (sanitized === renamingAlbum) {
-      setShowRenameModal(false);
-      return;
-    }
-
-    if (localAlbums.some(a => a.name === sanitized)) {
-      setMessage({ type: 'error', text: t('albumsManager.albumAlreadyExists', { albumName: sanitized }) });
-      return;
-    }
-
-    try {
-      const res = await fetchWithRateLimitCheck(
-        `${API_URL}/api/albums/${encodeURIComponent(renamingAlbum)}/rename`,
-        {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          credentials: 'include',
-          body: JSON.stringify({ newName: sanitized }),
-        }
-      );
-
-      if (!res.ok) {
-        const error = await res.json();
-        throw new Error(error.error || 'Failed to rename album');
-      }
-
-      trackAlbumRenamed(renamingAlbum, sanitized);
-      setMessage({ type: 'success', text: t('albumsManager.albumRenamed', { albumName: sanitized }) });
-      setShowRenameModal(false);
-      setRenamingAlbum(null);
-      setNewAlbumName('');
-
-      // If the renamed album was selected, update the selection
-      if (selectedAlbum === renamingAlbum) {
-        selectAlbum(sanitized);
-      }
-
-      await loadAlbums();
-
-      // Dispatch global event to update navigation dropdown
-      window.dispatchEvent(new Event('albums-updated'));
-    } catch (err) {
-      error('Failed to rename album:', err);
-      setMessage({ type: 'error', text: t('albumsManager.errorRenamingAlbum') });
-    }
-  };
-
   // Inline rename handler for PhotosPanel title editing
   const handleInlineRenameAlbum = async (oldName: string, newName: string): Promise<void> => {
-    const sanitized = sanitizeName(newName);
+    const sanitized = newName.trim();
 
     if (!isValidAlbumName(sanitized)) {
-      throw new Error('Album name can only contain letters, numbers, spaces, hyphens, and underscores');
+      throw new Error(t('albumsManager.albumNameInvalid'));
     }
 
     if (sanitized === oldName) {
       return; // No change
     }
 
-    if (localAlbums.some(a => a.name === sanitized)) {
+    if (localAlbums.some(a => a.name !== oldName && a.name.toLowerCase() === sanitized.toLowerCase())) {
       throw new Error(t('albumsManager.albumAlreadyExists', { albumName: sanitized }));
     }
 
@@ -356,7 +193,7 @@ export const createAlbumHandlers = (props: AlbumHandlersProps) => {
           errorMessage = t('albumsManager.invalidAlbumName');
           break;
         case 'NAME_REQUIRED':
-          errorMessage = t('albumsManager.albumNameRequired');
+          errorMessage = t('albumsManager.albumNamePlaceholder');
           break;
         case 'NAME_UNCHANGED':
           errorMessage = t('albumsManager.nameUnchanged');
@@ -389,7 +226,7 @@ export const createAlbumHandlers = (props: AlbumHandlersProps) => {
     }
 
     await loadAlbums();
-    window.dispatchEvent(new Event('albums-updated'));
+    window.dispatchEvent(new CustomEvent('albums-updated', { detail: { skipReload: true } }));
   };
 
   const handleMoveAlbumToFolder = async (
@@ -397,54 +234,46 @@ export const createAlbumHandlers = (props: AlbumHandlersProps) => {
     folderId: number | null
   ): Promise<void> => {
     const currentAlbum = localAlbums.find(a => a.name === albumName);
-    if (!currentAlbum) return;
+    if (!currentAlbum || (currentAlbum.folder_id ?? null) === folderId) return;
+    const destination = localFolders.find(folder => folder.id === folderId);
+    if (folderId !== null && !destination) return;
+    const folderName = destination?.name ?? null;
 
-    const targetFolder = folderId ? localFolders.find(f => f.id === folderId) : null;
-    const targetPublishedStatus = targetFolder 
-      ? targetFolder.published 
-      : (currentAlbum?.published ?? true);
-
-    const updatedAlbums = localAlbums.map(album =>
-      album.name === albumName
-        ? { ...album, folder_id: folderId, published: targetPublishedStatus }
-        : album
-    );
-
-    setLocalAlbums(updatedAlbums);
-
-    try {
-      const res = await fetchWithRateLimitCheck(
-        `${API_URL}/api/albums/${encodeURIComponent(albumName)}/move`,
-        {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          credentials: 'include',
-          body: JSON.stringify({ folderId, published: targetPublishedStatus }),
-        }
-      );
-
-      if (!res.ok) {
-        throw new Error('Failed to move album');
+    const move = async () => {
+      try {
+        const response = await fetchWithRateLimitCheck(
+          `${API_URL}/api/albums/${encodeURIComponent(albumName)}/move`,
+          {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ folderName, expectedPublished: destination?.published }),
+          }
+        );
+        if (!response.ok) throw new Error();
+        trackAlbumMovedToFolder(albumName, folderName, folderId);
+        setMessage({ type: 'success', text: t('albumsManager.albumMovedTo', { location: folderName || t('albumsManager.uncategorized') }) });
+      } catch {
+        setMessage({ type: 'error', text: t('albumsManager.failedToMoveAlbum') });
+      } finally {
+        await loadAlbums();
+        window.dispatchEvent(new CustomEvent('albums-updated', { detail: { skipReload: true } }));
       }
+    };
 
-      const folderName = targetFolder?.name || null;
-      trackAlbumMovedToFolder(albumName, folderName, folderId);
-      setMessage({ type: 'success', text: t('albumsManager.albumMovedTo', { location: folderName || t('albumsManager.uncategorized') }) });
-      await loadAlbums();
-    } catch (err) {
-      setMessage({ type: 'error', text: t('albumsManager.failedToMoveAlbum') });
-      // Revert on error
-      setLocalAlbums(localAlbums);
+    if (destination?.published && !currentAlbum.published) {
+      showConfirmation({
+        message: `${albumName} → ${folderName}\n\n${t('albumsManager.albumsInPublishedFolders')}. ${t('albumsManager.publishedAlbumsVisible')}.`,
+        confirmText: t('albumsManager.publish'),
+        onConfirm: move,
+      });
+    } else {
+      await move();
     }
   };
 
   return {
     handleDeleteAlbum,
-    handleTogglePublished,
-    handleToggleHomepage,
     handleUpdateVisibility,
-    handleOpenRenameModal,
-    handleRenameAlbum,
     handleInlineRenameAlbum,
     handleMoveAlbumToFolder,
   };

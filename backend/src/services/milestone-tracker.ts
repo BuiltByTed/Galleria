@@ -6,7 +6,7 @@
 
 import { sendNotificationToUser } from '../push-notifications.js';
 import { translateNotification } from '../i18n-backend.js';
-import { getAllUsers } from '../database-users.js';
+import { getActiveAdminIds } from '../database-users.js';
 import { getAllAlbumViewCounts, updateAlbumMilestone } from '../database.js';
 import { error, info } from '../utils/logger.js';
 
@@ -38,9 +38,9 @@ export async function checkMilestones(): Promise<void> {
           info(`[MilestoneTracker] 🎉 ${albumName} reached ${milestone} views!`);
 
           // Send notification to all admins
-          const admins = getAllUsers().filter(u => u.role === 'admin');
+          const admins = getActiveAdminIds();
 
-          for (const admin of admins) {
+          for (const adminId of admins) {
             const title = await translateNotification('notifications.backend.albumViewMilestoneTitle', {
               albumName,
               milestone: milestone.toLocaleString()
@@ -50,7 +50,7 @@ export async function checkMilestones(): Promise<void> {
               milestone: milestone.toLocaleString()
             });
 
-            await sendNotificationToUser(admin.id, {
+            await sendNotificationToUser(adminId, {
               title,
               body,
               tag: `milestone-${albumName}-${milestone}`,

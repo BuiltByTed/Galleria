@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import App from "./App";
 
@@ -22,11 +22,14 @@ vi.mock("./config", () => ({
 }));
 
 vi.mock("./contexts/AuthContext", () => ({
-  AuthProvider: ({ children }: { children: ReactNode }) => children,
   useAuth: () => ({ isAuthenticated: false }),
 }));
 
-vi.mock("./contexts/SSEToasterContext", () => ({
+vi.mock("./contexts/AuthProvider", () => ({
+  AuthProvider: ({ children }: { children: ReactNode }) => children,
+}));
+
+vi.mock("./contexts/SSEToasterProvider", () => ({
   SSEToasterProvider: ({ children }: { children: ReactNode }) => children,
 }));
 
@@ -35,6 +38,8 @@ vi.mock("./components/ContentGrid", () => ({
     <div data-testid="content-grid">{album}</div>
   ),
 }));
+
+vi.mock("./components/AdminPortal", () => ({ default: () => <div>Admin</div> }));
 
 vi.mock("./components/Header", () => ({
   default: ({
@@ -160,6 +165,61 @@ describe("bootstrap endpoint failures", () => {
   afterEach(() => {
     cleanup();
     vi.unstubAllGlobals();
+  });
+
+  it("decodes literal percent signs only once without changing query or hash", async () => {
+    mockBootstrapFailure("branding");
+    window.history.replaceState({}, "", "/album/100%25%20Fun/?photo=a%25#title");
+    render(<App />);
+    expect((await screen.findByTestId("content-grid")).textContent).toBe("100% Fun");
+    expect(location.search).toBe("?photo=a%25");
+    expect(location.hash).toBe("#title");
+  });
+
+  it("excludes unpublished albums from initial navigation, including hidden folders", async () => {
+    mockBootstrapFailure("branding");
+    vi.stubGlobal("__INITIAL_DATA__", {
+      albums: {
+        albums: [
+          { name: "Public", published: 1 },
+          { name: "Private", published: 0 },
+          { name: "In hidden folder", folder_id: 1, published: 1 },
+        ],
+        folders: [{ id: 1, name: "Drafts", published: 0 }],
+      },
+    });
+    render(<App />);
+    expect(screen.getByTestId("album-count").textContent).toBe("1");
+    await expectRegularRoute();
+  });
+
+  it("removes custom gallery CSS on admin navigation and restores it on return", async () => {
+    mockBootstrapFailure("albums");
+    vi.stubGlobal("__RUNTIME_BRANDING__", { siteName: "Studio", customCSS: "body { color: red }" });
+    render(<App />);
+    await expectRegularRoute();
+    expect(document.getElementById("custom-css")?.textContent).toBe("body { color: red }");
+    window.history.pushState({}, "", "/admin");
+    fireEvent.popState(window);
+    await screen.findByText("Admin");
+    expect(document.getElementById("custom-css")).toBeNull();
+    window.history.pushState({}, "", "/");
+    fireEvent.popState(window);
+    await expectRegularRoute();
+    expect(document.getElementById("custom-css")?.textContent).toBe("body { color: red }");
+  });
+
+  it("recovers from rate limiting when navigating back home", async () => {
+    mockBootstrapFailure("branding");
+    render(<App />);
+    await expectRegularRoute();
+    await waitFor(() => expect(window.handleRateLimit).toBeTypeOf("function"));
+    act(() => window.handleRateLimit?.());
+    await screen.findByText("seo.rateLimitDescription");
+    expect(location.pathname).toBe("/429");
+    window.history.pushState({}, "", "/");
+    fireEvent.popState(window);
+    await expectRegularRoute();
   });
 
   it("keeps the regular route available when albums fail", async () => {

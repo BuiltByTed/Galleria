@@ -118,7 +118,7 @@ export function createUser(data: {
 }): User {
   const db = getDatabase();
   
-  const authMethods = data.auth_methods || ['google'];
+  const authMethods = data.auth_methods ?? (data.password ? ['credentials'] : ['google']);
   const passwordHash = data.password ? bcrypt.hashSync(data.password, BCRYPT_ROUNDS) : null;
   const role = data.role || 'viewer'; // Default to viewer role
   
@@ -181,6 +181,9 @@ export function updateUser(userId: number, data: {
   }
   
   if (updates.length === 0) return false;
+  if (data.email !== undefined || data.is_active === false) {
+    updates.push('password_reset_token = NULL', 'password_reset_expires_at = NULL');
+  }
   
   updates.push('updated_at = CURRENT_TIMESTAMP');
   values.push(userId);
@@ -194,28 +197,43 @@ export function updateUser(userId: number, data: {
   return result.changes > 0;
 }
 
+// Store only a digest of a reset secret. Accept unexpired legacy tokens
+// during upgrades, but never accept a stored digest as the secret itself.
+function resetTokenValues(token: string) {
+  return {
+    digest: 'sha256:' + crypto.createHash('sha256').update(token).digest('hex'),
+    legacy: /^[a-f0-9]{64}$/.test(token) ? token : null,
+  };
+}
+
 /**
- * Update user password
+ * Revoke previously issued reset links on every password change. On a
+ * reset, consume the exact unexpired token in the password update itself.
  */
-export function updatePassword(userId: number, newPassword: string): boolean {
+export function updatePassword(userId: number, newPassword: string, resetToken?: string): boolean {
   const db = getDatabase();
   const passwordHash = bcrypt.hashSync(newPassword, BCRYPT_ROUNDS);
-  
-  const stmt = db.prepare(`
-    UPDATE users 
-    SET password_hash = ?, updated_at = CURRENT_TIMESTAMP
-    WHERE id = ?
-  `);
-  
-  const result = stmt.run(passwordHash, userId);
-  return result.changes > 0;
+  const update = `
+    UPDATE users
+    SET password_hash = @passwordHash, updated_at = CURRENT_TIMESTAMP,
+        password_reset_token = NULL, password_reset_expires_at = NULL
+    WHERE id = @userId AND is_active = 1 AND status = 'active'
+  `;
+  if (resetToken === undefined) {
+    return db.prepare(update).run({ userId, passwordHash }).changes === 1;
+  }
+
+  return db.prepare(update + `
+    AND password_reset_token IN (@digest, @legacy)
+    AND julianday(password_reset_expires_at) > julianday('now')
+  `).run({ userId, passwordHash, ...resetTokenValues(resetToken) }).changes === 1;
 }
 
 /**
  * Verify user password
  */
 export function verifyPassword(user: User, password: string): boolean {
-  if (!user.password_hash) return false;
+  if (!user.password_hash || typeof password !== 'string') return false;
   return bcrypt.compareSync(password, user.password_hash);
 }
 
@@ -238,7 +256,7 @@ export function linkGoogleAccount(userId: number, googleId: string, name?: strin
     UPDATE users 
     SET google_id = ?, auth_methods = ?, name = COALESCE(?, name), 
         picture = COALESCE(?, picture), updated_at = CURRENT_TIMESTAMP
-    WHERE id = ?
+    WHERE id = ? AND is_active = 1 AND status = 'active' AND google_id IS NULL
   `);
   
   const result = stmt.run(googleId, JSON.stringify(authMethods), name, picture, userId);
@@ -256,7 +274,8 @@ export function enableMFA(userId: number, totpSecret: string, backupCodes: strin
   
   const stmt = db.prepare(`
     UPDATE users 
-    SET mfa_enabled = 1, totp_secret = ?, backup_codes = ?, 
+    SET mfa_enabled = 1, totp_secret = ?, backup_codes = ?,
+        password_reset_token = NULL, password_reset_expires_at = NULL,
         updated_at = CURRENT_TIMESTAMP
     WHERE id = ?
   `);
@@ -274,6 +293,7 @@ export function disableMFA(userId: number): boolean {
   const stmt = db.prepare(`
     UPDATE users 
     SET mfa_enabled = 0, totp_secret = NULL, backup_codes = NULL,
+        password_reset_token = NULL, password_reset_expires_at = NULL,
         updated_at = CURRENT_TIMESTAMP
     WHERE id = ?
   `);
@@ -286,7 +306,7 @@ export function disableMFA(userId: number): boolean {
  * Verify backup code and remove it if valid
  */
 export function verifyBackupCode(user: User, code: string): boolean {
-  if (!user.backup_codes || user.backup_codes.length === 0) {
+  if (typeof code !== 'string' || !user.backup_codes || user.backup_codes.length === 0) {
     return false;
   }
   
@@ -301,18 +321,15 @@ export function verifyBackupCode(user: User, code: string): boolean {
   
   if (matchIndex === -1) return false;
   
-  // Remove used backup code
-  const db = getDatabase();
+  // Require the exact set we checked. A stale login request cannot reuse a
+  // consumed code or restore codes removed by another request.
   const remainingCodes = user.backup_codes.filter((_, i) => i !== matchIndex);
-  
-  const stmt = db.prepare(`
-    UPDATE users 
+  const stmt = getDatabase().prepare(`
+    UPDATE users
     SET backup_codes = ?, updated_at = CURRENT_TIMESTAMP
-    WHERE id = ?
+    WHERE id = ? AND is_active = 1 AND mfa_enabled = 1 AND backup_codes = ?
   `);
-  
-  stmt.run(JSON.stringify(remainingCodes), user.id);
-  return true;
+  return stmt.run(JSON.stringify(remainingCodes), user.id, JSON.stringify(user.backup_codes)).changes === 1;
 }
 
 /**
@@ -323,7 +340,8 @@ export function addPasskey(userId: number, passkey: Omit<Passkey, 'created_at'>)
   const user = getUserById(userId);
   if (!user) return false;
   
-  const passkeys = user.passkeys || [];
+  const passkeys = [...(user.passkeys || [])];
+  if (passkeys.some(pk => pk.id === passkey.id)) return false;
   passkeys.push({
     ...passkey,
     created_at: new Date().toISOString(),
@@ -338,11 +356,19 @@ export function addPasskey(userId: number, passkey: Omit<Passkey, 'created_at'>)
   const stmt = db.prepare(`
     UPDATE users 
     SET passkeys = ?, auth_methods = ?, updated_at = CURRENT_TIMESTAMP
-    WHERE id = ?
+    WHERE id = ? AND is_active = 1 AND status = 'active'
+      AND passkeys IS ?
+      AND NOT EXISTS (
+        SELECT 1 FROM users u, json_each(u.passkeys) pk
+        WHERE json_extract(pk.value, '$.credentialID') = ?
+      )
   `);
-  
-  const result = stmt.run(JSON.stringify(passkeys), JSON.stringify(authMethods), userId);
-  return result.changes > 0;
+
+  const result = stmt.run(
+    JSON.stringify(passkeys), JSON.stringify(authMethods), userId,
+    user.passkeys ? JSON.stringify(user.passkeys) : null, passkey.credentialID
+  );
+  return result.changes === 1;
 }
 
 /**
@@ -354,6 +380,7 @@ export function removePasskey(userId: number, passkeyId: string): boolean {
   if (!user || !user.passkeys) return false;
   
   const passkeys = user.passkeys.filter(pk => pk.id !== passkeyId);
+  if (passkeys.length === user.passkeys.length) return false;
   
   // If no more passkeys, remove 'passkey' from auth methods
   const authMethods = passkeys.length === 0
@@ -363,16 +390,13 @@ export function removePasskey(userId: number, passkeyId: string): boolean {
   const stmt = db.prepare(`
     UPDATE users 
     SET passkeys = ?, auth_methods = ?, updated_at = CURRENT_TIMESTAMP
-    WHERE id = ?
+    WHERE id = ? AND passkeys = ?
   `);
-  
-  const result = stmt.run(
+
+  return stmt.run(
     passkeys.length > 0 ? JSON.stringify(passkeys) : null,
-    JSON.stringify(authMethods),
-    userId
-  );
-  
-  return result.changes > 0;
+    JSON.stringify(authMethods), userId, JSON.stringify(user.passkeys)
+  ).changes === 1;
 }
 
 /**
@@ -383,18 +407,17 @@ export function updatePasskeyCounter(userId: number, passkeyId: string, newCount
   const user = getUserById(userId);
   if (!user || !user.passkeys) return false;
   
-  const passkeys = user.passkeys.map(pk => 
-    pk.id === passkeyId ? { ...pk, counter: newCounter } : pk
-  );
-  
-  const stmt = db.prepare(`
-    UPDATE users 
-    SET passkeys = ?, updated_at = CURRENT_TIMESTAMP
-    WHERE id = ?
-  `);
-  
-  const result = stmt.run(JSON.stringify(passkeys), userId);
-  return result.changes > 0;
+  const key = user.passkeys.find(pk => pk.id === passkeyId);
+  if (!key || !Number.isSafeInteger(newCounter) || newCounter < 0) return false;
+  // Some authenticators always report zero. Otherwise the counter must
+  // advance, including when a second request finishes verification later.
+  if ((newCounter !== 0 || key.counter !== 0) && newCounter <= key.counter) return false;
+  const before = JSON.stringify(user.passkeys);
+  key.counter = newCounter;
+  return db.prepare(`
+    UPDATE users SET passkeys = ?, updated_at = CURRENT_TIMESTAMP
+    WHERE id = ? AND passkeys = ? AND is_active = 1 AND status = 'active'
+  `).run(JSON.stringify(user.passkeys), userId, before).changes === 1;
 }
 
 /**
@@ -448,6 +471,7 @@ export function recordMFAAttempt(userId: number, ipAddress: string, success: boo
   `);
   
   stmt.run(userId, ipAddress, success ? 1 : 0);
+  db.prepare(`DELETE FROM mfa_attempts WHERE created_at <= datetime('now', '-1 day')`).run();
 }
 
 /**
@@ -456,16 +480,27 @@ export function recordMFAAttempt(userId: number, ipAddress: string, success: boo
 export function getRecentMFAAttempts(userId: number, minutes: number = 15): number {
   const db = getDatabase();
   
+  if (!Number.isSafeInteger(minutes) || minutes < 1 || minutes > 1440) {
+    throw new RangeError('Invalid MFA attempt window');
+  }
   const stmt = db.prepare(`
     SELECT COUNT(*) as count
     FROM mfa_attempts
     WHERE user_id = ? 
       AND success = 0
-      AND created_at > datetime('now', '-${minutes} minutes')
+      AND created_at > datetime('now', ?)
   `);
   
-  const result = stmt.get(userId) as { count: number };
+  const result = stmt.get(userId, `-${minutes} minutes`) as { count: number };
   return result.count;
+}
+
+// Notification jobs only need recipient IDs. Avoid loading the credentials,
+// MFA secrets and passkeys of every account for each incoming download.
+export function getActiveAdminIds(): number[] {
+  return getDatabase().prepare(`
+    SELECT id FROM users WHERE is_active = 1 AND status = 'active' AND role = 'admin'
+  `).pluck().all();
 }
 
 /**
@@ -490,9 +525,10 @@ export function getAllUsers(): User[] {
 export function cleanupExpiredSessions(): number {
   const db = getDatabase();
   
+  // better-sqlite3-session-store creates this table when the server starts.
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sessions'").get()) return 0;
   const stmt = db.prepare(`
-    DELETE FROM auth_sessions
-    WHERE expires_at < datetime('now')
+    DELETE FROM sessions WHERE julianday(expire) <= julianday('now')
   `);
   
   const result = stmt.run();
@@ -546,7 +582,10 @@ export function createInvitedUser(data: {
  */
 export function getUserByInviteToken(token: string): User | null {
   const db = getDatabase();
-  const stmt = db.prepare('SELECT * FROM users WHERE invite_token = ?');
+  const stmt = db.prepare(`
+    SELECT * FROM users WHERE invite_token = ? AND is_active = 1 AND status = 'invited'
+      AND julianday(invite_expires_at) IS NOT NULL
+  `);
   const row = stmt.get(token);
   return parseUser(row);
 }
@@ -559,6 +598,7 @@ export function completeInvitation(
   data: {
     name: string;
     password: string;
+    token: string;
   }
 ): boolean {
   const db = getDatabase();
@@ -571,11 +611,11 @@ export function completeInvitation(
         invite_token = NULL, invite_expires_at = NULL,
         auth_methods = '["credentials"]', email_verified = 1,
         updated_at = CURRENT_TIMESTAMP
-    WHERE id = ?
+    WHERE id = ? AND status = 'invited' AND is_active = 1 AND invite_token = ?
+      AND julianday(invite_expires_at) > julianday('now')
   `);
-  
-  const result = stmt.run(data.name, passwordHash, userId);
-  return result.changes > 0;
+
+  return stmt.run(data.name, passwordHash, userId, data.token).changes === 1;
 }
 
 /**
@@ -608,11 +648,10 @@ export function setPasswordResetToken(
     UPDATE users 
     SET password_reset_token = ?, password_reset_expires_at = ?,
         updated_at = CURRENT_TIMESTAMP
-    WHERE id = ?
+    WHERE id = ? AND is_active = 1 AND status = 'active' AND password_hash IS NOT NULL
   `);
-  
-  const result = stmt.run(token, expiresAt, userId);
-  return result.changes > 0;
+
+  return stmt.run(resetTokenValues(token).digest, expiresAt, userId).changes === 1;
 }
 
 /**
@@ -620,9 +659,13 @@ export function setPasswordResetToken(
  */
 export function getUserByPasswordResetToken(token: string): User | null {
   const db = getDatabase();
-  const stmt = db.prepare('SELECT * FROM users WHERE password_reset_token = ?');
-  const row = stmt.get(token);
-  return parseUser(row);
+  if (typeof token !== 'string' || !token) return null;
+  const stmt = db.prepare(`
+    SELECT * FROM users WHERE password_reset_token IN (@digest, @legacy)
+      AND is_active = 1 AND status = 'active' AND password_hash IS NOT NULL
+      AND julianday(password_reset_expires_at) IS NOT NULL
+  `);
+  return parseUser(stmt.get(resetTokenValues(token)));
 }
 
 /**
@@ -656,7 +699,7 @@ export function resendInvitation(
     UPDATE users 
     SET invite_token = ?, invite_expires_at = ?, status = 'invited',
         updated_at = CURRENT_TIMESTAMP
-    WHERE id = ?
+    WHERE id = ? AND status IN ('invited', 'invite_expired') AND is_active = 1
   `);
   
   const result = stmt.run(newToken, newExpiresAt, userId);

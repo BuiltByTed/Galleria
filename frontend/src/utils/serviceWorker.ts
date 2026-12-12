@@ -1,106 +1,66 @@
-/**
- * Service Worker registration utility
- * Registers and manages the service worker for caching
- */
+import { info, error as logError } from './logger';
 
-import { info, error as logError } from '../utils/logger';
+const scriptUrl = '/sw.js';
+const legacyCacheName = /^photo-site-v\d+$/;
 
-export function registerServiceWorker() {
-  // Disable service worker on localhost (development)
-  if (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1') {
-    info('[SW] Service worker disabled on localhost - unregistering existing worker');
-    
-    // Actively unregister any existing service worker
-    if ('serviceWorker' in navigator) {
-      navigator.serviceWorker.getRegistrations().then((registrations) => {
-        for (const registration of registrations) {
-          registration.unregister();
-          info('[SW] Unregistered service worker:', registration.scope);
-        }
-      });
-      
-      // Clear all caches
-      if ('caches' in window) {
-        caches.keys().then((cacheNames) => {
-          cacheNames.forEach((cacheName) => {
-            caches.delete(cacheName);
-            info('[SW] Deleted cache:', cacheName);
-          });
-        });
-      }
-    }
-    
-    return;
+async function unregisterOwnedWorker() {
+  const registration = await navigator.serviceWorker.getRegistration('/');
+  const worker = registration?.active || registration?.installing || registration?.waiting;
+  if (registration && worker?.scriptURL === new URL(scriptUrl, location.origin).href) {
+    await registration.unregister();
   }
-  
-  // Only register in production (when served over HTTPS)
-  if ("serviceWorker" in navigator) {
-    window.addEventListener("load", () => {
-      const swUrl = "/sw.js";
-
-      navigator.serviceWorker
-        .register(swUrl)
-        .then((registration) => {
-          info("✓ Service Worker registered:", registration.scope);
-
-          // Force an immediate update check
-          registration.update();
-
-          // Check for updates periodically
-          setInterval(() => {
-            registration.update();
-          }, 60 * 60 * 1000); // Check every hour
-
-          // Listen for updates
-          registration.addEventListener("updatefound", () => {
-            const newWorker = registration.installing;
-            if (newWorker) {
-              newWorker.addEventListener("statechange", () => {
-                if (
-                  newWorker.state === "installed" &&
-                  navigator.serviceWorker.controller
-                ) {
-                  // New service worker available
-                  info("📦 New version available! Will reload on next navigation.");
-
-                  // Set global flag to trigger reload on next navigation
-                  window.__pendingServiceWorkerUpdate = true;
-                  
-                  // Store in sessionStorage as backup (survives if window object is cleared)
-                  sessionStorage.setItem('pendingServiceWorkerUpdate', 'true');
-                }
-              });
-            }
-          });
-        })
-        .catch((error) => {
-          logError("Service Worker registration failed:", error);
-        });
-
-      // Listen for messages from the service worker
-      navigator.serviceWorker.addEventListener("message", (event) => {
-        if (event.data && event.data.type === "CACHE_CLEARED") {
-          info("✓ Cache cleared by service worker");
-        }
-      });
-    });
+  if ('caches' in window) {
+    const names = await caches.keys();
+    await Promise.all(names.filter(name => legacyCacheName.test(name)).map(name => caches.delete(name)));
   }
 }
 
 export function unregisterServiceWorker() {
-  if ("serviceWorker" in navigator) {
-    navigator.serviceWorker.ready
-      .then((registration) => {
-        registration.unregister();
-      })
-      .catch((error) => {
-        logError("Service Worker unregistration failed:", error);
-      });
+  if ('serviceWorker' in navigator) {
+    unregisterOwnedWorker().catch(err => logError('[SW] Failed to unregister service worker', err));
   }
 }
 
+export function registerServiceWorker() {
+  if (!('serviceWorker' in navigator)) return;
+  if (import.meta.env.DEV) {
+    unregisterServiceWorker();
+    return;
+  }
+
+  const register = async () => {
+    try {
+      const registration = await navigator.serviceWorker.register(scriptUrl, { updateViaCache: 'none' });
+      info('[SW] Service worker registered', registration.scope);
+      const watchUpdate = () => {
+        const worker = registration.installing;
+        if (!worker || !navigator.serviceWorker.controller) return;
+        worker.addEventListener('statechange', () => {
+          if (worker.state !== 'installed') return;
+          window.__pendingServiceWorkerUpdate = true;
+          try {
+            sessionStorage.setItem('pendingServiceWorkerUpdate', 'true');
+          } catch {
+            // Session storage may be disabled. The in-memory flag is sufficient.
+          }
+        });
+      };
+      registration.addEventListener('updatefound', watchUpdate);
+      watchUpdate();
+      window.setInterval(() => {
+        registration.update().catch(err => logError('[SW] Update check failed', err));
+      }, 60 * 60 * 1000);
+    } catch (err) {
+      logError('[SW] Service worker registration failed', err);
+    }
+  };
+
+  if (document.readyState === 'complete') void register();
+  else window.addEventListener('load', register, { once: true });
+}
+
 export function clearServiceWorkerCache() {
-  if ("serviceWorker" in navigator && navigator.serviceWorker.controller) {
-    navigator.serviceWorker.controller.postMessage({ type: "CLEAR_CACHE" });
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.controller?.postMessage({ type: 'CLEAR_CACHE' });
   }
 }

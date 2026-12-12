@@ -7,6 +7,8 @@
 import fs from "fs";
 import path from "path";
 import {
+  assertMediaPaths,
+  hasPosterCollision,
   isVideoFilename,
   videoPosterFilename,
 } from "./media-disk-cleanup.js";
@@ -14,6 +16,8 @@ import { rollbackRenamedPaths, type RenamedPath } from "./rename-rollback.js";
 import { error } from "./logger.js";
 
 const OPTIMIZED_SUBDIRS = ["thumbnail", "modal", "download"] as const;
+
+export class MediaPosterConflictError extends Error {}
 
 export interface MoveMediaDiskOptions {
   photosDir: string;
@@ -77,6 +81,12 @@ export function moveMediaDiskAssets(
   const sourceOriginal = path.join(photosDir, fromAlbum, filename);
   const destOriginal = path.join(photosDir, toAlbum, filename);
 
+  assertMediaPaths({ ...options, album: fromAlbum });
+  assertMediaPaths({ ...options, album: toAlbum });
+  if (hasPosterCollision(path.dirname(sourceOriginal), filename) ||
+      hasPosterCollision(path.dirname(destOriginal), filename)) {
+    throw new MediaPosterConflictError("Media would share a video poster with another file");
+  }
   if (!fs.existsSync(sourceOriginal)) {
     throw new Error(`Source media not found: ${fromAlbum}/${filename}`);
   }
@@ -117,7 +127,6 @@ export function moveMediaDiskAssets(
             `Destination HLS already exists: ${toAlbum}/${filename}`
           );
         }
-        ensureDir(path.dirname(toHls));
         renameTracked(fromHls, toHls, movedPaths);
         result.hlsMoved = true;
       }

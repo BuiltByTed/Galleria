@@ -17,6 +17,26 @@ function touch(filePath: string, contents = "x"): void {
   writeFileSync(filePath, contents);
 }
 
+test("moves that would overwrite another media item's poster leave both originals in place", () => {
+  const root = mkdtempSync(path.join(tmpdir(), "galleria-move-poster-"));
+  try {
+    const photosDir = path.join(root, "photos");
+    const optimizedDir = path.join(root, "optimized");
+    const fromAlbum = "A";
+    const toAlbum = "B";
+    const filename = "Cliff.mp4";
+    touch(path.join(photosDir, fromAlbum, filename), "video");
+    touch(path.join(photosDir, toAlbum, "Cliff.jpg"), "photo");
+    assert.throws(() => moveMediaDiskAssets({
+      photosDir, optimizedDir, fromAlbum, toAlbum, filename,
+    }), /poster/);
+    assert.equal(readFileSync(path.join(photosDir, fromAlbum, filename), "utf8"), "video");
+    assert.equal(readFileSync(path.join(photosDir, toAlbum, "Cliff.jpg"), "utf8"), "photo");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("moveMediaDiskAssets moves photo original and same-name optimized", () => {
   const root = mkdtempSync(path.join(tmpdir(), "galleria-move-media-photo-"));
   try {

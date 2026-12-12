@@ -3,7 +3,6 @@
  * Displays a map showing visitor locations from analytics data
  */
 
-import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { MapContainer, TileLayer, CircleMarker, Popup } from 'react-leaflet';
 import 'leaflet/dist/leaflet.css';
@@ -21,17 +20,6 @@ interface VisitorMapProps {
 
 export default function VisitorMap({ locations, loading }: VisitorMapProps) {
   const { t } = useTranslation();
-  const [maxVisits, setMaxVisits] = useState(0);
-
-  useEffect(() => {
-    if (locations.length > 0) {
-      const max = Math.max(...locations.map(loc => loc.visit_count));
-      setMaxVisits(max);
-    }
-  }, [locations]);
-
-  // Functions moved to utils/mapHelpers.ts
-
   if (loading) {
     return <SkeletonMap />;
   }
@@ -44,31 +32,31 @@ export default function VisitorMap({ locations, loading }: VisitorMapProps) {
     );
   }
 
-  // Center the map on the United States
-  const defaultCenter: [number, number] = [39.8, -98.6]; // Center of the United States
-  const defaultZoom = 3;
+  const maxVisits = locations.reduce((max, loc) => Math.max(max, loc.visit_count), 0);
+  const color = getComputedStyle(document.documentElement).getPropertyValue('--secondary-color').trim() || '#3b82f6';
+  const bounds = locations.map(({ latitude, longitude }): [number, number] => [latitude, longitude]);
 
   return (
     <div className="visitor-map-wrapper">
       <MapContainer
-        center={defaultCenter}
-        zoom={defaultZoom}
+        bounds={bounds}
+        boundsOptions={{ padding: [30, 30], maxZoom: 8 }}
         scrollWheelZoom={false}
         className="visitor-map"
-        style={{ height: '400px', width: '100%' }}
       >
         <TileLayer
           attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors &copy; <a href="https://carto.com/attributions">CARTO</a>'
           url="https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png"
           subdomains="abcd"
           maxZoom={20}
+          referrerPolicy="no-referrer"
         />
         {locations.map((location, index) => (
           <CircleMarker
             key={index}
             center={[location.latitude, location.longitude]}
             radius={getMarkerRadius(location.visit_count, maxVisits)}
-            fillColor={getComputedStyle(document.documentElement).getPropertyValue('--secondary-color').trim() || '#3b82f6'}
+            fillColor={color}
             color="#ffffff"
             weight={2}
             opacity={getMarkerOpacity(location.visit_count, maxVisits)}

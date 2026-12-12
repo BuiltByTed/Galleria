@@ -13,11 +13,24 @@ import {
   trackPhotoRetryAI 
 } from '../../../../utils/analytics';
 import { ConfirmModalConfig, Photo } from '../types';
+import type { WatchJob } from './optimizationStreamHandlers';
 
+/** Retry a stored original without publishing a second copy of the file. */
+export async function retryPhotoOptimization(album: string, filename: string): Promise<string> {
+  const res = await fetchWithRateLimitCheck(`${API_URL}/api/image-optimization/retry-photo`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ album, filename }),
+  });
+  if (!res.ok) throw new Error();
+  const { jobId } = await res.json();
+  if (!jobId || typeof jobId !== 'string') throw new Error();
+  trackPhotoRetryOptimization(album, `${album}/${filename}`);
+  return jobId;
+}
 
 interface PhotoHandlersProps {
-  selectedAlbum: string | null;
-  loadPhotos: (albumName: string) => Promise<void>;
+  watchJob: WatchJob;
   shufflePhotos: () => void;
   setMessage: (message: { type: 'success' | 'error'; text: string }) => void;
   showConfirmation: (config: ConfirmModalConfig) => void;
@@ -32,99 +45,56 @@ interface PhotoHandlersProps {
 }
 
 export const createPhotoHandlers = (props: PhotoHandlersProps) => {
-  const { /* selectedAlbum, */ loadPhotos, shufflePhotos, setMessage, showConfirmation, setAlbumPhotos, setOriginalPhotoOrder, setDeletingPhotoId, shuffleIntervalRef, speedupTimeoutsRef, setIsShuffling, loadAlbums, t } = props;
+  const { watchJob, shufflePhotos, setMessage, showConfirmation, setAlbumPhotos, setOriginalPhotoOrder, setDeletingPhotoId, shuffleIntervalRef, speedupTimeoutsRef, setIsShuffling, loadAlbums, t } = props;
   
-  // Retry optimization for a photo
+  const updatePhoto = (id: string, changes: Partial<Photo>) => {
+    const apply = (photos: Photo[]) => photos.map(p => p.id === id ? { ...p, ...changes } : p);
+    setAlbumPhotos(apply);
+    setOriginalPhotoOrder(apply);
+  };
+
   const handleRetryOptimization = async (album: string, filename: string): Promise<void> => {
+    const id = `${album}/${filename}`;
+    const fail = () => {
+      const text = t('albumsManager.failedToRetryOptimization');
+      setMessage({ type: 'error', text });
+      updatePhoto(id, { optimizationError: text });
+    };
     try {
       setMessage({ type: 'success', text: t('albumsManager.retryingOptimization', { filename }) });
-      
-      // Clear the error state immediately
-      setAlbumPhotos((prev: Photo[]) =>
-        prev.map((photo: Photo) =>
-          photo.id === `${album}/${filename}`
-            ? { ...photo, optimizationError: undefined }
-            : photo
-        )
-      );
-      
-      // Call the optimization endpoint for this specific photo
-      const res = await fetchWithRateLimitCheck(
-        `${API_URL}/api/image-optimization/retry-photo`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ album, filename }),
-          credentials: 'include',
+      updatePhoto(id, { optimizationError: undefined });
+      const jobId = await retryPhotoOptimization(album, filename);
+      watchJob(jobId, job => {
+        if (job.state === 'error') fail();
+        if (job.state === 'complete') {
+          setMessage({ type: 'success', text: t('albumsManager.optimizationRestarted', { filename }) });
+          void loadAlbums?.();
         }
-      );
-      
-      if (!res.ok) {
-        throw new Error('Failed to retry optimization');
-      }
-      
-      trackPhotoRetryOptimization(album, `${album}/${filename}`);
-      setMessage({ type: 'success', text: t('albumsManager.optimizationRestarted', { filename }) });
-      
-      // Reload photos to get the updated version
-      await loadPhotos(album);
-    } catch (err) {
-      setMessage({ type: 'error', text: t('albumsManager.failedToRetryOptimization') });
-      // Restore error state
-      setAlbumPhotos((prev: Photo[]) =>
-        prev.map((photo: Photo) =>
-          photo.id === `${album}/${filename}`
-            ? { ...photo, optimizationError: 'Optimization failed' }
-            : photo
-        )
-      );
+      }, fail);
+    } catch {
+      fail();
     }
   };
-  
-  // Retry AI title generation for a photo
+
   const handleRetryAI = async (album: string, filename: string): Promise<void> => {
+    const id = `${album}/${filename}`;
     try {
       setMessage({ type: 'success', text: t('albumsManager.retryingAIGeneration', { filename }) });
-      
-      // Clear the error state immediately
-      setAlbumPhotos((prev: Photo[]) =>
-        prev.map((photo: Photo) =>
-          photo.id === `${album}/${filename}`
-            ? { ...photo, aiError: undefined }
-            : photo
-        )
-      );
-      
-      // Call the AI title generation endpoint for this specific photo
-      const res = await fetchWithRateLimitCheck(
-        `${API_URL}/api/ai-titles/retry-photo`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ album, filename }),
-          credentials: 'include',
-        }
-      );
-      
-      if (!res.ok) {
-        throw new Error('Failed to retry AI title generation');
-      }
-      
-      trackPhotoRetryAI(album, `${album}/${filename}`);
+      updatePhoto(id, { aiError: undefined });
+      const res = await fetchWithRateLimitCheck(`${API_URL}/api/ai-titles/retry-photo`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ album, filename }),
+      });
+      if (!res.ok) throw new Error();
+      const { title } = await res.json();
+      if (!title || typeof title !== 'string') throw new Error();
+      trackPhotoRetryAI(album, id);
+      updatePhoto(id, { title });
       setMessage({ type: 'success', text: t('albumsManager.aiGenerationRestarted', { filename }) });
-      
-      // Reload photos to get the updated version
-      await loadPhotos(album);
-    } catch (err) {
+    } catch {
       setMessage({ type: 'error', text: t('albumsManager.failedToRetryAIGeneration') });
-      // Restore error state
-      setAlbumPhotos((prev: Photo[]) =>
-        prev.map((photo: Photo) =>
-          photo.id === `${album}/${filename}`
-            ? { ...photo, aiError: 'AI generation failed' }
-            : photo
-        )
-      );
+      updatePhoto(id, { aiError: t('albumsManager.aiGenerationFailed') });
     }
   };
 
@@ -137,7 +107,7 @@ export const createPhotoHandlers = (props: PhotoHandlersProps) => {
   ): Promise<void> => {
     const isVideo = mediaType === 'video';
     showConfirmation({
-      message: '', // Not used when photo is provided
+      message: isVideo ? t('albumsManager.deleteVideoQuestion') : t('albumsManager.deletePhotoConfirm'),
       confirmText: isVideo ? t('albumsManager.deleteVideo') : t('albumsManager.deletePhoto'),
       isDanger: true,
       photo: thumbnail ? {
@@ -173,12 +143,13 @@ export const createPhotoHandlers = (props: PhotoHandlersProps) => {
             
             // Clear deleting state immediately - this triggers FLIP animation
             setDeletingPhotoId(null);
+            await loadAlbums?.();
           } else {
             const error = await res.json();
             setMessage({ type: 'error', text: error.error || t('albumsManager.failedToDeletePhoto') });
             setDeletingPhotoId(null); // Clear deleting state on error
           }
-        } catch (err) {
+        } catch {
           setMessage({ type: 'error', text: t('albumsManager.networkErrorOccurred') });
           setDeletingPhotoId(null); // Clear deleting state on error
         }
@@ -194,7 +165,8 @@ export const createPhotoHandlers = (props: PhotoHandlersProps) => {
     sourceAlbum: string,
     filename: string,
     destinationAlbum: string,
-    photoTitle: string = ''
+    photoTitle: string,
+    expectedPublished?: boolean
   ): Promise<boolean> => {
     const photoId = `${sourceAlbum}/${filename}`;
     try {
@@ -203,7 +175,7 @@ export const createPhotoHandlers = (props: PhotoHandlersProps) => {
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ destinationAlbum }),
+          body: JSON.stringify({ destinationAlbum, expectedPublished }),
           credentials: 'include',
         }
       );
@@ -239,20 +211,14 @@ export const createPhotoHandlers = (props: PhotoHandlersProps) => {
 
   // Shuffle handlers
   const handleShuffleClick = (): void => {
-    // Hide any visible overlays when shuffle happens
-    const photoElements = document.querySelectorAll('.admin-photo-item');
-    photoElements.forEach((el) => {
-      el.classList.remove('show-overlay');
-    });
-    
     shufflePhotos(); // Full shuffle on single click
   };
 
   const handleShuffleStart = (): void => {
     // Don't start if already shuffling
-    if (shuffleIntervalRef.current) return;
+    if (shuffleIntervalRef.current || speedupTimeoutsRef.current.length) return;
     
-    // Add 500ms delay before starting continuous shuffle
+    // Wait for a long press before starting continuous shuffle
     // This makes it easier to distinguish between a click and a hold
     const delayTimeout = setTimeout(() => {
       setIsShuffling(true);
@@ -269,8 +235,6 @@ export const createPhotoHandlers = (props: PhotoHandlersProps) => {
       
       photoElements.forEach((el) => {
         el.classList.add('shuffling-active');
-        // Hide any visible overlays when shuffle starts
-        el.classList.remove('show-overlay');
       });
       
       // Get album size for calculations
@@ -344,7 +308,7 @@ export const createPhotoHandlers = (props: PhotoHandlersProps) => {
           
           return newOrder;
         });
-      }, interval);
+      }, Math.max(40, interval));
     };
     
     startShuffling(currentInterval);
@@ -363,7 +327,7 @@ export const createPhotoHandlers = (props: PhotoHandlersProps) => {
       }, i * 500);
       speedupTimeoutsRef.current.push(timeout);
     }
-    }, 150); // 100ms delay before starting continuous shuffle
+    }, 350);
     
     // Store the delay timeout so it can be cancelled if button is released early
     speedupTimeoutsRef.current.push(delayTimeout);
@@ -404,19 +368,6 @@ export const createPhotoHandlers = (props: PhotoHandlersProps) => {
     }, 200);
   };
 
-  const handleShuffleMouseDown = (e: React.MouseEvent<HTMLButtonElement>): void => {
-    e.preventDefault();
-    handleShuffleStart();
-  };
-
-  const handleShuffleMouseUp = (): void => {
-    handleShuffleEnd();
-  };
-
-  const handleShuffleMouseLeave = (): void => {
-    handleShuffleEnd();
-  };
-
   return {
     handleDeletePhoto,
     handleMovePhoto,
@@ -425,9 +376,6 @@ export const createPhotoHandlers = (props: PhotoHandlersProps) => {
     handleShuffleClick,
     handleShuffleStart,
     handleShuffleEnd,
-    handleShuffleMouseDown,
-    handleShuffleMouseUp,
-    handleShuffleMouseLeave,
   };
 };
 

@@ -8,31 +8,39 @@ import { Router, Request, Response } from "express";
 import fs from "fs";
 import path from "path";
 import exifr from "exifr";
-import { 
-  getAlbumState, 
-  getPublishedAlbums, 
-  getAllAlbums, 
-  saveAlbum, 
-  getAlbumMetadata,
-  getAlbumsFromMetadata,
+import {
+  getAlbumState,
+  getDatabase,
+  getAllAlbums,
+  saveAlbum,
+  getImageMetadata,
   getImagesInAlbum,
-  getImagesFromPublishedAlbums,
   getImagesForHomepage,
   getShareLinkBySecret,
   isShareLinkExpired,
   getAllFolders,
   getPublishedFolders,
-  getAlbumsInFolder,
   incrementAlbumViewCount
 } from "../database.js";
-import { getAlbumAccess, isRequestAuthenticated } from '../utils/album-access.js';
-import { error, warn, info, debug, verbose } from '../utils/logger.js';
+import { currentSessionUser } from '../auth/middleware.js';
+import { getAlbumAccess, getSharedVideo } from '../utils/album-access.js';
+import { getCurrentConfig } from '../config.js';
+import { isMediaPathPart, mediaFile } from '../utils/media-file.js';
+import { albumJSON, homepageJSON, mediaResponse } from '../utils/media-json.js';
+import { error, warn, debug } from '../utils/logger.js';
+import { notifyShareEvent } from '../utils/share-notifications.js';
 
 const router = Router();
 
+router.use(['/api/albums', '/api/photos', '/api/videos', '/api/shared', '/api/random-photos'], (_req, res, next) => {
+  res.set('Cache-Control', 'private, no-store');
+  next();
+});
+
 // In-memory cache for album photos
 interface CacheEntry {
-  photos: any[];
+  photos: ReturnType<typeof mediaResponse>[];
+  downloadsEnabled: boolean;
   timestamp: number;
 }
 
@@ -72,90 +80,15 @@ const sanitizePath = (input: string): string | null => {
   return input.trim();
 };
 
-/**
- * Helper function to get all albums from the database.
- * Falls back to filesystem scan if database is empty.
- * @param photosDir - Path to the photos directory (for fallback only)
- * @returns Array of album names
- */
-const getAlbums = (photosDir: string) => {
+// A meta-tag lookup is not a gallery view. Track both the compact and fallback endpoints.
+function trackView(req: Request, album: string): void {
+  if (req.method !== 'GET' || req.headers['x-meta-injection'] === 'true') return;
   try {
-    // Get albums from database
-    const dbAlbums = getAllAlbums()
-      .map(a => a.name)
-      .filter(name => name !== 'homepage'); // Exclude homepage directory
-    
-    // If database has albums, use those
-    if (dbAlbums.length > 0) {
-      return dbAlbums;
-    }
-    
-    // Fallback to filesystem scan if database is empty (backward compatibility)
-    warn('[Albums] Database has no albums, falling back to filesystem scan');
-    return fs
-      .readdirSync(photosDir)
-      .filter((file) => {
-        // Exclude homepage directory and only include actual directories
-        return file !== 'homepage' && fs.statSync(path.join(photosDir, file)).isDirectory();
-      });
+    incrementAlbumViewCount(album);
   } catch (err) {
-    error('[Albums] Failed to read albums:', err);
-    return [];
+    warn('[Albums] Failed to increment view count:', err);
   }
-};
-
-/**
- * Helper function to get all photos in a specific album from database.
- * @param photosDir - Path to the photos directory (unused, kept for compatibility)
- * @param album - Name of the album to get photos from
- * @returns Array of photo objects with their paths
- */
-const getContentInAlbum = (photosDir: string, album: string) => {
-  try {
-    // Get images from database
-    const images = getImagesInAlbum(album);
-    const albumState = getAlbumState(album);
-    const downloadsEnabled = albumState?.downloads_enabled ?? true;
-    
-    // Transform to photo objects
-    const photos = images.map((img) => {
-      // Generate default title from filename
-      const defaultTitle = img.filename
-        .replace(/\.[^/.]+$/, '') // Remove extension
-        .replace(/[-_]/g, ' '); // Replace hyphens and underscores with spaces
-
-      // For videos, thumbnails are stored as JPG
-      const isVideo = img.media_type === 'video';
-      const thumbnailFilename = isVideo ? img.filename.replace(/\.[^.]+$/, '.jpg') : img.filename;
-
-      const photo = {
-        id: `${album}/${img.filename}`,
-        title: img.title || defaultTitle,
-        description: img.description || undefined,
-        album: album,
-        thumbnail: `/optimized/thumbnail/${album}/${thumbnailFilename}`,
-        modal: `/optimized/modal/${album}/${thumbnailFilename}`,
-        download: isVideo || !downloadsEnabled ? '' : `/optimized/download/${album}/${img.filename}`,
-        downloads_enabled: downloadsEnabled,
-        sort_order: img.sort_order ?? null,
-        media_type: img.media_type || 'photo',
-      };
-      
-      // Debug logging
-      if (album === 'Animals' && img.filename.includes('Charels')) {
-        info(`[Albums] Photo object for ${img.filename}:`, { id: photo.id, title: photo.title });
-      }
-      
-      return photo;
-    });
-    
-    // Photos are already sorted by the database query
-    return photos;
-  } catch (err) {
-    error(`[Albums] Failed to read album ${album}:`, err);
-    return [];
-  }
-};
+}
 
 /**
  * Helper function to shuffle an array using Fisher-Yates algorithm.
@@ -171,143 +104,41 @@ const shuffleArray = <T>(array: T[]): T[] => {
   return shuffled;
 };
 
-/**
- * Helper function to get all photos from all albums (filtered by published state) from database.
- * @param photosDir - Path to the photos directory (unused, kept for compatibility)
- * @param includeUnpublished - Whether to include unpublished albums (admin only)
- * @returns Array of all photo objects with their paths and album information
- */
-const getAllPhotos = (photosDir: string, includeUnpublished: boolean = false) => {
-  try {
-    let images;
-    
-    if (includeUnpublished) {
-      // Get all images from all albums
-      const allAlbums = getAllAlbums()
-        .filter(a => a.name !== 'homepage');
-
-      images = allAlbums.flatMap(album =>
-        getImagesInAlbum(album.name).map(img => ({
-          ...img,
-          downloads_enabled: album.downloads_enabled
-        }))
-      );
-    } else {
-      // Get only images from published albums
-      images = getImagesFromPublishedAlbums().filter(img => img.album !== 'homepage');
-    }
-    
-    const allPhotos = images.map((img) => {
-      // Generate title from filename by removing extension and replacing separators
-      const defaultTitle = img.filename
-        .replace(/\.[^/.]+$/, '') // Remove extension
-        .replace(/[-_]/g, ' '); // Replace hyphens and underscores with spaces
-
-      // For videos, thumbnails are stored as JPG
-      const isVideo = img.media_type === 'video';
-      const thumbnailFilename = isVideo ? img.filename.replace(/\.[^.]+$/, '.jpg') : img.filename;
-      const downloadsEnabled = (img as any).downloads_enabled ?? true;
-
-      return {
-        id: `${img.album}/${img.filename}`,
-        title: img.title || defaultTitle,
-        description: img.description || undefined,
-        album: img.album,
-        thumbnail: `/optimized/thumbnail/${img.album}/${thumbnailFilename}`,
-        modal: `/optimized/modal/${img.album}/${thumbnailFilename}`,
-        download: isVideo || !downloadsEnabled ? '' : `/optimized/download/${img.album}/${img.filename}`,
-        downloads_enabled: downloadsEnabled,
-        media_type: img.media_type || 'photo',
-      };
-    });
-
-    const albumCount = new Set(images.map(i => i.album)).size;
-    debug(`[Albums] Found ${allPhotos.length} total photos across ${albumCount} albums`);
-    
-    // Shuffle all photos for random order
-    return shuffleArray(allPhotos);
-  } catch (err) {
-    error('[Albums] Failed to get all photos:', err);
-    return [];
-  }
-};
-
-// Get all albums (filtered by published state for non-authenticated users)
 router.get("/api/albums", (req: Request, res) => {
-  const photosDir = req.app.get("photosDir");
-  const allAlbums = getAlbums(photosDir);
-  
-  // Sync filesystem albums to database (auto-add any missing albums as unpublished)
-  const allAlbumStates = getAllAlbums();
-  const albumsInDB = new Set(allAlbumStates.map(a => a.name));
-  
-  for (const albumName of allAlbums) {
-    if (!albumsInDB.has(albumName) && albumName !== 'homepage') {
-      // Auto-add missing albums as unpublished (for manually created folders)
-      saveAlbum(albumName, false);
-      debug(`[Albums] Auto-synced album to database: ${albumName} (unpublished - manually created folder)`);
+  const user = currentSessionUser(req);
+  const isAuthenticated = Boolean(user);
+  let states = getAllAlbums().filter(album => album.name !== 'homepage');
+
+  // Preserve manual folder import for existing installations. Anonymous reads
+  // should never trigger a filesystem scan or create rows in the database.
+  if ((user?.role === 'manager' || user?.role === 'admin') && states.length === 0) {
+    const photosDir = req.app.get("photosDir");
+    if (fs.existsSync(photosDir)) {
+      for (const entry of fs.readdirSync(photosDir, { withFileTypes: true })) {
+        if (entry.isDirectory() && sanitizePath(entry.name) === entry.name &&
+            !/^(homepage|albums-list|_metadata)$/i.test(entry.name)) {
+          saveAlbum(entry.name, false);
+        }
+      }
+      states = getAllAlbums().filter(album => album.name !== 'homepage');
     }
   }
-  
-  // Re-fetch album states after sync
-  const updatedAlbumStates = getAllAlbums();
-  
-  // Live DB check — deleted/inactive sessions must not list unpublished albums
-  const isAuthenticated = isRequestAuthenticated(req);
-  
-  verbose('[Albums] Auth check:', {
-    isAuthenticated,
-    hasIsAuthenticatedFunc: !!req.isAuthenticated,
-    isAuthenticatedResult: req.isAuthenticated ? req.isAuthenticated() : false,
-    hasUserId: !!(req.session as any)?.userId,
-    userId: (req.session as any)?.userId,
-    sessionID: req.sessionID,
-    albumCount: allAlbums.length,
-  });
-  
-  // Get folders
-  const allFolders = isAuthenticated ? getAllFolders() : getPublishedFolders();
-  
+
+  const counts = new Map<string, number>();
   if (isAuthenticated) {
-    // For authenticated users, return all albums with their published state and folder info
-    const albumsWithState = allAlbums.map((albumName: string) => {
-      const state = updatedAlbumStates.find(a => a.name === albumName);
-      return {
-        name: albumName,
-        published: state?.published ?? false,
-        show_on_homepage: state?.show_on_homepage ?? true,
-        downloads_enabled: state?.downloads_enabled ?? true,
-        folder_id: state?.folder_id ?? null
-      };
-    });
-    res.json({
-      albums: albumsWithState,
-      folders: allFolders
-    });
-  } else {
-    // For non-authenticated users, only return published albums and folders
-    const publishedAlbums = allAlbums.filter((albumName: string) => {
-      const state = updatedAlbumStates.find(a => a.name === albumName);
-      return state?.published === true;
-    });
-    
-    // Group albums by folder for better structure
-    const albumsWithFolder = publishedAlbums.map((albumName: string) => {
-      const state = updatedAlbumStates.find(a => a.name === albumName);
-      return {
-        name: albumName,
-        folder_id: state?.folder_id ?? null,
-        published: true, // Already filtered to published albums
-        show_on_homepage: state?.show_on_homepage ?? true,
-        downloads_enabled: state?.downloads_enabled ?? true
-      };
-    });
-    
-    res.json({
-      albums: albumsWithFolder,
-      folders: allFolders
-    });
+    const rows = getDatabase().prepare('SELECT album, COUNT(*) AS count FROM image_metadata GROUP BY album').all();
+    for (const row of rows) counts.set(row.album, row.count);
   }
+  const albums = states.filter(album => isAuthenticated || album.published)
+    .map(({ name, published, show_on_homepage, downloads_enabled, folder_id }) =>
+      ({ name, published, show_on_homepage, downloads_enabled, folder_id,
+        photoCount: isAuthenticated ? counts.get(name) ?? 0 : undefined }));
+  res.json({ albums, folders: isAuthenticated ? getAllFolders() : getPublishedFolders() });
+});
+
+// Read live visibility and titles, even when a static file refresh is in flight.
+router.get("/api/albums/homepage/photos-json", (_req, res) => {
+  res.json(homepageJSON());
 });
 
 // Shared handler for static JSON
@@ -331,23 +162,14 @@ const serveAlbumJSON = (req: Request, res: Response, albumName: string): void =>
     return;
   }
 
-  // Serve static JSON file if it exists
-  const appRoot = req.app.get('appRoot');
-  const jsonPath = path.join(appRoot, 'frontend', 'dist', 'albums-data', `${sanitizedAlbum}.json`);
-  
-  if (fs.existsSync(jsonPath)) {
-    try {
-      const jsonData = fs.readFileSync(jsonPath, 'utf8');
-      res.setHeader('Content-Type', 'application/json');
-      res.send(jsonData);
-      return;
-    } catch (err) {
-      error(`[Albums] Failed to read JSON file for ${sanitizedAlbum}:`, err);
-    }
+  if (!access.albumState?.published) {
+    // Clients fall back to /photos to get the unpublished album flag.
+    res.status(404).json({ error: "Album JSON not found" });
+    return;
   }
-  
-  // Fallback: JSON doesn't exist, return 404
-  res.status(404).json({ error: "Album JSON not found" });
+  const photos = albumJSON(sanitizedAlbum, access.albumState.downloads_enabled);
+  trackView(req, sanitizedAlbum);
+  res.json(photos);
 };
 
 // Get static JSON for an album
@@ -384,24 +206,18 @@ const serveAlbumPhotos = (req: Request, res: Response, albumName: string): void 
   const albumState = access.albumState!;
   
   // Check if album directory exists
-  if (!fs.existsSync(albumPath) || !fs.statSync(albumPath).isDirectory()) {
+  if (!fs.existsSync(albumPath) || !fs.lstatSync(albumPath).isDirectory()) {
     res.status(404).json({ error: "Album not found" });
     return;
   }
 
-  // Increment view count for milestone tracking
-  try {
-    incrementAlbumViewCount(sanitizedAlbum);
-  } catch (err) {
-    // Don't fail the request if view tracking fails
-    warn('[Albums] Failed to increment view count:', err);
-  }
+  trackView(req, sanitizedAlbum);
 
   // Check cache first
   const cached = albumCache.get(sanitizedAlbum);
   const now = Date.now();
   
-  if (cached && (now - cached.timestamp) < CACHE_TTL) {
+  if (cached && cached.downloadsEnabled === albumState.downloads_enabled && (now - cached.timestamp) < CACHE_TTL) {
     const duration = Date.now() - startTime;
     debug(`[Albums] Cache hit for album: ${sanitizedAlbum} (${cached.photos.length} photos, ${duration}ms)`);
     // Return cached photos with published state
@@ -413,15 +229,16 @@ const serveAlbumPhotos = (req: Request, res: Response, albumName: string): void 
     return;
   }
 
-  // Cache miss or expired - fetch from filesystem
+  // Cache miss or expired - fetch from the database
   debug(`[Albums] Cache miss for album: ${sanitizedAlbum}`);
   const fetchStart = Date.now();
-  const photos = getContentInAlbum(photosDir, sanitizedAlbum);
+  const photos = getImagesInAlbum(sanitizedAlbum).map(img => mediaResponse(img, albumState.downloads_enabled));
   const fetchDuration = Date.now() - fetchStart;
   
   // Store in cache
   albumCache.set(sanitizedAlbum, {
     photos,
+    downloadsEnabled: albumState.downloads_enabled,
     timestamp: now
   });
   
@@ -446,36 +263,8 @@ router.get("/api/random-photos", (req: Request, res) => {
   // Only return photos from albums that have show_on_homepage = true
   const images = getImagesForHomepage().filter(img => img.album !== 'homepage');
   
-  const allPhotos = images.map((img) => {
-    // Generate title from filename by removing extension and replacing separators
-    const defaultTitle = img.filename
-      .replace(/\.[^/.]+$/, '') // Remove extension
-      .replace(/[-_]/g, ' '); // Replace hyphens and underscores with spaces
-
-    // For videos, thumbnails are stored as JPG
-    const isVideo = img.media_type === 'video';
-    const thumbnailFilename = isVideo ? img.filename.replace(/\.[^.]+$/, '.jpg') : img.filename;
-    const downloadsEnabled = (img as any).downloads_enabled ?? true;
-
-    return {
-      id: `${img.album}/${img.filename}`,
-      title: img.title || defaultTitle,
-      description: img.description || undefined,
-      album: img.album,
-      thumbnail: `/optimized/thumbnail/${img.album}/${thumbnailFilename}`,
-      modal: `/optimized/modal/${img.album}/${thumbnailFilename}`,
-      download: isVideo || !downloadsEnabled ? '' : `/optimized/download/${img.album}/${img.filename}`,
-      downloads_enabled: downloadsEnabled,
-      media_type: img.media_type || 'photo',
-    };
-  });
-
-  const albumCount = new Set(images.map(i => i.album)).size;
-  debug(`[Albums] Returning ${allPhotos.length} photos from ${albumCount} homepage albums`);
-  
-  // Shuffle all photos for random order
-  const shuffledPhotos = shuffleArray(allPhotos);
-  res.json(shuffledPhotos);
+  const allPhotos = images.map(img => mediaResponse(img, img.downloads_enabled));
+  res.json(getCurrentConfig().branding?.shuffleHomepage === false ? allPhotos : shuffleArray(allPhotos));
 });
 
 // Get shared album by secret key
@@ -496,78 +285,38 @@ router.get("/api/shared/:secretKey", async (req: Request, res): Promise<void> =>
     return;
   }
 
-  // Check if this is a meta tag injection request (server-side only, skip notifications)
-  const isMetaInjection = req.headers['x-meta-injection'] === 'true';
-
-  // Check if expired
-  if (isShareLinkExpired(shareLink)) {
-    // Notify admins that someone tried to access an expired link (skip for meta injection)
-    if (!isMetaInjection) {
-      try {
-        const { sendNotificationToUser } = await import('../push-notifications.js');
-        const { translateNotification } = await import('../i18n-backend.js');
-        const { getAllUsers } = await import('../database-users.js');
-        
-        const admins = getAllUsers().filter(u => u.role === 'admin');
-        for (const admin of admins) {
-          const title = await translateNotification('notifications.backend.shareLinkExpiredAccessedTitle', { albumName: shareLink.album });
-          const body = await translateNotification('notifications.backend.shareLinkExpiredAccessedBody', { albumName: shareLink.album });
-          
-          sendNotificationToUser(admin.id, {
-            title,
-            body,
-            tag: 'share-link-expired-accessed'
-          }, 'shareLinkExpiredAccessed');
-        }
-      } catch (err) {
-        error('[Albums] Failed to send expired link access notification:', err);
-      }
-    }
-    
+  const expired = isShareLinkExpired(shareLink);
+  if (req.headers['x-meta-injection'] !== 'true' && req.method === 'GET') {
+    void notifyShareEvent(expired ? 'shareLinkExpiredAccessed' : 'shareLinkAccessed', shareLink.album);
+  }
+  if (expired) {
     res.status(410).json({ error: "Share link has expired", expired: true });
     return;
-  }
-  
-  // Notify admins that someone accessed the share link (skip for meta injection)
-  if (!isMetaInjection) {
-    try {
-      const { sendNotificationToUser } = await import('../push-notifications.js');
-      const { translateNotification } = await import('../i18n-backend.js');
-      const { getAllUsers } = await import('../database-users.js');
-      
-      const admins = getAllUsers().filter(u => u.role === 'admin');
-      for (const admin of admins) {
-        const title = await translateNotification('notifications.backend.shareLinkAccessedTitle', { albumName: shareLink.album });
-        const body = await translateNotification('notifications.backend.shareLinkAccessedBody', { albumName: shareLink.album });
-        
-        sendNotificationToUser(admin.id, {
-          title,
-          body,
-          tag: 'share-link-accessed'
-        }, 'shareLinkAccessed');
-      }
-    } catch (err) {
-      error('[Albums] Failed to send share link access notification:', err);
-    }
   }
 
   // Get the album name
   const album = shareLink.album;
   const photosDir = req.app.get("photosDir");
+  const state = getAlbumState(album);
+  const video = getSharedVideo(shareLink);
+  if (!state || !isMediaPathPart(album) || (shareLink.video_id !== null && !video)) {
+    res.status(404).json({ error: "Shared media not found" });
+    return;
+  }
   const albumPath = path.join(photosDir, album);
   
   // Check if album directory exists
-  if (!fs.existsSync(albumPath) || !fs.statSync(albumPath).isDirectory()) {
+  if (!fs.existsSync(albumPath) || !fs.lstatSync(albumPath).isDirectory()) {
     res.status(404).json({ error: "Album not found" });
     return;
   }
 
-  // Return album info and photos (bypass published check)
-    const photos = getContentInAlbum(photosDir, album);
+  const photos = (video ? [video] : getImagesInAlbum(album)).map(img => mediaResponse(img, state.downloads_enabled));
   
   res.json({
     album,
     photos,
+    videoFilename: video?.filename ?? null,
     expiresAt: shareLink.expires_at
   });
 });
@@ -576,7 +325,7 @@ router.get("/api/shared/:secretKey", async (req: Request, res): Promise<void> =>
 const servePhotoEXIF = async (req: Request, res: Response, albumName: string, filename: string): Promise<void> => {
   // Sanitize inputs to prevent path traversal
   const sanitizedAlbum = sanitizePath(albumName);
-  const sanitizedFilename = filename.replace(/[^a-zA-Z0-9_. -]/g, '');
+  const sanitizedFilename = isMediaPathPart(filename) ? filename : null;
   
   if (!sanitizedAlbum || !sanitizedFilename) {
     res.status(400).json({ error: "Invalid album or filename" });
@@ -603,10 +352,10 @@ const servePhotoEXIF = async (req: Request, res: Response, albumName: string, fi
 
   try {
     const photosDir = req.app.get("photosDir");
-    const filePath = path.join(photosDir, sanitizedAlbum, sanitizedFilename);
+    const filePath = mediaFile(photosDir, sanitizedAlbum, sanitizedFilename);
     
     // Check if file exists
-    if (!fs.existsSync(filePath)) {
+    if (!filePath || getImageMetadata(sanitizedAlbum, sanitizedFilename)?.media_type !== 'photo') {
       res.status(404).json({ error: "Image not found" });
       return;
     }
@@ -619,7 +368,14 @@ const servePhotoEXIF = async (req: Request, res: Response, albumName: string, fi
       return;
     }
 
-    res.json(exif);
+    // The viewer only needs these fields. Do not publish GPS coordinates,
+    // serial numbers, owner names, or arbitrary private maker notes.
+    const fields = ['Make', 'Model', 'LensModel', 'FocalLength', 'FNumber', 'ExposureTime', 'ISO', 'DateTimeOriginal'];
+    const user = currentSessionUser(req);
+    if (user?.role === 'manager' || user?.role === 'admin') {
+      fields.push('latitude', 'longitude', 'GPSLatitude', 'GPSLatitudeRef', 'GPSLongitude', 'GPSLongitudeRef');
+    }
+    res.json(Object.fromEntries(fields.filter(key => exif[key] !== undefined).map(key => [key, exif[key]])));
   } catch (err) {
     error(`[Albums] Failed to read EXIF for ${albumName}/${filename}:`, err);
     res.status(500).json({ error: "Failed to read EXIF data" });
@@ -635,7 +391,7 @@ router.get("/api/photos/:album/:filename/exif", async (req, res): Promise<void> 
 const serveVideoMetadata = async (req: Request, res: Response, albumName: string, filename: string): Promise<void> => {
   // Sanitize inputs to prevent path traversal
   const sanitizedAlbum = sanitizePath(albumName);
-  const sanitizedFilename = filename.replace(/[^a-zA-Z0-9_. -]/g, '');
+  const sanitizedFilename = isMediaPathPart(filename) ? filename : null;
   
   if (!sanitizedAlbum || !sanitizedFilename) {
     res.status(400).json({ error: "Invalid album or filename" });
@@ -648,7 +404,7 @@ const serveVideoMetadata = async (req: Request, res: Response, albumName: string
     return;
   }
 
-  const access = getAlbumAccess(req, sanitizedAlbum);
+  const access = getAlbumAccess(req, sanitizedAlbum, { video: sanitizedFilename });
 
   if (!access.exists) {
     res.status(404).json({ error: "Video not found" });
@@ -662,10 +418,10 @@ const serveVideoMetadata = async (req: Request, res: Response, albumName: string
 
   try {
     const photosDir = req.app.get("photosDir");
-    const filePath = path.join(photosDir, sanitizedAlbum, sanitizedFilename);
+    const filePath = mediaFile(photosDir, sanitizedAlbum, sanitizedFilename);
     
     // Check if file exists
-    if (!fs.existsSync(filePath)) {
+    if (!filePath || getImageMetadata(sanitizedAlbum, sanitizedFilename)?.media_type !== 'video') {
       res.status(404).json({ error: "Video not found" });
       return;
     }

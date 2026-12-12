@@ -6,11 +6,14 @@
 import { Router, Request, Response } from "express";
 import fs from "fs";
 import path from "path";
-import { getAllAlbums, getImagesInAlbum, getImagesForHomepage } from "../database.js";
-import { requireAuth, requireAdmin, requireManager } from '../auth/middleware.js';
+import { getAllAlbums } from "../database.js";
+import { requireAdmin, requireManager } from '../auth/middleware.js';
 import { invalidateAlbumCache } from './albums.js';
-import { DATA_DIR } from '../config.js';
-import { error, warn, info, debug, verbose } from '../utils/logger.js';
+import { randomUUID } from 'node:crypto';
+import { csrfProtection } from '../security.js';
+import { serializeGeneration } from '../utils/serialize-generation.js';
+import { albumJSON, homepageJSON } from '../utils/media-json.js';
+import { error, info } from '../utils/logger.js';
 
 const router = Router();
 
@@ -21,146 +24,59 @@ function getOutputDir(appRoot: string): string {
   return path.join(appRoot, 'frontend', 'dist', 'albums-data');
 }
 
-/**
- * Ensure output directory exists
- */
-function ensureOutputDir(outputDir: string): void {
-  if (!fs.existsSync(outputDir)) {
-    fs.mkdirSync(outputDir, { recursive: true });
+// Publish each JSON document atomically. Rename also replaces an existing
+// symlink instead of following it to a file outside the export directory.
+async function writeJSON(outputDir: string, filename: string, data: unknown): Promise<void> {
+  const temporary = path.join(outputDir, `.${randomUUID()}.tmp`);
+  try {
+    await fs.promises.writeFile(temporary, JSON.stringify(data), { flag: 'wx' });
+    await fs.promises.rename(temporary, path.join(outputDir, filename));
+  } finally {
+    await fs.promises.rm(temporary, { force: true });
   }
 }
 
-/**
- * Write JSON file to dist directory
- */
-async function writeJSON(outputDir: string, filename: string, data: any): Promise<void> {
-  const jsonString = JSON.stringify(data, null, 2);
-  const filePath = path.join(outputDir, filename);
-  await fs.promises.writeFile(filePath, jsonString);
-}
+type GenerationResult = { success: boolean; error?: string; albumCount?: number };
 
-/**
- * Transform database image to optimized array format
- * Album format: [filename, title, media_type, description, downloads_enabled]
- * Homepage format: [filename, title, album, media_type, description, downloads_enabled]
- * media_type: 0 = photo, 1 = video
- * downloads_enabled: 0 = disabled, 1 = enabled
- */
-function transformImageToArray(
-  img: any,
-  album: string,
-  includeAlbum: boolean = false,
-  downloadsEnabled: boolean = true
-) {
-  const defaultTitle = img.filename
-    .replace(/\.[^/.]+$/, '') // Remove extension
-    .replace(/[-_]/g, ' '); // Replace hyphens and underscores with spaces
-
-  const title = img.title || defaultTitle;
-  const mediaType = img.media_type === 'video' ? 1 : 0;
-  const description = img.description || null;
-  
-  if (includeAlbum) {
-    return [img.filename, title, album, mediaType, description, downloadsEnabled ? 1 : 0];
-  }
-  return [img.filename, title, mediaType, description, downloadsEnabled ? 1 : 0];
-}
-
-/**
- * Generate static JSON files for all albums
- */
-export async function generateStaticJSONFiles(appRoot: string): Promise<{ success: boolean; error?: string; albumCount?: number }> {
+export const generateStaticJSONFiles = serializeGeneration(async (appRoot: string): Promise<GenerationResult> => {
   try {
     const outputDir = getOutputDir(appRoot);
-    ensureOutputDir(outputDir);
+    await fs.promises.mkdir(outputDir, { recursive: true });
+    if (!(await fs.promises.lstat(outputDir)).isDirectory()) throw new Error('Invalid export directory');
 
-    const albumsData = getAllAlbums();
-    const publicAlbumsData = albumsData.filter(a => a.name !== 'homepage' && a.published);
-    const albums = publicAlbumsData
-      .map(a => a.name);
-
-    // Clean up stale JSON files for deleted or unpublished albums.
-    if (fs.existsSync(outputDir)) {
-      const existingFiles = fs.readdirSync(outputDir);
-      const albumJsonFiles = existingFiles.filter(f => f.endsWith('.json') && f !== 'homepage.json' && f !== 'albums-list.json' && f !== '_metadata.json');
-      
-      for (const file of albumJsonFiles) {
-        const albumName = file.replace('.json', '');
-        if (!albums.includes(albumName)) {
-          const filePath = path.join(outputDir, file);
-          fs.unlinkSync(filePath);
-        }
-      }
+    const publicAlbums = getAllAlbums().filter(album => album.published &&
+      /^[a-zA-Z0-9 _-]+$/.test(album.name) && !/^(homepage|albums-list|_metadata)$/i.test(album.name));
+    const albums = publicAlbums.map(album => album.name);
+    const current = new Set(['homepage.json', 'albums-list.json', '_metadata.json', ...albums.map(name => `${name}.json`)]);
+    for (const name of await fs.promises.readdir(outputDir)) {
+      if (name.endsWith('.json') && !current.has(name)) await fs.promises.unlink(path.join(outputDir, name));
     }
 
-    // Generate JSON for each album in parallel (optimized array format)
-    await Promise.all(
-      albums.map(async (album) => {
-        try {
-          const albumState = publicAlbumsData.find(a => a.name === album);
-          const images = getImagesInAlbum(album);
-          const photos = images.map((img) =>
-            transformImageToArray(img, album, false, albumState?.downloads_enabled ?? true)
-          );
-          await writeJSON(outputDir, `${album}.json`, photos);
-        } catch (err) {
-          error(`[StaticJSON] Error generating JSON for album "${album}":`, err);
-        }
-      })
-    );
-
-    // Generate homepage JSON (photos from albums with show_on_homepage enabled, in order)
-    try {
-      // Load shuffle setting from config
-      const configPath = path.join(DATA_DIR, 'config.json');
-      const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
-      const shuffleHomepage = config.branding?.shuffleHomepage ?? true;
-      
-      const homepageImages = getImagesForHomepage();
-      
-      // Keep photos in order (by album sort order, then by photo sort order)
-      // Frontend will shuffle if shuffle setting is enabled
-      const photos = homepageImages.map((img) => 
-        transformImageToArray(img, img.album, true, (img as any).downloads_enabled ?? true)
-      );
-      
-      // Include shuffle setting in homepage JSON
-      const homepageData = {
-        shuffle: shuffleHomepage,
-        photos: photos
-      };
-      
-      await writeJSON(outputDir, 'homepage.json', homepageData);
-    } catch (err) {
-      error('[StaticJSON] Error generating homepage.json:', err);
+    // Bound open file descriptors even for libraries with thousands of albums.
+    for (const album of publicAlbums) {
+      await writeJSON(outputDir, `${album.name}.json`, albumJSON(album.name, album.downloads_enabled));
     }
-
-    // Generate albums list and metadata file in parallel
-    const metadata = {
+    await writeJSON(outputDir, 'homepage.json', homepageJSON());
+    await writeJSON(outputDir, 'albums-list.json', albums);
+    await writeJSON(outputDir, '_metadata.json', {
       generatedAt: new Date().toISOString(),
       albumCount: albums.length,
-      albums: albums
-    };
-    
-    await Promise.all([
-      writeJSON(outputDir, 'albums-list.json', albums),
-      writeJSON(outputDir, '_metadata.json', metadata)
-    ]);
-
+      albums,
+    });
     info(`[StaticJSON] Generation complete! (${albums.length} albums)`);
     return { success: true, albumCount: albums.length };
   } catch (err) {
     const errorMessage = err instanceof Error ? err.message : 'Unknown error';
     error('[StaticJSON] Generation failed:', errorMessage);
-    return { success: false, error: errorMessage };
+    return { success: false, error: 'Failed to regenerate static JSON' };
   }
-}
+});
 
 /**
  * POST /api/static-json/generate
  * Trigger static JSON generation (admin only)
  */
-router.post("/generate", requireAdmin, async (req: Request, res: Response): Promise<void> => {
+router.post("/generate", csrfProtection, requireAdmin, async (req: Request, res: Response): Promise<void> => {
   const appRoot = req.app.get('appRoot');
   const result = await generateStaticJSONFiles(appRoot);
   
@@ -185,7 +101,7 @@ router.post("/generate", requireAdmin, async (req: Request, res: Response): Prom
  * POST /api/static-json/regenerate
  * Trigger static JSON regeneration after batch uploads (manager access)
  */
-router.post("/regenerate", requireManager, async (req: Request, res: Response): Promise<void> => {
+router.post("/regenerate", csrfProtection, requireManager, async (req: Request, res: Response): Promise<void> => {
   const appRoot = req.app.get('appRoot');
   const result = await generateStaticJSONFiles(appRoot);
   
@@ -210,10 +126,11 @@ router.post("/regenerate", requireManager, async (req: Request, res: Response): 
  * GET /api/static-json/status
  * Get status of static JSON files
  */
-router.get("/status", async (req: Request, res: Response): Promise<void> => {
+router.get("/status", requireManager, async (req: Request, res: Response): Promise<void> => {
   try {
     const appRoot = req.app.get('appRoot');
     const outputDir = getOutputDir(appRoot);
+    res.set('Cache-Control', 'private, no-store');
     const metadataPath = path.join(outputDir, '_metadata.json');
     
     if (!fs.existsSync(metadataPath)) {

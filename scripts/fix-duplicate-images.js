@@ -1,90 +1,40 @@
 #!/usr/bin/env node
+/** Similar names alone are insufficient evidence for deleting media metadata. */
+import path from 'node:path';
+import fs from 'node:fs';
+import Database from 'better-sqlite3';
+import { dataDir, mediaPath } from './lib/files.js';
 
-/**
- * Find and remove duplicate image entries in the database
- * Keeps the entry with the better title (not just filename)
- */
-
-import { fileURLToPath } from 'url';
-import { createRequire } from 'module';
-import path from 'path';
-
-const require = createRequire(import.meta.url);
-const Database = require('better-sqlite3');
-
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-const DB_PATH = path.join(__dirname, '../data/gallery.db');
-
-console.log('🔍 Checking for duplicate images in database...\n');
-
-const db = new Database(DB_PATH);
+const apply = process.argv.includes('--apply');
+const db = new Database(path.join(dataDir, 'gallery.db'), { fileMustExist: true, readonly: !apply });
 
 try {
-  // Find duplicates (same album + similar filename)
-  // Remove dashes, spaces, and underscores for comparison
-  const duplicates = db.prepare(`
-    SELECT album, filename, COUNT(*) as count
-    FROM image_metadata
-    GROUP BY album, LOWER(REPLACE(REPLACE(REPLACE(filename, '-', ''), ' ', ''), '_', ''))
-    HAVING count > 1
-  `).all();
-
-  if (duplicates.length === 0) {
-    console.log('✅ No duplicates found!');
-    process.exit(0);
-  }
-
-  console.log(`Found ${duplicates.length} sets of duplicates:\n`);
-
-  for (const dup of duplicates) {
-    console.log(`\n📁 Album: ${dup.album}`);
-    
-    // Get all entries for this album/filename combination
-    const normalizedBase = dup.filename.toLowerCase().replace(/[-\s_]/g, '');
-    
-    const entries = db.prepare(`
-      SELECT id, filename, title, description, sort_order, created_at
-      FROM image_metadata
-      WHERE album = ?
-      AND LOWER(REPLACE(REPLACE(REPLACE(filename, '-', ''), ' ', ''), '_', '')) = ?
-      ORDER BY created_at ASC
-    `).all(dup.album, normalizedBase);
-
-    console.log(`   Found ${entries.length} entries:`);
-    entries.forEach(entry => {
-      const hasGoodTitle = entry.title && entry.title !== entry.filename;
-      console.log(`   - ID ${entry.id}: ${entry.filename} | "${entry.title}" | sort_order: ${entry.sort_order} | ${hasGoodTitle ? '✨ Has good title' : '❌ No title'}`);
-    });
-
-    // Keep the one with the best title (not just filename), or the oldest one
-    const keepEntry = entries.find(e => e.title && e.title !== e.filename) || entries[0];
-    const removeEntries = entries.filter(e => e.id !== keepEntry.id);
-
-    if (removeEntries.length > 0) {
-      console.log(`   ✅ Keeping: ID ${keepEntry.id} (${keepEntry.filename})`);
-      console.log(`   🗑️  Removing: ${removeEntries.map(e => `ID ${e.id}`).join(', ')}`);
-      
-      // Delete duplicates
-      const deleteStmt = db.prepare('DELETE FROM image_metadata WHERE id = ?');
-      const deleteMany = db.transaction((ids) => {
-        for (const id of ids) {
-          deleteStmt.run(id);
-        }
-      });
-      
-      deleteMany(removeEntries.map(e => e.id));
-      console.log(`   ✅ Deleted ${removeEntries.length} duplicate(s)`);
+  const inspect = db.transaction(() => {
+    const groups = new Map();
+    for (const row of db.prepare('SELECT id, album, filename, title, description FROM image_metadata').iterate()) {
+      const key = JSON.stringify([row.album, row.filename.toLowerCase().replace(/[- _]/g, '')]);
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(row);
     }
-  }
 
-  console.log('\n✨ Cleanup complete!');
-  console.log('\n💡 Now run: node scripts/generate-static-json.js');
-  
-} catch (error) {
-  console.error('❌ Error:', error);
-  process.exit(1);
+    for (const rows of groups.values()) {
+      if (rows.length < 2) continue;
+      console.log('Similar media IDs', rows.map(row => row.id).join(', '));
+      const existing = rows.filter(row =>
+        fs.lstatSync(mediaPath('photos', row.album, row.filename), { throwIfNoEntry: false })?.isFile());
+      // Never guess between real files or remove unique titles/descriptions.
+      if (existing.length !== 1) continue;
+      const [keep] = existing;
+      for (const row of rows) {
+        if (row === keep || (row.title && row.title !== row.filename && row.title !== keep.title) ||
+            (row.description && row.description !== keep.description)) continue;
+        console.log(apply ? 'Removing stale record' : 'Would remove stale record with --apply', row.id);
+        if (apply) db.prepare('DELETE FROM image_metadata WHERE id=?').run(row.id);
+      }
+    }
+  });
+  if (apply) inspect.immediate();
+  else inspect();
 } finally {
   db.close();
 }
-

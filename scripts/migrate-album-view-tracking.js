@@ -6,17 +6,13 @@
  */
 
 import Database from 'better-sqlite3';
-import { fileURLToPath } from 'url';
-import { dirname, join } from 'path';
+import { dataDir } from './lib/files.js';
+import { join } from 'path';
 import { readFileSync, existsSync } from 'fs';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = dirname(__filename);
-
 // Database path
-const DATA_DIR = process.env.DATA_DIR || join(__dirname, '..', 'data');
-const DB_PATH = join(DATA_DIR, 'gallery.db');
-const MILESTONE_FILE = join(DATA_DIR, '.album-milestones.json');
+const DB_PATH = join(dataDir, 'gallery.db');
+const MILESTONE_FILE = join(dataDir, '.album-milestones.json');
 
 console.log('='.repeat(60));
 console.log('Album View Tracking Migration');
@@ -28,6 +24,11 @@ try {
   db.pragma('journal_mode = WAL');
   db.pragma('synchronous = NORMAL');
   db.pragma('foreign_keys = ON');
+
+  if (!db.pragma('table_info(albums)').length) {
+    db.close();
+    process.exit(0);
+  }
 
   // Check if table already exists
   const tableExists = db.prepare(`
@@ -68,12 +69,15 @@ try {
         last_milestone = MAX(last_milestone, excluded.last_milestone)
     `);
     
-    for (const [albumName, lastMilestone] of Object.entries(milestoneData)) {
-      insertStmt.run(albumName, lastMilestone);
-      migratedCount++;
-      console.log(`  ✓ Migrated ${albumName}: last milestone = ${lastMilestone}`);
-    }
-    
+    const albumExists = db.prepare('SELECT 1 FROM albums WHERE name = ?');
+    db.transaction(() => {
+      for (const [albumName, lastMilestone] of Object.entries(milestoneData)) {
+        if (!Number.isSafeInteger(lastMilestone) || lastMilestone < 0 || !albumExists.get(albumName)) continue;
+        insertStmt.run(albumName, lastMilestone);
+        migratedCount++;
+      }
+    }).immediate();
+
     console.log(`\n✓ Migrated ${migratedCount} album milestone(s)`);
     console.log('\nNote: View counts start at 0. They will increment as albums are viewed.');
     console.log('Old milestone data preserved in .album-milestones.json (can be deleted).');

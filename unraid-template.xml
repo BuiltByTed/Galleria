@@ -7,13 +7,13 @@
   <MyIP/>
   <Shell>sh</Shell>
   <Privileged>false</Privileged>
-  <Support>https://github.com/theodorecharles/Galleria/issues</Support>
-  <Project>https://github.com/theodorecharles/Galleria</Project>
+  <Support>https://github.com/BuiltByTed/Galleria/issues</Support>
+  <Project>https://github.com/BuiltByTed/Galleria</Project>
   <Overview>Galleria is a modern, self-hosted photography portfolio platform built with React, TypeScript, and Express. Features include image optimization, album management, analytics, Google OAuth authentication, AI title generation (optional), MFA/Passkey support, and a beautiful responsive UI. Perfect for photographers who want full control over their portfolio without monthly fees.</Overview>
   <Category>MediaApp:Photos Status:Beta</Category>
   <WebUI>http://[IP]:[PORT:3000]</WebUI>
-  <TemplateURL>https://raw.githubusercontent.com/theodorecharles/Galleria/master/unraid-template.xml</TemplateURL>
-  <Icon>https://raw.githubusercontent.com/theodorecharles/Galleria/master/frontend/public/icon-512.png</Icon>
+  <TemplateURL>https://raw.githubusercontent.com/BuiltByTed/Galleria/master/unraid-template.xml</TemplateURL>
+  <Icon>https://raw.githubusercontent.com/BuiltByTed/Galleria/master/config/icons/icon-512.png</Icon>
   <ExtraParams/>
   <PostArgs/>
   <CPUset/>
@@ -30,8 +30,9 @@
 
   </Requires>
   <Config Name="WebUI Port" Target="3000" Default="" Mode="tcp" Description="Frontend web interface port" Type="Port" Display="always" Required="true" Mask="false">3000</Config>
-  <Config Name="API Port (Optional, Legacy)" Target="3001" Default="" Mode="tcp" Description="Optional backend port for existing split-domain reverse proxies. New installations only need the WebUI port." Type="Port" Display="advanced" Required="false" Mask="false">3001</Config>
+  <Config Name="API Port (Optional, Legacy)" Target="3001" Default="" Mode="tcp" Description="Optional backend port for existing split-domain reverse proxies. New installations only need the WebUI port." Type="Port" Display="advanced" Required="false" Mask="false"/>
   <Config Name="Data Directory" Target="/app/data" Default="" Mode="rw" Description="Directory for photos, database, and configuration files" Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/galleria</Config>
   <Config Name="Domain (Optional)" Target="DOMAIN" Default="" Mode="" Description="Optional public URL, e.g. https://photos.example.com. Leave blank for access by IP or your reverse proxy hostname. Proxy all traffic to the WebUI port; a separate API domain is not needed." Type="Variable" Display="always" Required="false" Mask="false"/>
+  <Config Name="Trusted proxies (optional)" Target="TRUSTED_PROXIES" Default="" Mode="" Description="For direct access, use loopback. For a reverse proxy, add its IP address to loopback, separated by a comma. Leave blank to preserve local network defaults." Type="Variable" Display="advanced" Required="false" Mask="false"/>
   <TailscaleStateDir/>
 </Container>

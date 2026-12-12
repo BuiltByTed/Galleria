@@ -6,15 +6,35 @@
 
 import fs from "fs";
 import path from "path";
+import { isPhotoName, isVideoName } from "./job-media.js";
+import { isMediaPathPart } from "./media-file.js";
 
 const OPTIMIZED_SUBDIRS = ["thumbnail", "modal", "download"] as const;
 
 export function isVideoFilename(filename: string): boolean {
-  return /\.(mp4|mov|avi|mkv|webm)$/i.test(filename);
+  return isVideoName(filename);
 }
 
 export function videoPosterFilename(filename: string): string {
   return filename.replace(/\.[^.]+$/, ".jpg");
+}
+
+/** Validate an existing disk name without rewriting it to another photo's name. */
+export function isMediaFilename(name: unknown): name is string {
+  return isPhotoName(name) || isVideoName(name);
+}
+
+/** Video posters share the same namespace as JPEG originals and other posters. */
+export function posterKey(filename: string): string | undefined {
+  if (isVideoFilename(filename) || /\.jpg$/i.test(filename)) {
+    return videoPosterFilename(filename).toLowerCase();
+  }
+}
+
+export function hasPosterCollision(albumPath: string, filename: string): boolean {
+  const poster = posterKey(filename);
+  if (!poster || !fs.existsSync(albumPath)) return false;
+  return fs.readdirSync(albumPath).some(other => other !== filename && posterKey(other) === poster);
 }
 
 export interface MediaDiskCleanupOptions {
@@ -33,12 +53,30 @@ export interface MediaDiskCleanupResult {
   posterRemoved: string[];
 }
 
+/** Validate all parent directories before mutating the first file. */
+export function assertMediaPaths({
+  photosDir, optimizedDir, videoDir, album, filename,
+}: MediaDiskCleanupOptions): void {
+  if (!isMediaPathPart(album) || !isMediaFilename(filename)) {
+    throw new Error("Invalid album or media filename");
+  }
+  const parents = [path.join(photosDir, album)];
+  for (const dir of OPTIMIZED_SUBDIRS) {
+    parents.push(path.join(optimizedDir, dir), path.join(optimizedDir, dir, album));
+  }
+  if (videoDir) parents.push(path.join(videoDir, album));
+  for (const parent of parents) {
+    const stat = fs.lstatSync(parent, { throwIfNoEntry: false });
+    if (stat && !stat.isDirectory()) throw new Error("Invalid media directory");
+  }
+  const original = fs.lstatSync(path.join(photosDir, album, filename), { throwIfNoEntry: false });
+  if (original && !original.isFile()) throw new Error("Invalid original file");
+}
+
 /**
  * Unlink the original file, same-name optimized variants, and (for videos)
  * the HLS directory tree plus basename.jpg poster files.
- * Throws if the original is missing (caller should 404 first) only when
- * deleteOriginal is true and the path does not exist — callers may pass
- * deleteOriginal: false after they already unlinked.
+ * Missing files are tolerated so interrupted deletions can be retried.
  */
 export function removeMediaDiskAssets(
   options: MediaDiskCleanupOptions & { deleteOriginal?: boolean }
@@ -52,6 +90,8 @@ export function removeMediaDiskAssets(
     deleteOriginal = true,
   } = options;
 
+  assertMediaPaths(options);
+  const sharedPoster = isVideoFilename(filename) && hasPosterCollision(path.join(photosDir, album), filename);
   const result: MediaDiskCleanupResult = {
     originalDeleted: false,
     optimizedRemoved: [],
@@ -59,14 +99,7 @@ export function removeMediaDiskAssets(
     posterRemoved: [],
   };
 
-  if (deleteOriginal) {
-    const photoPath = path.join(photosDir, album, filename);
-    if (fs.existsSync(photoPath)) {
-      fs.unlinkSync(photoPath);
-      result.originalDeleted = true;
-    }
-  }
-
+  // Remove derivatives first so a failed cleanup leaves the original recoverable.
   for (const dir of OPTIMIZED_SUBDIRS) {
     const optimizedPath = path.join(optimizedDir, dir, album, filename);
     if (fs.existsSync(optimizedPath)) {
@@ -75,11 +108,7 @@ export function removeMediaDiskAssets(
     }
   }
 
-  if (!isVideoFilename(filename)) {
-    return result;
-  }
-
-  if (videoDir) {
+  if (isVideoFilename(filename) && videoDir) {
     const hlsPath = path.join(videoDir, album, filename);
     if (fs.existsSync(hlsPath)) {
       fs.rmSync(hlsPath, { recursive: true, force: true });
@@ -87,12 +116,22 @@ export function removeMediaDiskAssets(
     }
   }
 
-  const posterName = videoPosterFilename(filename);
-  for (const dir of OPTIMIZED_SUBDIRS) {
-    const posterPath = path.join(optimizedDir, dir, album, posterName);
-    if (fs.existsSync(posterPath)) {
-      fs.unlinkSync(posterPath);
-      result.posterRemoved.push(path.join(dir, posterName));
+  if (isVideoFilename(filename) && !sharedPoster) {
+    const posterName = videoPosterFilename(filename);
+    for (const dir of OPTIMIZED_SUBDIRS) {
+      const posterPath = path.join(optimizedDir, dir, album, posterName);
+      if (fs.existsSync(posterPath)) {
+        fs.unlinkSync(posterPath);
+        result.posterRemoved.push(path.join(dir, posterName));
+      }
+    }
+  }
+
+  if (deleteOriginal) {
+    const photoPath = path.join(photosDir, album, filename);
+    if (fs.existsSync(photoPath)) {
+      fs.unlinkSync(photoPath);
+      result.originalDeleted = true;
     }
   }
 

@@ -4,18 +4,17 @@
  * Supports both uploading images/videos and completed photos/videos with drag-and-drop
  */
 
-import { useState, useRef, useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
 import { API_URL } from '../../../../config';
 import { useSortable } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
 import { Photo, UploadingImage } from '../types';
 import { cacheBustValue } from '../../../../config';
-import { EditDocumentIcon, TrashIcon, HourglassIcon, VideoIcon, FolderArrowIcon } from '../../../icons';
-import { info } from '../../../../utils/logger';
+import { HourglassIcon, VideoIcon } from '../../../icons';
+import { PhotoActions, UploadError, type PhotoActionProps } from './PhotoActions';
 
 
-interface AlbumGridItemProps {
+interface AlbumGridItemProps extends PhotoActionProps {
   // For uploading images
   uploadingImage?: UploadingImage;
   uploadingIndex?: number;
@@ -23,19 +22,10 @@ interface AlbumGridItemProps {
   // For completed photos
   photo?: Photo;
   
-  // Actions
-  onEdit?: (photo: Photo) => void;
-  onDelete?: (album: string, filename: string, title: string, thumbnail: string, mediaType?: 'photo' | 'video') => void;
-  onMove?: (album: string, filename: string, title: string, thumbnail: string, mediaType?: 'photo' | 'video') => void;
-  onRetryOptimization?: (album: string, filename: string) => void;
-  onRetryAI?: (album: string, filename: string) => void;
-  onRetryUpload?: (filename: string, albumName: string) => void;
-  
   // State
   deletingPhotoId?: string | null;
   activeOverlayId?: string | null;
   setActiveOverlayId?: (id: string | null) => void;
-  selectedAlbum?: string;
   
   // Permissions
   canEdit: boolean;
@@ -45,17 +35,13 @@ const AlbumGridItem: React.FC<AlbumGridItemProps> = ({
   uploadingImage,
   uploadingIndex,
   photo,
-  onEdit,
-  onDelete,
-  onMove,
-  onRetryOptimization,
-  onRetryAI,
   onRetryUpload,
   deletingPhotoId,
   activeOverlayId,
   setActiveOverlayId,
   selectedAlbum,
   canEdit,
+  ...actions
 }) => {
   const { t } = useTranslation();
   const isUploading = !!uploadingImage && uploadingImage.state !== 'complete';
@@ -79,80 +65,9 @@ const AlbumGridItem: React.FC<AlbumGridItemProps> = ({
     disabled: !canEdit || isUploading 
   });
 
-  const [showOverlay, setShowOverlay] = useState(false);
-  const touchStartPos = useRef<{ x: number; y: number } | null>(null);
-  const hasMoved = useRef(false);
-  
-  // Check if this photo is being deleted (for CRT animation)
+  const showOverlay = activeOverlayId === itemId;
   const isDeleting = photoData && deletingPhotoId === photoData.id;
-  
-  // Close overlay if another photo's overlay becomes active
-  useEffect(() => {
-    if (activeOverlayId && activeOverlayId !== itemId && showOverlay) {
-      setShowOverlay(false);
-    }
-  }, [activeOverlayId, itemId, showOverlay]);
-  
-  // Clear touch tracking when drag starts
-  useEffect(() => {
-    if (isDragging) {
-      touchStartPos.current = null;
-      hasMoved.current = false;
-      setShowOverlay(false);
-    }
-  }, [isDragging]);
-
-
-  const handleTouchMove = (e: React.TouchEvent) => {
-    if (isUploading || isDragging || !touchStartPos.current) return; // Don't interfere with dragging
-    
-    const touch = e.touches[0];
-    const deltaX = Math.abs(touch.clientX - touchStartPos.current.x);
-    const deltaY = Math.abs(touch.clientY - touchStartPos.current.y);
-    
-    if (deltaX > 5 || deltaY > 5) {
-      hasMoved.current = true;
-      setShowOverlay(false);
-    }
-  };
-
-  const handleTouchEnd = (e: React.TouchEvent) => {
-    if (isUploading || isDragging) return; // Don't interfere with dragging
-    
-    if (touchStartPos.current && !hasMoved.current) {
-      e.preventDefault();
-      
-      const target = e.target as HTMLElement;
-      const clickedButton = target.closest('.btn-edit-photo, .btn-delete-photo, .btn-retry-photo, .btn-move-photo');
-      
-      if (clickedButton) {
-        // Tapped a button - let the button handler deal with it
-      } else if (showOverlay) {
-        setShowOverlay(false);
-        if (setActiveOverlayId) setActiveOverlayId(null);
-      } else {
-        setShowOverlay(true);
-        if (setActiveOverlayId && itemId) setActiveOverlayId(itemId);
-      }
-    }
-    touchStartPos.current = null;
-    hasMoved.current = false;
-  };
-
-  const handleTouchCancel = () => {
-    if (isDragging) return; // Don't interfere with dragging
-    touchStartPos.current = null;
-    hasMoved.current = false;
-    setShowOverlay(false);
-  };
-
-  const handleOverlayClick = (e: React.MouseEvent) => {
-    if (isUploading) return;
-    const target = e.target as HTMLElement;
-    if (!target.closest('.btn-edit-photo, .btn-delete-photo, .btn-retry-photo, .btn-move-photo')) {
-      setShowOverlay(false);
-    }
-  };
+  const draggable = canEdit && !!isComplete && !isDeleting;
 
   const style = {
     transform: CSS.Transform.toString(transform),
@@ -170,46 +85,40 @@ const AlbumGridItem: React.FC<AlbumGridItemProps> = ({
     ? `${API_URL}${photoData.thumbnail}?i=${cacheBustValue}`
     : uploadingImage?.thumbnailUrl;
 
-  // Use custom touch handlers on touch devices (overlay tap to show/hide)
-  const isTouchDevice = window.matchMedia('(hover: none) and (pointer: coarse)').matches;
-  const useCustomTouchHandlers = isTouchDevice;
-  
-  const handleTouchStart = (e: React.TouchEvent) => {
-    if (isUploading || isDragging) return;
-    const touch = e.touches[0];
-    touchStartPos.current = { x: touch.clientX, y: touch.clientY };
-    hasMoved.current = false;
-  };
-
   return (
     <div
       ref={setNodeRef}
       style={style}
       data-photo-id={itemId}
       className={`admin-photo-item ${isDragging ? 'dragging' : ''} ${showOverlay ? 'show-overlay' : ''} ${isUploading ? 'uploading' : ''} ${isDeleting ? 'crt-delete' : ''}`}
-      {...(useCustomTouchHandlers ? {
-        onTouchStart: handleTouchStart,
-        onTouchMove: handleTouchMove,
-        onTouchEnd: handleTouchEnd,
-        onTouchCancel: handleTouchCancel,
-      } : {})}
-      {...(canEdit && !isUploading ? attributes : {})}
-      {...(canEdit && !isUploading ? listeners : {})}
     >
+      {draggable && (
+        <button
+          type="button"
+          className="photo-drag-target"
+          aria-label={photoData?.title || filename}
+          aria-expanded={showOverlay}
+          onClick={() => setActiveOverlayId?.(showOverlay ? null : itemId)}
+          {...attributes}
+          {...listeners}
+        />
+      )}
       {/* Thumbnail or placeholder */}
       {isUploading ? (
         <div className="admin-photo-thumbnail uploading-placeholder"></div>
       ) : (
         <img
           src={thumbnailUrl}
-          alt=""
+          alt={draggable ? '' : photoData?.title || filename}
+          loading="lazy"
+          draggable={false}
           className="admin-photo-thumbnail"
         />
       )}
 
       {/* Video indicator icon */}
       {!isUploading && photoData?.media_type === 'video' && (
-        <div className="video-icon-overlay">
+        <div className="album-video-indicator">
           <VideoIcon width="20" height="20" />
         </div>
       )}
@@ -287,175 +196,23 @@ const AlbumGridItem: React.FC<AlbumGridItemProps> = ({
               <span className="state-text">{t('sse.generatingTitle')}</span>
             </div>
           )}
-          {uploadingImage.state === 'error' && (() => {
-            info(`[PhotoGridItem] Error state for ${filename}:`, {
-              canEdit,
-              hasRetryHandler: !!onRetryUpload,
-              selectedAlbum,
-              retryCount: uploadingImage.retryCount,
-              showButton: canEdit && !!onRetryUpload && !!selectedAlbum
-            });
-            return (
-              <div className="photo-state-overlay error">
-                <div className="state-icon">⚠️</div>
-                <span className="state-text">Error</span>
-                <span className="error-message">{uploadingImage.error}</span>
-                {canEdit && onRetryUpload && selectedAlbum ? (
-                  <button
-                    className="retry-upload-btn"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      info(`[PhotoGridItem] Retry button clicked for ${filename}`);
-                      onRetryUpload(filename, selectedAlbum);
-                    }}
-                    title={`Retry upload (${uploadingImage.retryCount || 0}/5 attempts)`}
-                  >
-                    🔄 Retry Upload
-                  </button>
-                ) : (
-                  <div style={{ fontSize: '0.7rem', marginTop: '0.5rem', color: '#999' }}>
-                    Debug: canEdit={String(canEdit)}, handler={String(!!onRetryUpload)}, album={String(!!selectedAlbum)}
-                  </div>
-                )}
-              </div>
-            );
-          })()}
+          {uploadingImage.state === 'error' && (
+            <div className="photo-state-overlay error">
+              <UploadError upload={uploadingImage} canEdit={canEdit} selectedAlbum={selectedAlbum} onRetryUpload={onRetryUpload} />
+            </div>
+          )}
         </>
       )}
 
-      {/* Photo info section (shown in list view, hidden during upload) */}
-      {isComplete && (
-        <div className="photo-info">
-          <div className="photo-title">
-            {photoData?.title || filename}
-          </div>
+      {isComplete && photoData && (photoData.optimizationError || photoData.aiError) && (
+        <div className="photo-error-badge optimization-error" title={photoData.optimizationError || photoData.aiError}>
+          {photoData.optimizationError ? t('albumsManager.optimizationFailed') : t('albumsManager.aiGenerationFailed')}
         </div>
       )}
 
-      {/* Error badges for completed photos */}
-      {isComplete && photoData?.optimizationError && (
-        <div className="photo-error-badge optimization-error" title={photoData.optimizationError}>
-          ⚠️ Optimization Failed
-        </div>
-      )}
-      {isComplete && photoData?.aiError && (
-        <div className="photo-error-badge ai-error" title={photoData.aiError}>
-          ⚠️ AI Failed
-        </div>
-      )}
-
-      {/* Action overlay for completed photos */}
-      {isComplete && canEdit && photoData && (
-        <div className="photo-overlay" onClick={handleOverlayClick}>
-          <div className="photo-actions">
-            <button
-              onClick={(e) => {
-                e.stopPropagation();
-                e.preventDefault();
-                if (onEdit) onEdit(photoData);
-              }}
-              onTouchEnd={(e) => {
-                e.stopPropagation();
-                e.preventDefault();
-                if (onEdit) onEdit(photoData);
-              }}
-              className="btn-edit-photo"
-              title={t('albumsManager.editMetadata')}
-              type="button"
-            >
-              <EditDocumentIcon width="16" height="16" />
-            </button>
-            {onMove && (
-              <button
-                onClick={(e) => {
-                  e.stopPropagation();
-                  e.preventDefault();
-                  const parts = photoData.id.split('/');
-                  const fname = parts.length > 1 ? parts[parts.length - 1] : parts[0];
-                  onMove(photoData.album, decodeURIComponent(fname), photoData.title, photoData.thumbnail, photoData.media_type);
-                }}
-                onTouchEnd={(e) => {
-                  e.stopPropagation();
-                  e.preventDefault();
-                  const parts = photoData.id.split('/');
-                  const fname = parts.length > 1 ? parts[parts.length - 1] : parts[0];
-                  onMove(photoData.album, decodeURIComponent(fname), photoData.title, photoData.thumbnail, photoData.media_type);
-                }}
-                className="btn-move-photo"
-                title={t('albumsManager.moveToAlbum')}
-                type="button"
-              >
-                <FolderArrowIcon width="16" height="16" />
-              </button>
-            )}
-            {photoData.optimizationError && onRetryOptimization && (
-              <button
-                onClick={(e) => {
-                  e.stopPropagation();
-                  e.preventDefault();
-                  const filename = photoData.id.split('/').pop() || photoData.id;
-                  onRetryOptimization(photoData.album, filename);
-                }}
-                onTouchEnd={(e) => {
-                  e.stopPropagation();
-                  e.preventDefault();
-                  const filename = photoData.id.split('/').pop() || photoData.id;
-                  onRetryOptimization(photoData.album, filename);
-                }}
-                className="btn-retry-photo"
-                title="Retry optimization"
-                type="button"
-              >
-                🔄
-              </button>
-            )}
-            {photoData.aiError && onRetryAI && (
-              <button
-                onClick={(e) => {
-                  e.stopPropagation();
-                  e.preventDefault();
-                  const filename = photoData.id.split('/').pop() || photoData.id;
-                  onRetryAI(photoData.album, filename);
-                }}
-                onTouchEnd={(e) => {
-                  e.stopPropagation();
-                  e.preventDefault();
-                  const filename = photoData.id.split('/').pop() || photoData.id;
-                  onRetryAI(photoData.album, filename);
-                }}
-                className="btn-retry-photo"
-                title="Retry AI title generation"
-                type="button"
-              >
-                🤖
-              </button>
-            )}
-            <button
-              onClick={(e) => {
-                e.stopPropagation();
-                e.preventDefault();
-                // Extract filename from ID (format: "album/filename.jpg")
-                const parts = photoData.id.split('/');
-                const filename = parts.length > 1 ? parts[parts.length - 1] : parts[0];
-                info('Delete photo:', { album: photoData.album, filename, id: photoData.id });
-                if (onDelete) onDelete(photoData.album, decodeURIComponent(filename), photoData.title, photoData.thumbnail, photoData.media_type);
-              }}
-              onTouchEnd={(e) => {
-                e.stopPropagation();
-                e.preventDefault();
-                // Extract filename from ID (format: "album/filename.jpg")
-                const parts = photoData.id.split('/');
-                const filename = parts.length > 1 ? parts[parts.length - 1] : parts[0];
-                info('Delete photo:', { album: photoData.album, filename, id: photoData.id });
-                if (onDelete) onDelete(photoData.album, decodeURIComponent(filename), photoData.title, photoData.thumbnail, photoData.media_type);
-              }}
-              className="btn-delete-photo"
-              title="Delete photo"
-              type="button"
-            >
-              <TrashIcon width="16" height="16" />
-            </button>
-          </div>
+      {draggable && photoData && (
+        <div className="photo-overlay">
+          <PhotoActions photo={photoData} view="grid" {...actions} />
         </div>
       )}
     </div>

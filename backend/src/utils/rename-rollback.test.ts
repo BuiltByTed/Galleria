@@ -96,3 +96,19 @@ test('rollbackRenamedPaths restores photos when optimized rename would have fail
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('rollbackRenamedPaths preserves a newly created original path', () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'galleria-rename-collision-'));
+  try {
+    const from = path.join(root, 'old');
+    const to = path.join(root, 'new');
+    mkdirSync(from);
+    mkdirSync(to);
+    writeFileSync(path.join(to, 'moved.jpg'), 'photo');
+    rollbackRenamedPaths([{ from, to }]);
+    assert.ok(existsSync(from));
+    assert.ok(existsSync(path.join(to, 'moved.jpg')));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

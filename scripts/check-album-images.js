@@ -4,16 +4,14 @@
  * Check what images are in a specific album
  */
 
-import { fileURLToPath } from 'url';
 import { createRequire } from 'module';
+import { dataDir } from './lib/files.js';
 import path from 'path';
 
 const require = createRequire(import.meta.url);
 const Database = require('better-sqlite3');
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-const DB_PATH = path.join(__dirname, '../data/gallery.db');
+const DB_PATH = path.join(dataDir, 'gallery.db');
 
 const albumName = process.argv[2];
 

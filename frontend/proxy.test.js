@@ -34,6 +34,7 @@ test('proxy preserves multipart bodies, cookies, redirects, ranges and streaming
   });
   const upstreamUrl = await listen(upstream);
   const app = express();
+  app.set('trust proxy', 'loopback');
   app.use(['/api', '/photos'], backendProxy(upstreamUrl));
   app.use('/notifications', backendProxy(upstreamUrl, url => url.replace('/notifications', '/api/push-notifications')));
   const server = http.createServer(app);
@@ -66,4 +67,36 @@ test('proxy preserves multipart bodies, cookies, redirects, ranges and streaming
   await reader.cancel();
   const notification = await fetch(`${url}/notifications/status?test=1`);
   assert.equal((await notification.json()).url, '/api/push-notifications/status?test=1');
+});
+
+test('proxy rebuilds public forwarding headers from the trusted connection', async t => {
+  const upstream = http.createServer((req, res) => res.end(JSON.stringify(req.headers)));
+  const upstreamUrl = await listen(upstream);
+  const app = express();
+  app.use('/api', backendProxy(upstreamUrl));
+  const server = http.createServer(app);
+  const url = await listen(server);
+  t.after(() => { server.closeAllConnections(); server.close(); upstream.closeAllConnections(); upstream.close(); });
+
+  const headers = {
+    'x-forwarded-host': 'untrusted.test, gallery.test',
+    'x-forwarded-proto': 'http, https',
+    'x-forwarded-for': '192.0.2.1, 203.0.113.2',
+    'x-real-ip': '192.0.2.1',
+    'x-meta-injection': 'true',
+  };
+  const direct = await (await fetch(url + '/api', { headers })).json();
+  assert.equal(direct['x-forwarded-host'], new URL(url).host);
+  assert.equal(direct['x-forwarded-proto'], 'http');
+  assert.equal(direct['x-forwarded-for'], '127.0.0.1');
+  assert.equal(direct['x-real-ip'], undefined);
+  assert.equal(direct['x-meta-injection'], undefined);
+
+  app.set('trust proxy', 'loopback');
+  const forwarded = await (await fetch(url + '/api', { headers })).json();
+  assert.equal(forwarded.host, 'gallery.test');
+  assert.equal(forwarded['x-forwarded-host'], 'gallery.test');
+  assert.equal(forwarded['x-forwarded-proto'], 'https');
+  assert.equal(forwarded['x-forwarded-for'], '203.0.113.2');
+  assert.equal((await fetch(url + '/api', { headers: { 'x-forwarded-host': 'invalid/path' } })).status, 400);
 });

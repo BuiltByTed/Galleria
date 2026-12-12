@@ -6,7 +6,8 @@
  * Removes keys from foreign language files that don't exist in English
  */
 
-import { readFileSync, writeFileSync, readdirSync } from "fs";
+import { deleteNestedKey, readLocale, writeJson } from "./translation-utils.js";
+import { readdirSync } from "fs";
 import { join, dirname } from "path";
 import { fileURLToPath } from "url";
 
@@ -31,39 +32,11 @@ function getAllKeys(obj, prefix = "", keys = []) {
 }
 
 /**
- * Delete key from nested object using dot notation path
- */
-function deleteNestedKey(obj, path) {
-  const keys = path.split(".");
-  const lastKey = keys.pop();
-  
-  let current = obj;
-  for (const key of keys) {
-    if (!(key in current)) return false;
-    current = current[key];
-  }
-  
-  if (lastKey in current) {
-    delete current[lastKey];
-    
-    // Clean up empty parent objects
-    if (Object.keys(current).length === 0 && keys.length > 0) {
-      deleteNestedKey(obj, keys.join("."));
-    }
-    
-    return true;
-  }
-  
-  return false;
-}
-
-/**
  * Process a single locale file
  */
 function processLocaleFile(filePath, lang, enKeys) {
   try {
-    const content = readFileSync(filePath, "utf8");
-    const data = JSON.parse(content);
+    const data = readLocale(filePath);
     
     const langKeys = getAllKeys(data);
     const extraKeys = langKeys.filter(key => !enKeys.has(key));
@@ -78,7 +51,7 @@ function processLocaleFile(filePath, lang, enKeys) {
       }
       
       if (deleted > 0) {
-        writeFileSync(filePath, JSON.stringify(data, null, 2) + "\n", "utf8");
+        writeJson(filePath, data);
         return { deleted, extraKeys, error: null };
       }
     }
@@ -98,7 +71,7 @@ function main() {
   console.log("╚════════════════════════════════════════════════════╝\n");
   
   // Load English as reference
-  const enData = JSON.parse(readFileSync(join(LOCALES_DIR, "en.json"), "utf8"));
+  const enData = readLocale(join(LOCALES_DIR, "en.json"));
   const enKeys = new Set(getAllKeys(enData));
   
   console.log(`Reference: en.json has ${enKeys.size} keys\n`);
@@ -117,6 +90,7 @@ function main() {
     const result = processLocaleFile(filePath, lang, enKeys);
     
     if (result.error) {
+      process.exitCode = 1;
       console.log(`  ❌ ${lang}.json - Error: ${result.error}`);
       results.push({ lang, deleted: 0, error: result.error });
       continue;

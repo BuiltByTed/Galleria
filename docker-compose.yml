@@ -16,16 +16,21 @@ services:
       - DOMAIN=${DOMAIN:-}
       - FRONTEND_DOMAIN=${FRONTEND_DOMAIN:-}
       - BACKEND_DOMAIN=${BACKEND_DOMAIN:-}
+      - API_URL=${API_URL:-}
+      - TRUSTED_PROXIES=${TRUSTED_PROXIES:-loopback,linklocal,uniquelocal}
+      - GALLERIA_INSTALL_ANALYTICS=${GALLERIA_INSTALL_ANALYTICS:-false}
       - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-}
-      - LOG_LEVEL=${LOG_LEVEL:-info}
+      - LOG_LEVEL=${LOG_LEVEL:-}
       - NVIDIA_VISIBLE_DEVICES=all
       - NVIDIA_DRIVER_CAPABILITIES=compute,video,utility
     volumes:
       - ${DATA_DIR:-~/galleria-data}:/data
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     # runtime: nvidia  # Uncomment if you have NVIDIA GPU + Container Toolkit
     healthcheck:
-      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost:3001/api/health"]
+      test: ["CMD", "curl", "--noproxy", "*", "--fail", "--silent", "--max-time", "5", "http://127.0.0.1:3000/api/health"]
       interval: 30s
       timeout: 10s
       retries: 3

@@ -1,222 +1,90 @@
-/**
- * Video List View component styles
- */
-
 .video-list-view {
   display: flex;
   flex-direction: column;
-  gap: 48px;
-  max-width: 1024px;
-  margin: 0 auto;
-  padding: 20px;
-  padding-top: 74px; /* Account for header (54px) + spacing (20px) */
+  gap: clamp(2rem, 5vw, 3.5rem);
   width: 100%;
+  max-width: 64rem;
+  margin: 54px auto 1.5rem;
+  color: #fafafa;
+}
+
+@media (max-width: 599px) {
+  .video-list-view { margin-block-start: 0; }
+}
+
+.video-back-link {
+  color: inherit;
+  align-self: flex-start;
+  text-underline-offset: 0.2em;
+  margin-block-end: -1rem;
 }
 
 .video-list-item {
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-  width: 100%;
+  display: grid;
+  gap: 0.875rem;
+  grid-template-columns: minmax(0, 1fr);
 }
 
 .video-player-wrapper {
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  max-height: 80vh;
   overflow: hidden;
-  background: #000;
-  border: 1px solid rgba(255, 255, 255, 0.2);
-  display: flex;
-  justify-content: center;
-  align-items: center;
-}
-
-.video-player-container {
-  position: relative;
-  width: 100%;
-  max-height: 85vh;
-  display: flex;
-  justify-content: center;
-  align-items: center;
-}
-
-.video-player-container img {
-  width: 100%;
-  height: auto;
-  max-height: 85vh;
-  object-fit: contain;
-  display: block;
-}
-
-.video-player-container.playing img {
-  opacity: 0 !important;
-}
-
-/* Video overlay - positioned on top of thumbnail background */
-.modal-video-overlay {
-  position: absolute;
-  top: 0;
-  left: 0;
-  width: 100%;
-  height: 100%;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  z-index: 5;
-  background: transparent;
-}
-
-/* Video play button overlay */
-.video-play-button-overlay {
-  position: absolute;
-  top: 50%;
-  left: 50%;
-  transform: translate(-50%, -50%);
-  background: rgba(0, 0, 0, 0.7);
-  border: none;
-  border-radius: 50%;
-  width: 100px;
-  height: 100px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  cursor: pointer;
-  transition: all 0.2s ease;
-  z-index: 10;
-  color: white;
-}
-
-.video-play-button-overlay:hover {
-  background: rgba(0, 0, 0, 0.85);
-  transform: translate(-50%, -50%) scale(1.1);
-}
-
-.video-play-button-overlay:active {
-  transform: translate(-50%, -50%) scale(0.95);
-}
-
-.video-info {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
+  border-radius: 0.5rem;
+  background: black;
 }
 
 .video-header {
   display: flex;
-  justify-content: space-between;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 16px;
+  gap: 0.75rem;
 }
 
 .video-title {
-  font-size: 1.5rem;
-  font-weight: 600;
-  color: #fff;
   margin: 0;
-  flex: 1;
-  line-height: 1.4;
-  min-width: 0;
-  word-wrap: break-word;
+  flex: 1 1 10rem;
+  font-size: clamp(1.15rem, 2vw, 1.5rem);
+  font-weight: 600;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.video-share-button,
+.video-copy-link {
+  padding: 0.625rem 0.875rem;
+  background: transparent;
+  border: 1px solid rgb(128 128 128 / 55%);
+  border-radius: 0.5rem;
+  color: inherit;
+  font: inherit;
 }
 
 .video-share-button {
-  display: flex;
+  display: inline-flex;
+  gap: 0.5rem;
   align-items: center;
-  gap: 8px;
-  padding: 8px 16px;
-  background: rgba(255, 255, 255, 0.1);
-  border: 1px solid rgba(255, 255, 255, 0.2);
-  border-radius: 4px;
-  color: #fff;
-  font-size: 0.9rem;
+  min-height: 44px;
   cursor: pointer;
-  transition: all 0.2s ease;
-  white-space: nowrap;
-  flex-shrink: 0;
 }
 
 .video-share-button:hover {
-  background: rgba(255, 255, 255, 0.15);
-  border-color: rgba(255, 255, 255, 0.3);
+  background: rgb(128 128 128 / 15%);
 }
 
-.video-share-button:active {
-  transform: scale(0.98);
-}
-
-.video-share-text {
-  font-weight: 500;
+.video-copy-link {
+  width: 100%;
 }
 
 .video-description {
   font-size: 1rem;
-  color: rgba(255, 255, 255, 0.8);
   line-height: 1.6;
   margin: 0;
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  opacity: 0.85;
 }
 
-/* Mobile styles */
-@media (max-width: 768px) {
-  .video-list-view {
-    gap: 32px;
-    padding: 16px;
-    padding-top: 74px; /* Account for header + spacing on mobile too */
-  }
-
-  .video-title {
-    font-size: 1.1rem;
-  }
-
-  .video-header {
-    flex-direction: row;
-    align-items: center;
-    gap: 12px;
-  }
-
-  .video-share-button {
-    padding: 6px 12px;
-    font-size: 0.85rem;
-    gap: 6px;
-    min-width: fit-content;
-  }
-  
-  .video-share-button svg {
-    width: 16px;
-    height: 16px;
-  }
-
-  .video-description {
-    font-size: 0.9rem;
-  }
+[data-photo-grid-theme="light"] .video-list-view {
+  color: #18181b;
 }
-
-/* Extra small mobile styles */
-@media (max-width: 600px) {
-  .video-list-view {
-    padding-top: 0px;
-  }
-}
-
-/* Photo Grid Light Theme */
-[data-photo-grid-theme="light"] .video-player-wrapper {
-  border-color: rgba(0, 0, 0, 0.2);
-}
-
-[data-photo-grid-theme="light"] .video-title {
-  color: #1e1e1e;
-}
-
-[data-photo-grid-theme="light"] .video-share-button {
-  background: rgba(0, 0, 0, 0.05);
-  border-color: rgba(0, 0, 0, 0.2);
-  color: #1e1e1e;
-}
-
-[data-photo-grid-theme="light"] .video-share-button:hover {
-  background: rgba(0, 0, 0, 0.1);
-  border-color: rgba(0, 0, 0, 0.3);
-}
-
-[data-photo-grid-theme="light"] .video-description {
-  color: rgba(0, 0, 0, 0.7);
-}
-

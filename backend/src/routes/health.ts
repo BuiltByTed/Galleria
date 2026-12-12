@@ -9,7 +9,8 @@ const router = Router();
 
 // Health check endpoint
 router.get('/api/health', (req, res) => {
+  res.set('Cache-Control', 'no-store');
   res.json({ status: 'ok', message: 'Server is running' });
 });
 
-export default router; 
+export default router;

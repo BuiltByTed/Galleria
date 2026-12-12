@@ -70,11 +70,12 @@
     },
     "auth": {
       "google": {
-        "clientId": "your-google-client-id",
-        "clientSecret": "your-google-client-secret"
+        "enabled": false,
+        "clientId": "",
+        "clientSecret": ""
       },
-      "sessionSecret": "your-session-secret-here",
-      "authorizedEmails": ["your-email@example.com"]
+      "sessionSecret": "",
+      "authorizedEmails": []
     }
   },
   "branding": {
@@ -91,30 +92,14 @@
     "scriptPath": "",
     "openobserve": {
       "enabled": false,
-      "endpoint": "https://log.yourdomain.com/api/",
-      "organization": "your-organization-id",
+      "endpoint": "",
+      "organization": "",
       "stream": "website",
-      "username": "your-username",
-      "password": "your-password"
+      "username": "",
+      "password": ""
     }
   },
   "externalLinks": [
-    {
-      "title": "My Blog",
-      "url": "https://blog.example.com"
-    },
-    {
-      "title": "Primes Benchmark",
-      "url": "/primes/"
-    },
-    {
-      "title": "YouTube",
-      "url": "https://youtube.com/@yourname"
-    },
-    {
-      "title": "GitHub",
-      "url": "https://github.com/yourusername/"
-    },
     {
       "title": "Login",
       "url": "/admin"

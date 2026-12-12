@@ -1,80 +1,44 @@
 #!/usr/bin/env node
+/** Offline reset of registered albums. Never delete unregistered folders or branding. */
+import fs from 'node:fs';
+import path from 'node:path';
+import Database from 'better-sqlite3';
+import { dataDir, mediaPath } from './lib/files.js';
 
-/**
- * Nuclear option: Delete all albums from database and disk
- * Fresh start
- */
+if (process.argv.length !== 3 || process.argv[2] !== '--confirm-delete-all-albums') {
+  console.error('Stop the gallery and back up storage before running with --confirm-delete-all-albums.');
+  process.exit(1);
+}
 
-import fs from 'fs';
-import path from 'path';
-import { fileURLToPath } from 'url';
-import { createRequire } from 'module';
-
-const require = createRequire(import.meta.url);
-const Database = require('better-sqlite3');
-
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-const DB_PATH = path.join(__dirname, '../data/gallery.db');
-const PHOTOS_DIR = path.join(__dirname, '../data/photos');
-const OPTIMIZED_DIR = path.join(__dirname, '../data/optimized');
-
-console.log('💣 NUCLEAR OPTION: Deleting all albums...\n');
-console.log('This will delete:');
-console.log('  - All database entries');
-console.log('  - All photos from data/photos/');
-console.log('  - All optimized images');
-console.log('\n⚠️  Press Ctrl+C now to cancel, or wait 5 seconds...');
-
-await new Promise(resolve => setTimeout(resolve, 5000));
-
-console.log('\n🔥 Starting deletion...\n');
-
-const db = new Database(DB_PATH);
-
+const db = new Database(path.join(dataDir, 'gallery.db'), { fileMustExist: true });
+const staging = fs.mkdtempSync(path.join(dataDir, '.delete-albums-'));
+const moved = [];
 try {
-  // Delete from database
-  console.log('📊 Clearing database...');
-  db.prepare('DELETE FROM image_metadata').run();
-  db.prepare('DELETE FROM albums WHERE name != "avatar.png"').run();
-  console.log('   ✅ Database cleared\n');
-
-  // Delete photo directories (except avatar.png)
-  console.log('📁 Deleting photo directories...');
-  const photoDirs = fs.readdirSync(PHOTOS_DIR, { withFileTypes: true })
-    .filter(d => d.isDirectory());
-  
-  for (const dir of photoDirs) {
-    const dirPath = path.join(PHOTOS_DIR, dir.name);
-    fs.rmSync(dirPath, { recursive: true, force: true });
-    console.log(`   🗑️  ${dir.name}`);
-  }
-
-  // Delete optimized directories
-  console.log('\n🖼️  Deleting optimized images...');
-  ['thumbnail', 'modal', 'download'].forEach(size => {
-    const sizeDir = path.join(OPTIMIZED_DIR, size);
-    if (fs.existsSync(sizeDir)) {
-      const dirs = fs.readdirSync(sizeDir, { withFileTypes: true })
-        .filter(d => d.isDirectory());
-      
-      for (const dir of dirs) {
-        const dirPath = path.join(sizeDir, dir.name);
-        fs.rmSync(dirPath, { recursive: true, force: true });
+  db.transaction(() => {
+    const albums = db.prepare('SELECT name FROM albums').pluck().all();
+    for (const album of albums) {
+      const directories = [
+        mediaPath('photos', album),
+        mediaPath('video', album),
+        ...['thumbnail', 'modal', 'download'].map(size => mediaPath('optimized', size, album))
+      ];
+      for (const directory of directories) {
+        const stat = fs.lstatSync(directory, { throwIfNoEntry: false });
+        if (!stat) continue;
+        if (!stat.isDirectory()) throw new Error('Unexpected album path type');
+        const staged = path.join(staging, String(moved.length));
+        fs.renameSync(directory, staged);
+        moved.push({ directory, staged });
       }
     }
-  });
-  console.log('   ✅ Optimized images cleared\n');
-
-  console.log('✨ All albums deleted!');
-  console.log('\n💡 Now:');
-  console.log('   1. Upload fresh albums via admin panel');
-  console.log('   2. Photo reordering will work perfectly');
-
+    db.exec('DELETE FROM image_metadata; DELETE FROM albums');
+  }).immediate();
 } catch (error) {
-  console.error('❌ Error:', error);
-  process.exit(1);
+  for (const { directory, staged } of moved.reverse()) fs.renameSync(staged, directory);
+  fs.rmdirSync(staging);
+  throw error;
 } finally {
   db.close();
 }
-
+fs.rmSync(staging, { recursive: true });
+console.log('Cleared registered albums. Regenerate static data before restarting the gallery.');

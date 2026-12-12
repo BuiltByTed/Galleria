@@ -54,7 +54,7 @@ const EventTypesTable: React.FC<EventTypesTableProps> = ({
               </tr>
             </thead>
             <tbody>
-              {events.map((event, index) => {
+              {(isExpanded ? events : events.slice(0, 5)).map((event, index) => {
                 const percentage = totalEvents > 0 
                   ? ((event.count / totalEvents) * 100).toFixed(1)
                   : '0';
@@ -66,7 +66,9 @@ const EventTypesTable: React.FC<EventTypesTableProps> = ({
                       onClick={() => onToggleRow(index)}
                       style={{ cursor: 'pointer' }}
                     >
-                      <td className="event-type">{event.event_type}</td>
+                      <td className="event-type">
+                        <button type="button" className="metric-row-toggle" aria-expanded={expanded}>{event.event_type || t('common.unknown')}</button>
+                      </td>
                       <td className="text-right">{formatNumber(event.count)}</td>
                       <td className="text-right">{percentage}%</td>
                     </tr>
@@ -94,12 +96,14 @@ const EventTypesTable: React.FC<EventTypesTableProps> = ({
           </table>
         </div>
       </div>
-      <button 
-        className="view-more-btn" 
+      {events.length > 5 && <button
+        type="button"
+        aria-expanded={isExpanded}
+        className="view-more-btn"
         onClick={onToggleTable}
       >
         {isExpanded ? t('metrics.viewLess') : t('metrics.viewMore')}
-      </button>
+      </button>}
     </>
   );
 };

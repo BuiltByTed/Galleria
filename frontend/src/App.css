@@ -19,9 +19,8 @@
 
 body {
   margin: 0;
-  min-width: 320px;
   min-height: 100vh;
-  font-family: 'Arial', sans-serif;
+  font-family: inherit;
   line-height: 1.6;
   color: var(--text-color);
   background-color: #1e1e1e;
@@ -52,6 +51,7 @@ body {
 }
 
 .main-content-title {
+  overflow-wrap: anywhere;
   display: none;
   color: white;
   text-align: center;
@@ -76,12 +76,7 @@ body {
   gap: 1rem;
 }
 
-.rate-limit-icon {
-  font-size: 4rem;
-  margin-bottom: 1rem;
-}
-
-.rate-limit-error h2 {
+.rate-limit-error h1 {
   color: #ffffff;
   font-size: 2rem;
   margin-bottom: 0.5rem;
@@ -117,72 +112,6 @@ body {
   transform: translateY(0);
 }
 
-.backend-error {
-  color: #ffffff;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  min-height: 60vh;
-  gap: 1rem;
-  padding: 2rem;
-}
-
-.error-icon-large {
-  font-size: 3rem;
-  margin-bottom: 0.5rem;
-  animation: shake 0.5s ease-in-out;
-}
-
-@keyframes shake {
-  0%, 100% { transform: translateX(0); }
-  25% { transform: translateX(-10px); }
-  75% { transform: translateX(10px); }
-}
-
-.backend-error h2 {
-  color: #ffffff;
-  font-size: 1.8rem;
-  margin-bottom: 0.5rem;
-  font-weight: 700;
-}
-
-.backend-error .error-description {
-  color: #cccccc;
-  font-size: 1.3rem;
-  margin: 0.5rem 0;
-  font-weight: 500;
-}
-
-.backend-error .error-details {
-  color: #999999;
-  font-size: 1rem;
-  margin: 1rem 0;
-  font-family: 'Courier New', monospace;
-  background-color: rgba(255, 255, 255, 0.05);
-  padding: 0.75rem 1.5rem;
-  border-radius: 8px;
-  border: 1px solid rgba(255, 255, 255, 0.1);
-}
-
-.footer-wrapper {
-  opacity: 0;
-  visibility: hidden;
-  transform: translateY(20px);
-  transition: opacity 0.6s ease, transform 0.6s ease, visibility 0.6s, height 0s 0.6s;
-  margin-top: auto;
-  height: 0;
-  overflow: hidden;
-}
-
-.footer-wrapper.visible {
-  opacity: 1;
-  visibility: visible;
-  transform: translateY(0);
-  height: auto;
-  transition: opacity 0.6s ease, transform 0.6s ease, visibility 0.6s;
-}
-
 @media (max-width: 768px) {
   .main-content {
     padding: 0.75rem;
@@ -191,12 +120,6 @@ body {
   /* Remove excessive height on admin pages on mobile */
   .main-content:has(.admin-portal) {
     min-height: auto;
-  }
-}
-
-@media (max-width: 511px) {
-  .main-content {
-    margin-top: calc(54px + env(safe-area-inset-top, 0px));
   }
 }
 
@@ -209,50 +132,6 @@ body {
   .main-content-title {
     display: block;
   }
-}
-
-@media (max-width: 480px) {
-  .main-content {
-    padding-bottom: 2rem;
-  }
-}
-
-/* Albums list styles */
-.albums-list-content {
-  padding: 1rem;
-  text-align: center;
-  width: 100%;
-}
-
-.albums-list-content h3 {
-  color: white;
-  margin-bottom: 1rem;
-  font-size: 1.5rem;
-}
-
-.albums-buttons {
-  display: grid;
-  grid-template-columns: repeat(2, 1fr);
-  gap: 0.5rem;
-  align-items: center;
-  padding: 0 0.5rem;
-}
-
-.album-button {
-  background: rgba(255, 255, 255, 0.1);
-  color: white;
-  padding: 0.25rem 0.5rem;
-  border-radius: 4px;
-  text-decoration: none;
-  transition: all 0.2s ease;
-  width: 100%;
-  text-align: center;
-  font-size: 0.9rem;
-}
-
-.album-button:hover {
-  background: rgba(255, 255, 255, 0.2);
-  transform: translateY(-2px);
 }
 
 /* Photo Grid Light Theme - Only affects public pages (homepage/albums), not admin */
@@ -273,15 +152,19 @@ body {
   color: #1e1e1e;
 }
 
-[data-photo-grid-theme="light"] .albums-list-content h3 {
+html {
+  scroll-padding-top: calc(64px + env(safe-area-inset-top, 0px));
+}
+
+[data-photo-grid-theme="light"] .rate-limit-error :is(h1, p) {
   color: #1e1e1e;
 }
 
-[data-photo-grid-theme="light"] .album-button {
-  background: rgba(0, 0, 0, 0.1);
-  color: #1e1e1e;
-}
-
-[data-photo-grid-theme="light"] .album-button:hover {
-  background: rgba(0, 0, 0, 0.2);
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    scroll-behavior: auto !important;
+    transition-duration: 0.01ms !important;
+  }
 }

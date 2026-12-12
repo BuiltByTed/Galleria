@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "lint": "eslint .",
-    "test": "TS_NODE_PROJECT=tsconfig.app.json TS_NODE_TRANSPILE_ONLY=true node --test --loader ts-node/esm src/components/AdminPortal/AlbumsManager/handlers/optimizationStreamState.test.ts && TS_NODE_PROJECT=tsconfig.test.json TS_NODE_TRANSPILE_ONLY=true node --test --loader ts-node/esm tests/*.test.ts && vitest run src/App.test.tsx src/components/SetupWizard/SetupWizard.test.tsx",
+    "test": "node ../scripts/run-typescript-tests.mjs src tests && vitest run",
     "preview": "vite preview",
     "start": "node server.js"
   },
@@ -15,11 +15,10 @@
     "@dnd-kit/core": "^6.3.1",
     "@dnd-kit/sortable": "^10.0.0",
     "@dnd-kit/utilities": "^3.2.2",
-    "@simplewebauthn/browser": "^13.2.2",
-    "@types/leaflet": "^1.9.21",
+    "@simplewebauthn/browser": "^13.3.0",
     "express": "^5.1.0",
     "hls.js": "^1.6.15",
-    "i18next": "^25.6.3",
+    "i18next": "^26.7.2",
     "i18next-browser-languagedetector": "^8.2.0",
     "leaflet": "^1.9.4",
     "md5": "^2.3.0",
@@ -27,13 +26,14 @@
     "react-dom": "^19.0.0",
     "react-i18next": "^16.3.4",
     "react-leaflet": "^5.0.0",
-    "react-router-dom": "^7.5.2",
+    "react-router-dom": "^7.18.7",
     "recharts": "^3.3.0"
   },
   "devDependencies": {
     "@eslint/js": "^9.22.0",
     "@testing-library/dom": "^10.4.0",
     "@testing-library/react": "^16.3.0",
+    "@types/leaflet": "^1.9.21",
     "@types/md5": "^2.3.6",
     "@types/react": "^19.0.10",
     "@types/react-dom": "^19.0.4",
@@ -44,10 +44,10 @@
     "globals": "^16.0.0",
     "jsdom": "^26.1.0",
     "rollup-plugin-visualizer": "^6.0.5",
-    "ts-node": "^10.9.2",
+    "tsx": "4.23.15",
     "typescript": "^5.8.3",
-    "typescript-eslint": "^8.26.1",
-    "vite": "^6.3.1",
-    "vitest": "^3.2.4"
+    "typescript-eslint": "^8.75.0",
+    "vite": "^6.4.6",
+    "vitest": "^4.1.12"
   }
 }

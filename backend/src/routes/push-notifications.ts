@@ -1,6 +1,6 @@
 /**
  * Push Notifications Routes
- * 
+ *
  * API endpoints for managing Web Push API subscriptions.
  * Only accessible to managers and admins (users who can run processing jobs).
  */
@@ -9,8 +9,9 @@ import express from 'express';
 import webPush from 'web-push';
 import fs from 'fs';
 import { join } from 'path';
+import { publicSiteUrl } from '../../../shared/deployment.js';
 import { csrfProtection } from '../security.js';
-import { requireManager } from '../auth/middleware.js';
+import { requireAdmin, requireManager } from '../auth/middleware.js';
 import {
   initializePushNotifications,
   isPushNotificationsEnabled,
@@ -19,16 +20,30 @@ import {
   removeSubscription,
   getUserSubscriptions,
   sendNotificationToUser,
-  type PushSubscription
+  isValidSubscription
 } from '../push-notifications.js';
-import { reloadConfig } from '../config.js';
+import { DATA_DIR, getCurrentConfig, reloadConfig } from '../config.js';
+import { SECRET_MASK } from '../utils/config-secrets.js';
+import { writeConfig } from '../utils/write-config.js';
 import { getDatabase } from '../database.js';
-import { info, error, warn } from '../utils/logger.js';
+import { info, error } from '../utils/logger.js';
 import { translateNotification } from '../i18n-backend.js';
 
 const router = express.Router();
 
-// Note: initializePushNotifications() is called from server.ts after database initialization
+function vapidContact(subject: unknown, login: string): string {
+  // Keep a configured contact on rotation. Local accounts can have usernames
+  // instead of email addresses, so prefer the public site for those accounts.
+  const fallback = 'mailto:admin@example.com';
+  if (typeof subject === 'string' && subject !== fallback && /^(?:mailto:|https:\/\/)/.test(subject)) {
+    try {
+      return new URL(subject).href;
+    } catch { /* Replace a malformed contact when regenerating keys. */ }
+  }
+  if (/^[^\s@]+@[^\s@]+$/.test(login)) return `mailto:${login}`;
+  const site = publicSiteUrl(getCurrentConfig());
+  return site.startsWith('https://') ? site : fallback;
+}
 
 /**
  * GET /api/push-notifications/config
@@ -39,7 +54,7 @@ router.get('/config', requireManager, (req, res) => {
   const enabled = isPushNotificationsEnabled();
   const vapidPublicKey = enabled ? getVapidPublicKey() : null;
 
-  res.json({
+  res.set('Cache-Control', 'private, no-store').json({
     enabled,
     vapidPublicKey
   });
@@ -58,9 +73,9 @@ router.post('/subscribe', csrfProtection, requireManager, (req, res) => {
     });
   }
 
-  const { subscription } = req.body;
-  
-  if (!subscription || !subscription.endpoint || !subscription.keys) {
+  const subscription = req.body?.subscription;
+
+  if (!isValidSubscription(subscription)) {
     return res.status(400).json({
       success: false,
       message: 'Invalid subscription object'
@@ -71,25 +86,24 @@ router.post('/subscribe', csrfProtection, requireManager, (req, res) => {
   const userAgent = req.headers['user-agent'] || 'Unknown';
 
   try {
-    const success = saveSubscription(userId, subscription as PushSubscription, userAgent);
-    
+    const success = saveSubscription(userId, subscription, userAgent);
+
     if (success) {
-      info(`[PushNotifications] User ${(req.user as any).email} subscribed to push notifications`);
       res.json({
         success: true,
         message: 'Subscription saved successfully'
       });
     } else {
-      res.status(500).json({
+      res.status(409).json({
         success: false,
-        message: 'Failed to save subscription'
+        message: 'Subscription already in use. Unsubscribe this device and try again.'
       });
     }
-  } catch (err: any) {
+  } catch (err) {
     error('[PushNotifications] Error saving subscription:', err);
     res.status(500).json({
       success: false,
-      message: err.message || 'Internal server error'
+      message: 'Internal server error'
     });
   }
 });
@@ -100,9 +114,9 @@ router.post('/subscribe', csrfProtection, requireManager, (req, res) => {
  * Only accessible to managers and admins
  */
 router.post('/unsubscribe', csrfProtection, requireManager, (req, res) => {
-  const { endpoint } = req.body;
-  
-  if (!endpoint) {
+  const endpoint = req.body?.endpoint;
+
+  if (typeof endpoint !== 'string' || !endpoint || endpoint.length > 4096) {
     return res.status(400).json({
       success: false,
       message: 'Endpoint is required'
@@ -110,10 +124,9 @@ router.post('/unsubscribe', csrfProtection, requireManager, (req, res) => {
   }
 
   try {
-    const success = removeSubscription(endpoint);
-    
+    const success = removeSubscription((req.user as any).id, endpoint);
+
     if (success) {
-      info(`[PushNotifications] User ${(req.user as any).email} unsubscribed from push notifications`);
       res.json({
         success: true,
         message: 'Subscription removed successfully'
@@ -124,11 +137,11 @@ router.post('/unsubscribe', csrfProtection, requireManager, (req, res) => {
         message: 'Subscription not found'
       });
     }
-  } catch (err: any) {
+  } catch (err) {
     error('[PushNotifications] Error removing subscription:', err);
     res.status(500).json({
       success: false,
-      message: err.message || 'Internal server error'
+      message: 'Internal server error'
     });
   }
 });
@@ -142,19 +155,19 @@ router.get('/subscriptions', requireManager, (req, res) => {
   try {
     const userId = (req.user as any).id;
     const subscriptions = getUserSubscriptions(userId);
-    
+
     // Return just the endpoints (don't expose keys to client)
-    const endpoints = subscriptions.map(sub => sub.endpoint);
-    
-    res.json({
+    const endpoints = subscriptions.filter(isValidSubscription).map(sub => sub.endpoint);
+
+    res.set('Cache-Control', 'private, no-store').json({
       success: true,
       subscriptions: endpoints
     });
-  } catch (err: any) {
+  } catch (err) {
     error('[PushNotifications] Error fetching subscriptions:', err);
     res.status(500).json({
       success: false,
-      message: err.message || 'Internal server error'
+      message: 'Internal server error'
     });
   }
 });
@@ -163,60 +176,52 @@ router.get('/subscriptions', requireManager, (req, res) => {
  * POST /api/push-notifications/generate-keys
  * Generate new VAPID keys (admin only)
  */
-router.post('/generate-keys', csrfProtection, requireManager, (req, res) => {
+router.post('/generate-keys', csrfProtection, requireAdmin, (req, res) => {
   try {
-    const keys = webPush.generateVAPIDKeys();
-    
-    // Get first admin user's email from database
-    const db = getDatabase();
-    const adminUser = db.prepare(`
-      SELECT email FROM users 
-      WHERE role = 'admin' 
-      ORDER BY id ASC 
-      LIMIT 1
-    `).get() as { email: string } | undefined;
-    
-    const adminEmail = adminUser?.email || 'admin@example.com';
-    info(`[PushNotifications] VAPID keys generated, using admin email: ${adminEmail}`);
-    
-    // Auto-save keys to config.json (at project root, not backend folder)
-    const configPath = join(process.cwd(), '..', 'data', 'config.json');
+    const configPath = join(DATA_DIR, 'config.json');
     const configData = JSON.parse(fs.readFileSync(configPath, 'utf8'));
-    
-    if (!configData.pushNotifications) {
-      configData.pushNotifications = {};
+    // A stale settings tab must not invalidate devices registered since it opened.
+    const expected = req.body?.expectedPublicKey;
+    if (expected !== undefined && expected !== (configData.pushNotifications?.vapidPublicKey || '')) {
+      return res.status(409).json({
+        success: false,
+        message: 'The push keys have changed. Reload settings before generating new keys.'
+      });
     }
-    
-    configData.pushNotifications.enabled = true;
-    configData.pushNotifications.vapidPublicKey = keys.publicKey;
-    configData.pushNotifications.vapidPrivateKey = keys.privateKey;
-    configData.pushNotifications.vapidSubject = `mailto:${adminEmail}`;
-    
-    fs.writeFileSync(configPath, JSON.stringify(configData, null, 2), 'utf8');
-    
-    // Reload config in memory
-    reloadConfig();
-    
-    // Re-initialize push notifications with new keys
-    initializePushNotifications();
-    
+
+    const keys = webPush.generateVAPIDKeys();
+    const db = getDatabase();
+    const vapidSubject = vapidContact(configData.pushNotifications?.vapidSubject, (req.user as any).email);
+    configData.pushNotifications = {
+      ...configData.pushNotifications,
+      enabled: true,
+      vapidPublicKey: keys.publicKey,
+      vapidPrivateKey: keys.privateKey,
+      vapidSubject
+    };
+    writeConfig(configPath, configData);
+    if (!reloadConfig().success || !initializePushNotifications()) {
+      throw new Error('Failed to activate VAPID keys');
+    }
+
     // Clear all existing subscriptions since they're now invalid with new VAPID keys
     const deleteStmt = db.prepare('DELETE FROM push_subscriptions');
     const deleteResult = deleteStmt.run();
     info(`[PushNotifications] Cleared ${deleteResult.changes} existing subscription(s) - users will need to re-subscribe`);
-    
+
     res.json({
       success: true,
       publicKey: keys.publicKey,
-      privateKey: keys.privateKey,
-      vapidSubject: `mailto:${adminEmail}`,
+      // Subsequent settings saves restore this mask from the on-disk secret.
+      privateKey: SECRET_MASK,
+      vapidSubject,
       clearedSubscriptions: deleteResult.changes
     });
-  } catch (err: any) {
+  } catch (err) {
     error('[PushNotifications] Error generating VAPID keys:', err);
     res.status(500).json({
       success: false,
-      message: err.message || 'Failed to generate VAPID keys'
+      message: 'Failed to generate VAPID keys'
     });
   }
 });
@@ -237,11 +242,11 @@ router.post('/test', csrfProtection, requireManager, async (req, res) => {
   try {
     const userId = (req.user as any).id;
     const userName = (req.user as any).name || (req.user as any).email;
-    
+
     const title = await translateNotification('notifications.backend.testNotificationTitle', { userName });
     const body = await translateNotification('notifications.backend.testNotificationBody', { userName });
-    
-    await sendNotificationToUser(userId, {
+
+    const sent = await sendNotificationToUser(userId, {
       title,
       body,
       icon: '/icon-192.png',
@@ -249,21 +254,25 @@ router.post('/test', csrfProtection, requireManager, async (req, res) => {
       tag: 'test-notification',
       requireInteraction: false
     });
-    
-    info(`[PushNotifications] Test notification sent to user ${(req.user as any).email}`);
-    
+
+    if (sent === 0) {
+      return res.status(409).json({
+        success: false,
+        message: 'No device accepted the notification. Check your subscription and try again.'
+      });
+    }
+
     res.json({
       success: true,
       message: 'Test notification sent'
     });
-  } catch (err: any) {
+  } catch (err) {
     error('[PushNotifications] Error sending test notification:', err);
     res.status(500).json({
       success: false,
-      message: err.message || 'Failed to send test notification'
+      message: 'Failed to send test notification'
     });
   }
 });
 
 export default router;
-

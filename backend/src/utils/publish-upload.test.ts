@@ -10,6 +10,26 @@ import path from "node:path";
 import test from "node:test";
 import { publishUploadWithoutOverwrite } from "./publish-upload.js";
 
+test("JPEG and multiple video formats reserve distinct poster names", async () => {
+  const album = mkdtempSync(path.join(tmpdir(), "galleria-poster-"));
+  try {
+    const staged = path.join(album, ".staged");
+    writeFileSync(staged, "new");
+    writeFileSync(path.join(album, "Trip.MOV"), "existing");
+    const uploads = await Promise.all(["Trip.mp4", "Trip.jpg", "Trip.webm", "Trip.png"].map(
+      filename => publishUploadWithoutOverwrite(staged, album, filename)
+    ));
+    assert.deepEqual(uploads.map(upload => upload.filename), [
+      "Trip 2.mp4", "Trip 3.jpg", "Trip 4.webm", "Trip.png",
+    ]);
+    assert.equal(readFileSync(path.join(album, "Trip.MOV"), "utf8"), "existing");
+    await assert.rejects(publishUploadWithoutOverwrite(staged, album, "../unsafe.jpg"));
+    await assert.rejects(publishUploadWithoutOverwrite(staged, album, "other\\unsafe.jpg"));
+  } finally {
+    rmSync(album, { recursive: true, force: true });
+  }
+});
+
 test("publishUploadWithoutOverwrite preserves an existing normalized filename", async () => {
   const albumPath = mkdtempSync(path.join(tmpdir(), "galleria-publish-upload-"));
 

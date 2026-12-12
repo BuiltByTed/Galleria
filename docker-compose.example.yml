@@ -21,11 +21,14 @@ services:
       # Legacy split-domain settings remain supported.
       - FRONTEND_DOMAIN=${FRONTEND_DOMAIN:-}
       - BACKEND_DOMAIN=${BACKEND_DOMAIN:-}
+      - API_URL=${API_URL:-}
+      - TRUSTED_PROXIES=${TRUSTED_PROXIES:-loopback,linklocal,uniquelocal}
+      - GALLERIA_INSTALL_ANALYTICS=${GALLERIA_INSTALL_ANALYTICS:-false}
       # Optional: Additional allowed origins (comma-separated)
       - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-}
       # Optional: Logging level (error, warn, info, debug, verbose)
-      - LOG_LEVEL=${LOG_LEVEL:-info}
-      
+      - LOG_LEVEL=${LOG_LEVEL:-}
+
       # NVIDIA GPU support for hardware video encoding
       # Uncomment these lines if you have an NVIDIA GPU and want hardware acceleration
       # You must also uncomment the 'runtime: nvidia' line below
@@ -33,18 +36,19 @@ services:
       # - NVIDIA_DRIVER_CAPABILITIES=compute,video,utility
     volumes:
       # Mount your data directory (photos, database, config, etc.)
-      - ${DATA_DIR:-/path/to/your/data}:/data
+      - ${DATA_DIR:-~/galleria-data}:/data
     restart: unless-stopped
-    
+    security_opt:
+      - no-new-privileges:true
+
     # Uncomment this line to enable NVIDIA GPU support for hardware video encoding
     # Requires: NVIDIA Docker runtime (nvidia-docker2) installed on host
     # Install: https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/install-guide.html
     # runtime: nvidia
-    
+
     healthcheck:
-      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost:3001/api/health"]
+      test: ["CMD", "curl", "--noproxy", "*", "--fail", "--silent", "--max-time", "5", "http://127.0.0.1:3000/api/health"]
       interval: 30s
       timeout: 10s
       retries: 3
       start_period: 40s
-

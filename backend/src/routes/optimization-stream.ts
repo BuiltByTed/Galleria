@@ -1,17 +1,13 @@
-/**
- * Optimization Stream Route
- * Provides a single SSE endpoint for tracking all photo optimizations
- */
-
+/** Shared upload progress stream and bounded image optimization queue. */
 import express from 'express';
-import { spawn, ChildProcess } from 'child_process';
-import path from 'path';
-import { requireAuth } from '../auth/middleware.js';
-import { error, warn, info, debug, verbose } from '../utils/logger.js';
+import { spawn } from 'node:child_process';
+import { createInterface } from 'node:readline';
+import { DATA_DIR } from '../config.js';
+import { currentSessionUser, requireManager } from '../auth/middleware.js';
+import { error } from '../utils/logger.js';
 
 const router = express.Router();
 
-// Track ongoing optimization jobs
 interface OptimizationJob {
   album: string;
   filename: string;
@@ -21,15 +17,12 @@ interface OptimizationJob {
   title?: string;
   message?: string;
   startTime: number;
+  finishedAt?: number;
 }
 
-// Map of jobId -> OptimizationJob
 const optimizationJobs = new Map<string, OptimizationJob>();
-
-// Set of all connected SSE clients
 const clients = new Set<express.Response>();
 
-// Job queue for sequential optimization
 interface QueuedJob {
   jobId: string;
   album: string;
@@ -37,249 +30,140 @@ interface QueuedJob {
   scriptPath: string;
   projectRoot: string;
   onProgress: (progress: number) => void;
-  onComplete: () => void;
+  onComplete: () => Promise<void> | void;
   onError: (error: string) => void;
 }
 
 const optimizationQueue: QueuedJob[] = [];
-const activeJobs: Set<ChildProcess> = new Set();
-const MAX_CONCURRENT_JOBS = 4; // Reduced from 8 to prevent memory exhaustion
+const MAX_CONCURRENT_JOBS = 4;
+let activeJobs = 0;
 
-/**
- * Broadcast update to all connected clients
- */
 export function broadcastOptimizationUpdate(jobId: string, update: Partial<OptimizationJob>) {
-  const job = optimizationJobs.get(jobId);
-  if (job) {
-    Object.assign(job, update);
-  } else {
-    // Create new job if it doesn't exist
-    optimizationJobs.set(jobId, {
-      album: update.album!,
-      filename: update.filename!,
-      progress: update.progress || 0,
-      state: update.state || 'optimizing',
-      startTime: Date.now(),
-      ...update
-    });
-  }
-  
-  // Broadcast to all clients
-  const message = JSON.stringify({
-    type: 'optimization-update',
-    jobId,
-    ...optimizationJobs.get(jobId)
-  });
-  
-  clients.forEach(client => {
-    try {
+  const job: OptimizationJob = {
+    album: update.album!,
+    filename: update.filename!,
+    progress: 0,
+    state: 'optimizing',
+    startTime: Date.now(),
+    ...optimizationJobs.get(jobId),
+    ...update
+  };
+  job.finishedAt = job.state === 'complete' || job.state === 'error' ? Date.now() : undefined;
+  optimizationJobs.set(jobId, job);
+
+  const message = JSON.stringify({ type: 'optimization-update', jobId, ...job });
+  for (const client of clients) {
+    if (client.destroyed || client.writableEnded || client.writableLength > 2 * 1024 * 1024) {
+      clients.delete(client);
+      client.destroy();
+    } else {
       client.write(`data: ${message}\n\n`);
-    } catch (err) {
-      // Client disconnected, will be cleaned up
     }
-  });
-}
-
-/**
- * Process the optimization queue (up to MAX_CONCURRENT_JOBS at a time)
- */
-async function processQueue() {
-  // Process jobs while we have space and jobs in queue
-  while (activeJobs.size < MAX_CONCURRENT_JOBS && optimizationQueue.length > 0) {
-    const job = optimizationQueue.shift()!;
-
-    // info(`[OptimizationStream] Starting ${job.jobId} (${activeJobs.size + 1}/${MAX_CONCURRENT_JOBS} active, ${optimizationQueue.length} queued)`);
-
-    // Update job state to optimizing
-    broadcastOptimizationUpdate(job.jobId, {
-      album: job.album,
-      filename: job.filename,
-      progress: 0,
-      state: 'optimizing'
-    });
-
-    // Spawn optimization process with DATA_DIR environment variable
-    const childProcess = spawn('node', [job.scriptPath, job.album, job.filename], {
-      cwd: job.projectRoot,
-      env: {
-        ...process.env,
-        DATA_DIR: process.env.DATA_DIR || path.join(job.projectRoot, 'data')
-      }
-    });
-
-    activeJobs.add(childProcess);
-
-    // Only one terminal path may call onError/onComplete + processQueue.
-    // Timeout kill still emits `close`; without this flag both paths double-fire.
-    let finished = false;
-    let timeout: ReturnType<typeof setTimeout> | undefined;
-    const finishJob = (handler: () => void) => {
-      if (finished) return;
-      finished = true;
-      if (timeout !== undefined) clearTimeout(timeout);
-      activeJobs.delete(childProcess);
-      handler();
-      processQueue();
-    };
-
-    // Add timeout to prevent hung processes (5 minutes)
-    timeout = setTimeout(() => {
-      error(`[OptimizationStream] Job ${job.jobId} timed out after 5 minutes, killing process`);
-      // Kill first so the process begins exiting; finishJob guards the subsequent close.
-      childProcess.kill('SIGTERM');
-      finishJob(() => {
-        job.onError('Optimization timed out');
-      });
-    }, 5 * 60 * 1000);
-
-    // Handle stdout for progress updates
-    childProcess.stdout?.on('data', (data) => {
-      const lines = data.toString().split('\n');
-      lines.forEach((line: string) => {
-        if (line.trim() && line.startsWith('PROGRESS:')) {
-          const parts = line.substring(9).split(':');
-          const progress = parseInt(parts[0]);
-          job.onProgress(progress);
-        }
-      });
-    });
-
-    // Handle stderr
-    childProcess.stderr?.on('data', (data) => {
-      const errorOutput = data.toString().trim();
-      if (errorOutput) {
-        error(`[${job.album}/${job.filename}] Optimization stderr:`, errorOutput);
-      }
-    });
-
-    // Handle completion
-    childProcess.on('close', (code) => {
-      finishJob(() => {
-        if (code === 0) {
-          job.onComplete();
-          // info(`[OptimizationStream] Completed ${job.jobId} (${activeJobs.size}/${MAX_CONCURRENT_JOBS} active, ${optimizationQueue.length} queued)`);
-        } else {
-          job.onError(`Optimization failed with code ${code}`);
-          error(`[OptimizationStream] Failed ${job.jobId} with code ${code} (${activeJobs.size}/${MAX_CONCURRENT_JOBS} active, ${optimizationQueue.length} queued)`);
-        }
-      });
-    });
-
-    // Handle errors
-    childProcess.on('error', (err) => {
-      finishJob(() => {
-        error(`[OptimizationStream] Error in job ${job.jobId}:`, err);
-        job.onError(err.message);
-      });
-    });
   }
 }
 
-/**
- * Add optimization job to queue
- */
+function optimize(job: QueuedJob): Promise<void> {
+  return new Promise((resolve, reject) => {
+    broadcastOptimizationUpdate(job.jobId, { state: 'optimizing' });
+    const child = spawn(process.execPath, [job.scriptPath, job.album, job.filename], {
+      cwd: job.projectRoot,
+      env: { ...process.env, DATA_DIR },
+      timeout: 5 * 60 * 1000,
+      killSignal: 'SIGKILL'
+    });
+
+    createInterface({ input: child.stdout, crlfDelay: Infinity }).on('line', line => {
+      const match = line.match(/^PROGRESS:(\d+):/);
+      if (match && Number(match[1]) <= 100) job.onProgress(Number(match[1]));
+    });
+    child.stderr.on('data', data => error('[OptimizationStream]', data.toString().trim()));
+
+    // Node can emit both error and close. A single Promise settles only once.
+    child.once('error', reject);
+    child.once('close', (code, signal) => {
+      if (code === 0) resolve();
+      else reject(new Error(signal === 'SIGKILL' ? 'Optimization timed out' : 'Optimization failed'));
+    });
+  });
+}
+
+function processQueue() {
+  while (activeJobs < MAX_CONCURRENT_JOBS && optimizationQueue.length) {
+    const job = optimizationQueue.shift()!;
+    activeJobs++;
+    optimize(job)
+      .then(() => job.onComplete())
+      .catch(err => {
+        error(`[OptimizationStream] Failed ${job.jobId}:`, err);
+        job.onError(err?.message === 'Optimization timed out' ? err.message : 'Optimization failed');
+      })
+      .finally(() => {
+        activeJobs--;
+        processQueue();
+      });
+  }
+}
+
 export function queueOptimizationJob(
   jobId: string,
   album: string,
   filename: string,
   scriptPath: string,
   projectRoot: string,
-  onProgress: (progress: number) => void,
-  onComplete: () => void,
-  onError: (error: string) => void
+  onProgress: QueuedJob['onProgress'],
+  onComplete: QueuedJob['onComplete'],
+  onError: QueuedJob['onError']
 ) {
-  // Add to queue
-  optimizationQueue.push({
-    jobId,
-    album,
-    filename,
-    scriptPath,
-    projectRoot,
-    onProgress,
-    onComplete,
-    onError
-  });
-
-  // Set initial state as queued
-  broadcastOptimizationUpdate(jobId, {
-    album,
-    filename,
-    progress: 0,
-    state: 'queued'
-  });
-
-  // info(`[OptimizationStream] Added ${jobId} to queue (position: ${optimizationQueue.length})`);
-
-  // Start processing if not already running
+  optimizationQueue.push({ jobId, album, filename, scriptPath, projectRoot, onProgress, onComplete, onError });
+  broadcastOptimizationUpdate(jobId, { album, filename, progress: 0, state: 'queued' });
   processQueue();
 }
 
-/**
- * Clean up completed jobs after 5 minutes
- */
-function cleanupOldJobs() {
-  const fiveMinutesAgo = Date.now() - (5 * 60 * 1000);
-  
-  for (const [jobId, job] of optimizationJobs.entries()) {
-    if ((job.state === 'complete' || job.state === 'error') && job.startTime < fiveMinutesAgo) {
-      optimizationJobs.delete(jobId);
-    }
+// Long encodes must still be replayable for five minutes after completion.
+setInterval(() => {
+  const cutoff = Date.now() - 5 * 60 * 1000;
+  for (const [jobId, job] of optimizationJobs) {
+    if (job.finishedAt && job.finishedAt < cutoff) optimizationJobs.delete(jobId);
   }
-}
+}, 60 * 1000).unref();
 
-// Cleanup old jobs every minute
-setInterval(cleanupOldJobs, 60 * 1000);
+// Long-running requests must also respect logout and permission changes.
+export const watchMediaSession: express.RequestHandler = (req, res, next) => {
+  const heartbeat = setInterval(() => {
+    if (!req.session) return res.end();
+    req.session.reload(err => {
+      if (res.destroyed || res.writableEnded) return;
+      try {
+        const user = !err && req.session && currentSessionUser(req);
+        if (user && (user.role === 'admin' || user.role === 'manager')) {
+          res.write(': heartbeat\n\n');
+          return;
+        }
+      } catch {
+        error('[OptimizationStream] Failed to revalidate session');
+      }
+      res.end();
+    });
+  }, 30000);
+  res.once('close', () => clearInterval(heartbeat));
+  next();
+};
 
-/**
- * GET /api/optimization-stream
- * SSE endpoint for optimization updates
- */
-router.get('/', requireAuth, (req, res) => {
-  // Set up SSE headers
-  res.setHeader('Content-Type', 'text/event-stream');
-  res.setHeader('Cache-Control', 'no-cache');
-  res.setHeader('Connection', 'keep-alive');
-  res.setHeader('X-Accel-Buffering', 'no');
+router.get('/', requireManager, watchMediaSession, (_req, res) => {
+  res.writeHead(200, {
+    'Content-Type': 'text/event-stream',
+    'Cache-Control': 'no-store, no-transform',
+    'Connection': 'keep-alive',
+    'X-Accel-Buffering': 'no'
+  });
   res.setTimeout(0);
   res.flushHeaders();
-
-  // Add client to set
   clients.add(res);
-  // info(`[Optimization Stream] Client connected (${clients.size} total)`);
 
-  // Send current state of all active jobs
-  const activeJobs = Array.from(optimizationJobs.entries()).map(([jobId, job]) => ({
-    jobId,
-    ...job
-  }));
-  
-  if (activeJobs.length > 0) {
-    res.write(`data: ${JSON.stringify({ 
-      type: 'initial-state',
-      jobs: activeJobs
-    })}\n\n`);
-  }
+  const jobs = Array.from(optimizationJobs, ([jobId, job]) => ({ jobId, ...job }));
+  res.write(`data: ${JSON.stringify({ type: 'initial-state', jobs })}\n\n`);
 
-  // Touch session to keep it alive
-  if (req.session) {
-    req.session.touch();
-  }
-
-  // Keep connection alive with heartbeat
-  const heartbeat = setInterval(() => {
-    res.write(': heartbeat\n\n');
-    if (req.session) {
-      req.session.touch();
-    }
-  }, 30000); // Every 30 seconds
-
-  // Clean up on disconnect
-  req.on('close', () => {
-    clearInterval(heartbeat);
-    clients.delete(res);
-    // info(`[Optimization Stream] Client disconnected (${clients.size} remaining)`);
-  });
+  res.once('close', () => clients.delete(res));
 });
 
 export default router;
-

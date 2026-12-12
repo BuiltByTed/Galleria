@@ -11,6 +11,9 @@ on:
         type: boolean
         default: false
 
+permissions:
+  contents: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   # Never interrupt an active deployment. GitHub keeps the newest pending run
@@ -20,37 +23,48 @@ concurrency:
 
 jobs:
   deploy:
-    name: Run update.sh on prod VM
+    if: github.ref == 'refs/heads/master'
+    name: Run restart.sh on prod VM
     runs-on: [self-hosted, prod, photography-website]
     environment: Prod
     steps:
       - name: Pull latest changes from GitHub
         run: |
           cd /home/ted/Galleria/
-          CURRENT_BRANCH=$(git branch --show-current)
-          echo "Current branch: $CURRENT_BRANCH"
-          git fetch origin "$CURRENT_BRANCH"
-          git reset --hard "origin/$CURRENT_BRANCH"
+          # A job must deploy its own revision and never discard local edits.
+          test "$(git branch --show-current)" = "$GITHUB_REF_NAME"
+          git diff --quiet && git diff --cached --quiet || {
+            echo "Deployment checkout has local changes." >&2
+            exit 1
+          }
+          git fetch --no-tags origin "$GITHUB_REF_NAME"
+          git merge-base --is-ancestor "$GITHUB_SHA" FETCH_HEAD
+          git merge --ff-only "$GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
 
       - name: Send deployment start notification
         if: vars.TELEGRAM_CHAT_ID
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ vars.TELEGRAM_CHAT_ID }}
+          SITE_URL: ${{ vars.SITE_URL }}
         run: |
           cd /home/ted/Galleria/
           COMMIT_HASH=$(git rev-parse --short HEAD)
-          COMMIT_MSG=$(git log -1 --pretty=%B | head -n 1)
+          COMMIT_MSG=$(git log -1 --pretty=%s)
 
           MESSAGE="🔄 Starting deployment...
 
           🌐 Branch: master
-          🔗 URL: ${{ vars.SITE_URL || '' }}
+          🔗 URL: $SITE_URL
           📦 Commit: $COMMIT_HASH
           💬 $COMMIT_MSG
 
           🔗 Workflow: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
 
-          curl -X POST "https://api.telegram.org/bot${{ secrets.TELEGRAM_BOT_TOKEN }}/sendMessage" \
-               -d "chat_id=${{ vars.TELEGRAM_CHAT_ID }}" \
-               -d "text=$MESSAGE" \
+          curl --max-time 10 -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+               --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
+               --data-urlencode "text=$MESSAGE" \
                --silent --output /dev/null || true
 
       - name: Run deployment script
@@ -60,36 +74,44 @@ jobs:
 
       - name: Send success notification
         if: success() && vars.TELEGRAM_CHAT_ID
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ vars.TELEGRAM_CHAT_ID }}
+          SITE_URL: ${{ vars.SITE_URL }}
         run: |
           cd /home/ted/Galleria/
           COMMIT_HASH=$(git rev-parse --short HEAD)
-          COMMIT_MSG=$(git log -1 --pretty=%B | head -n 1)
+          COMMIT_MSG=$(git log -1 --pretty=%s)
 
-          MESSAGE="✅ Photography Website deployed successfully!
+          MESSAGE="✅ Galleria deployed successfully!
 
           🌐 Branch: master
-          🔗 URL: ${{ vars.SITE_URL || '' }}
+          🔗 URL: $SITE_URL
           📦 Commit: $COMMIT_HASH
           💬 $COMMIT_MSG
 
           🔗 Workflow: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
 
-          curl -X POST "https://api.telegram.org/bot${{ secrets.TELEGRAM_BOT_TOKEN }}/sendMessage" \
-               -d "chat_id=${{ vars.TELEGRAM_CHAT_ID }}" \
-               -d "text=$MESSAGE" \
+          curl --max-time 10 -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+               --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
+               --data-urlencode "text=$MESSAGE" \
                --silent --output /dev/null || true
 
       - name: Send failure notification
         if: failure() && vars.TELEGRAM_CHAT_ID
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ vars.TELEGRAM_CHAT_ID }}
+          SITE_URL: ${{ vars.SITE_URL }}
         run: |
           cd /home/ted/Galleria/
           COMMIT_HASH=$(git rev-parse --short HEAD)
-          COMMIT_MSG=$(git log -1 --pretty=%B | head -n 1)
+          COMMIT_MSG=$(git log -1 --pretty=%s)
 
-          MESSAGE="❌ Photography Website deployment FAILED!
+          MESSAGE="❌ Galleria deployment FAILED!
 
           🌐 Branch: master
-          🔗 URL: ${{ vars.SITE_URL || '' }}
+          🔗 URL: $SITE_URL
           📦 Commit: $COMMIT_HASH
           💬 $COMMIT_MSG
 
@@ -97,19 +119,25 @@ jobs:
 
           🔗 Workflow: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
 
-          curl -X POST "https://api.telegram.org/bot${{ secrets.TELEGRAM_BOT_TOKEN }}/sendMessage" \
-               -d "chat_id=${{ vars.TELEGRAM_CHAT_ID }}" \
-               -d "text=$MESSAGE" \
+          curl --max-time 10 -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+               --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
+               --data-urlencode "text=$MESSAGE" \
                --silent --output /dev/null || true
 
   docker:
+    if: github.event_name == 'push' || inputs.build_docker
+    concurrency:
+      group: publish-galleria-prod
+      cancel-in-progress: false
     name: Build and push Docker image
     runs-on: ubuntu-latest
     environment: Docker-Build-Prod
     needs: deploy
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Send Docker build start notification
         if: vars.TELEGRAM_CHAT_ID
@@ -126,82 +154,95 @@ jobs:
 
           🔗 Workflow: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
 
-          curl -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
-               -d "chat_id=${TELEGRAM_CHAT_ID}" \
-               -d "text=$MESSAGE" \
+          curl --max-time 10 -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+               --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
+               --data-urlencode "text=$MESSAGE" \
                --silent --output /dev/null || true
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
       - name: Login to Docker Hub
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           username: ${{ vars.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Get version from package.json
         id: version
-        run: echo "version=$(node -p "require('./package.json').version")" >> $GITHUB_OUTPUT
+        run: echo "version=$(node -p "require('./package.json').version")" >> "$GITHUB_OUTPUT"
 
-      - name: Build and push Docker image
-        if: vars.DOCKERHUB_USERNAME && vars.DOCKER_IMAGE_NAME
-        uses: docker/build-push-action@v5
+      - name: Build image locally
+        id: build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
-          push: true
+          platforms: linux/amd64
+          pull: true
+          load: true
+          push: false
           tags: |
             ${{ vars.DOCKERHUB_USERNAME }}/${{ vars.DOCKER_IMAGE_NAME }}:${{ vars.DOCKER_TAG || 'latest' }}
             ${{ vars.DOCKERHUB_USERNAME }}/${{ vars.DOCKER_IMAGE_NAME }}:v${{ steps.version.outputs.version }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: Update Docker Hub README
-        if: success() && vars.DOCKERHUB_USERNAME
+      - name: Verify CA store before publication
+        env:
+          IMAGE_ID: ${{ steps.build.outputs.imageid }}
+        run: python3 security/verify-ca.py "$IMAGE_ID" --output "$RUNNER_TEMP/ca-new.json"
+
+      - name: Publish verified image
+        env:
+          IMAGE: ${{ vars.DOCKERHUB_USERNAME }}/${{ vars.DOCKER_IMAGE_NAME }}
+          TAG: ${{ vars.DOCKER_TAG || 'latest' }}
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
-          # Read README.md and escape for JSON
-          README_CONTENT=$(cat README.md | jq -Rs .)
+          docker push "$IMAGE:v$VERSION"
+          docker push "$IMAGE:$TAG"
 
-          # Get authentication token
-          TOKEN=$(curl -s -X POST \
-            'https://hub.docker.com/v2/users/login/' \
-            -H 'Content-Type: application/json' \
-            -d "{\"username\": \"${{ vars.DOCKERHUB_USERNAME }}\", \"password\": \"${{ secrets.DOCKERHUB_TOKEN }}\"}" \
-            | jq -r .token)
-
-          # Update Docker Hub repository description
-          curl -X PATCH \
-            "https://hub.docker.com/v2/repositories/${{ vars.DOCKERHUB_USERNAME }}/${{ vars.DOCKER_IMAGE_NAME }}/" \
-            -H "Authorization: JWT $TOKEN" \
-            -H "Content-Type: application/json" \
-            -d "{\"full_description\": $README_CONTENT}" \
-            --silent --output /dev/null || true
+      - name: Update Docker Hub README
+        continue-on-error: true
+        env:
+          DOCKERHUB_USERNAME: ${{ vars.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          DOCKER_IMAGE_NAME: ${{ vars.DOCKER_IMAGE_NAME }}
+        run: |
+          set -o pipefail
+          token=$(jq -nc '{username: env.DOCKERHUB_USERNAME, password: env.DOCKERHUB_TOKEN}' |
+            curl -fsS 'https://hub.docker.com/v2/users/login/' -H 'Content-Type: application/json' --data-binary @- |
+            jq -er .token)
+          echo "::add-mask::$token"
+          jq -Rs '{full_description: .}' < README.md |
+            curl -fsS -X PATCH "https://hub.docker.com/v2/repositories/$DOCKERHUB_USERNAME/$DOCKER_IMAGE_NAME/" \
+              -H "Authorization: JWT $token" -H 'Content-Type: application/json' --data-binary @- --output /dev/null
 
       - name: Send success notification
         if: success() && vars.TELEGRAM_CHAT_ID
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ vars.TELEGRAM_CHAT_ID }}
+          IMAGE: ${{ vars.DOCKERHUB_USERNAME }}/${{ vars.DOCKER_IMAGE_NAME }}
+          IMAGE_TAG: ${{ vars.DOCKER_TAG }}
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
           COMMIT_HASH=$(git rev-parse --short HEAD)
-          TAG="${{ vars.DOCKER_TAG }}"
+          TAG="$IMAGE_TAG"
           if [ -z "$TAG" ]; then
             TAG="latest"
           fi
 
-          VERSION="${{ steps.version.outputs.version }}"
-
           MESSAGE="🐳 Docker image built and pushed!
 
           🌐 Branch: master
-          📦 Image: ${{ vars.DOCKERHUB_USERNAME }}/${{ vars.DOCKER_IMAGE_NAME }}:$TAG
+          📦 Image: $IMAGE:$TAG
           🏷️ Also tagged: v$VERSION
 
           🔗 Workflow: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
 
-          curl -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
-               -d "chat_id=${TELEGRAM_CHAT_ID}" \
-               -d "text=$MESSAGE" \
+          curl --max-time 10 -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+               --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
+               --data-urlencode "text=$MESSAGE" \
                --silent --output /dev/null || true
 
       - name: Send failure notification
@@ -220,7 +261,7 @@ jobs:
           ⚠️ PRODUCTION DOCKER BUILD FAILED!
           🔗 Workflow: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
 
-          curl -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
-               -d "chat_id=${TELEGRAM_CHAT_ID}" \
-               -d "text=$MESSAGE" \
+          curl --max-time 10 -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+               --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
+               --data-urlencode "text=$MESSAGE" \
                --silent --output /dev/null || true

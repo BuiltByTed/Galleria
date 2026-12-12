@@ -4,6 +4,9 @@
  */
 
 import { error, info } from '../utils/logger.js';
+import { sessionBelongsToUser } from '../utils/session-user.js';
+
+export { sessionBelongsToUser };
 
 export type SessionRecord = {
   userId?: number | string;
@@ -15,6 +18,7 @@ export type SessionRecord = {
     // Google OAuth serializeUser stores full profile fields, not DB id alone
     user?: number | string | {
       id?: number | string;
+      accountId?: number;
       email?: string;
       name?: string;
       picture?: string;
@@ -22,86 +26,39 @@ export type SessionRecord = {
   };
 };
 
+// better-sqlite3-session-store returns raw rows from all(), unlike get().
+type SessionRow = SessionRecord & {
+  sid?: string;
+  id?: string;
+  sess?: string | SessionRecord;
+};
+
 export type SessionStoreLike = {
   all?: (
-    callback: (err: Error | null, sessions: Record<string, SessionRecord> | SessionRecord[] | null) => void
+    callback: (err: Error | null, sessions: Record<string, SessionRecord> | SessionRow[] | null) => void
   ) => void;
   destroy: (sid: string, callback?: (err?: Error) => void) => void;
 };
 
-/**
- * True when a stored session is authenticated as the given user.
- * Credential sessions: session.userId / session.user.id
- * Passport (Google): session.passport.user.email (or legacy id scalar)
- */
-export function sessionBelongsToUser(
-  session: SessionRecord | null | undefined,
-  userId: number,
-  userEmail?: string | null
-): boolean {
-  if (!session) return false;
-
-  if (session.userId != null && Number(session.userId) === userId) {
-    return true;
-  }
-
-  if (session.user?.id != null && Number(session.user.id) === userId) {
-    return true;
-  }
-
-  if (userEmail) {
-    const email = userEmail.toLowerCase();
-    if (session.user?.email && session.user.email.toLowerCase() === email) {
-      return true;
-    }
-  }
-
-  const passportUser = session.passport?.user;
-  if (passportUser == null) {
-    return false;
-  }
-
-  if (typeof passportUser === 'object') {
-    if (passportUser.id != null && Number(passportUser.id) === userId) {
-      return true;
-    }
-    if (
-      userEmail &&
-      passportUser.email &&
-      passportUser.email.toLowerCase() === userEmail.toLowerCase()
-    ) {
-      return true;
-    }
-    return false;
-  }
-
-  // Scalar passport user (numeric id or email string)
-  if (typeof passportUser === 'number' || /^\d+$/.test(String(passportUser))) {
-    return Number(passportUser) === userId;
-  }
-
-  if (userEmail && String(passportUser).toLowerCase() === userEmail.toLowerCase()) {
-    return true;
-  }
-
-  return false;
-}
-
 function normalizeSessions(
-  sessions: Record<string, SessionRecord> | SessionRecord[] | null | undefined
+  sessions: Record<string, SessionRecord> | SessionRow[] | null | undefined
 ): Array<[string, SessionRecord]> {
   if (!sessions) return [];
 
   if (Array.isArray(sessions)) {
-    // Some stores return an array; sid may live on the object
-    return sessions
-      .map((session, index) => {
-        const sid =
-          (session as SessionRecord & { id?: string; sid?: string }).id ||
-          (session as SessionRecord & { sid?: string }).sid ||
-          String(index);
-        return [sid, session] as [string, SessionRecord];
-      });
+    const entries: Array<[string, SessionRecord]> = [];
+    for (const row of sessions) {
+      const sid = row?.sid || row?.id;
+      if (!sid) continue; // An array index is never a session ID.
+      try {
+        const session = typeof row.sess === 'string' ? JSON.parse(row.sess) : row.sess ?? row;
+        if (session && typeof session === 'object') entries.push([sid, session]);
+      } catch {
+        // A damaged session must not prevent revoking the rest.
+        error('[Session] Ignoring unreadable session during revocation');
+      }
+    }
+    return entries;
   }
 
   return Object.entries(sessions);
@@ -145,13 +102,13 @@ export function destroySessionsForUser(
       for (const [sid] of entries) {
         sessionStore.destroy(sid, (destroyErr) => {
           if (destroyErr) {
-            error(`[Session] Failed to destroy session ${sid}:`, destroyErr);
+            error(`[Session] Failed to destroy session for ${logContext}:`, destroyErr);
           } else {
             destroyed += 1;
-            info(`[Session] Destroyed session ${sid} for user ${userId} (${logContext})`);
           }
           remaining -= 1;
           if (remaining === 0) {
+            info(`[Session] Revoked ${destroyed} sessions for user ${userId} (${logContext})`);
             resolve(destroyed);
           }
         });

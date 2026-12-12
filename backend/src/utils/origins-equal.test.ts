@@ -36,3 +36,9 @@ test('rejects invalid URLs', () => {
   assert.equal(originsEqual(allowed, 'not-a-url'), false);
   assert.equal(originsEqual('', allowed), false);
 });
+
+test('rejects opaque, non-HTTP and credentialed URL origins', () => {
+  assert.equal(originsEqual('data:,one', 'data:,two'), false);
+  assert.equal(originsEqual('ftp://www.example.com', 'ftp://www.example.com'), false);
+  assert.equal(originsEqual('https://user@www.example.com', allowed), false);
+});

@@ -3,14 +3,13 @@
 set -eu
 fingerprint=86A1ECBA089C4A8D3BBE2734C612BA341D813E043CF9E8A862CD5C57A36BBE6B
 is_g3() {
-    identity=$(openssl x509 -in "$1" -noout -subject -issuer -nameopt RFC2253 2>/dev/null) || return 1
-    case "$identity" in
-      *'CN=emSign ECC Root CA - G3,'*'O=eMudhra Technologies Limited,'*'C=IN'*)
-        actual=$(openssl x509 -in "$1" -noout -fingerprint -sha256 | cut -d= -f2 | tr -d ':')
-        [ "$actual" = "$fingerprint" ] || { echo 'Unexpected G3 certificate fingerprint' >&2; exit 1; }
-        return 0;;
-      *) return 1;;
+    details=$(openssl x509 -in "$1" -noout -subject -nameopt RFC2253 -fingerprint -sha256) || exit 1
+    actual=$(printf '%s\n' "$details" | tail -n 1 | cut -d= -f2 | tr -d ':')
+    if [ "$actual" = "$fingerprint" ]; then return 0; fi
+    case "$details" in
+        *'CN=emSign ECC Root CA - G3'*) echo 'Unexpected G3 certificate fingerprint' >&2; exit 1 ;;
     esac
+    return 1
 }
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT HUP INT TERM
@@ -40,7 +39,6 @@ while IFS= read -r bundle; do
     : > "$work/filtered"
     count=0
     for certificate in "$work"/parts/*.pem; do
-        openssl x509 -in "$certificate" -noout >/dev/null
         if ! is_g3 "$certificate"; then cat "$certificate" >> "$work/filtered"; count=$((count+1)); fi
     done
     [ "$count" -gt 0 ] || { echo "Empty trust store: $bundle" >&2; exit 1; }

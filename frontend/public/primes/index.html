@@ -13,7 +13,7 @@
 
         body {
             font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
-            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            background: #eaf0ee;
             min-height: 100vh;
             display: flex;
             justify-content: center;
@@ -24,14 +24,14 @@
         .container {
             background: white;
             border-radius: 20px;
-            box-shadow: 0 20px 60px rgba(0, 0, 0, 0.3);
+            box-shadow: 0 10px 42px rgba(18, 62, 39, 0.10);
             padding: 40px;
             max-width: 800px;
             width: 100%;
         }
 
         h1 {
-            color: #667eea;
+            color: #255645;
             text-align: center;
             margin-bottom: 30px;
             font-size: 2.5em;
@@ -69,7 +69,7 @@
 
         input:focus {
             outline: none;
-            border-color: #667eea;
+            border-color: #255645;
         }
 
         button {
@@ -80,18 +80,17 @@
             border-radius: 8px;
             cursor: pointer;
             transition: all 0.3s;
-            text-transform: uppercase;
             letter-spacing: 0.5px;
         }
 
         .start-btn {
-            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            background: #255645;
             color: white;
         }
 
         .start-btn:hover:not(:disabled) {
             transform: translateY(-2px);
-            box-shadow: 0 5px 15px rgba(102, 126, 234, 0.4);
+            box-shadow: 0 5px 15px rgba(18, 62, 39, 0.2);
         }
 
         .start-btn:disabled {
@@ -115,6 +114,17 @@
             margin: 30px 0;
         }
 
+        canvas {
+            max-width: 100%;
+            height: auto;
+        }
+
+        .status.failed {
+            background: #fae4e4;
+            color: #872324;
+            display: block;
+        }
+
         .stats {
             background: #f8f9fa;
             border-radius: 10px;
@@ -135,7 +145,7 @@
 
         .stat-label {
             font-weight: 600;
-            color: #6c757d;
+            color: #525c60;
         }
 
         .stat-value {
@@ -176,6 +186,7 @@
 
             .controls {
                 flex-direction: column;
+                align-items: stretch;
             }
 
             button {
@@ -185,280 +196,48 @@
     </style>
 </head>
 <body>
-    <div class="container">
-        <h1>⚡ CPU Prime Benchmark</h1>
+    <main class="container">
+        <h1>CPU prime benchmark</h1>
 
         <div class="controls">
             <div class="input-group">
-                <label for="primeCount">Number of Primes to Calculate:</label>
-                <input type="number" id="primeCount" value="100000" min="1000" max="10000000000" step="1000">
+                <label for="primeCount">Target prime count</label>
+                <input type="number" id="primeCount" required value="100000" min="1000" max="10000000000" step="1000">
             </div>
-            <button class="start-btn" id="startBtn" onclick="startBenchmark()">Start Benchmark</button>
-            <button class="stop-btn" id="stopBtn" onclick="stopBenchmark()">Stop</button>
+            <button class="start-btn" id="startBtn">Start benchmark</button>
+            <button class="stop-btn" id="stopBtn">Stop</button>
         </div>
 
-        <div class="status" id="status"></div>
+        <div class="status" id="status" role="status"></div>
 
         <div class="gauge-container">
-            <canvas id="gauge" width="500" height="280"></canvas>
+            <canvas id="gauge" aria-hidden="true" width="500" height="280"></canvas>
         </div>
 
         <div class="stats">
             <div class="stat-row">
-                <span class="stat-label">Tests Completed:</span>
+                <span class="stat-label">Tests completed</span>
                 <span class="stat-value" id="testCount">0</span>
             </div>
             <div class="stat-row">
-                <span class="stat-label">Current Test Duration:</span>
+                <span class="stat-label">Latest test</span>
                 <span class="stat-value" id="currentDuration">-</span>
             </div>
             <div class="stat-row">
-                <span class="stat-label">Average Duration:</span>
+                <span class="stat-label">Average</span>
                 <span class="stat-value" id="avgDuration">-</span>
             </div>
             <div class="stat-row">
-                <span class="stat-label">Best Time:</span>
+                <span class="stat-label">Best</span>
                 <span class="stat-value" id="bestTime">-</span>
             </div>
             <div class="stat-row">
-                <span class="stat-label">Worst Time:</span>
+                <span class="stat-label">Worst</span>
                 <span class="stat-value" id="worstTime">-</span>
             </div>
         </div>
-    </div>
+    </main>
 
-    <script>
-        let workers = [];
-        let running = false;
-        let testResults = [];
-        let lastAverageChangeTime = 0;
-        let previousAverage = 0;
-        let coreCount = 8;
-        let gaugeMin = 0;
-        let gaugeMax = 500;
-        let lastTestPrimes = [];
-
-        // Reference to the separate worker file
-        const workerUrl = 'prime-worker.js';
-
-        function drawGauge(value) {
-            const canvas = document.getElementById('gauge');
-            const ctx = canvas.getContext('2d');
-            const centerX = canvas.width / 2;
-            const centerY = canvas.height - 70;
-            const radius = 150;
-
-            // Clear canvas
-            ctx.clearRect(0, 0, canvas.width, canvas.height);
-
-            // Draw gauge arc
-            const startAngle = 0; // Right side (0 degrees)
-            const endAngle = Math.PI; // Left side (180 degrees)
-
-            // Background arc
-            ctx.beginPath();
-            ctx.arc(centerX, centerY, radius, startAngle, endAngle, true);
-            ctx.lineWidth = 20;
-            ctx.strokeStyle = '#e9ecef';
-            ctx.stroke();
-
-            // Color gradient for active arc
-            const gradient = ctx.createLinearGradient(centerX - radius, centerY, centerX + radius, centerY);
-            gradient.addColorStop(0, '#28a745');
-            gradient.addColorStop(0.5, '#ffc107');
-            gradient.addColorStop(1, '#dc3545');
-
-            ctx.beginPath();
-            ctx.arc(centerX, centerY, radius, startAngle, endAngle, true);
-            ctx.lineWidth = 20;
-            ctx.strokeStyle = gradient;
-            ctx.stroke();
-
-            // Calculate needle angle (0ms = 0° (right), gaugeMax ms = 180° (left))
-            // Needle moves clockwise from right (0ms/fast) to left (slow)
-            const clampedValue = Math.min(Math.max(value, gaugeMin), gaugeMax);
-            const normalizedValue = (clampedValue - gaugeMin) / (gaugeMax - gaugeMin);
-            const needleAngle = -normalizedValue * Math.PI;
-
-            // Draw needle
-            const needleLength = radius - 10;
-            const needleX = centerX + needleLength * Math.cos(needleAngle);
-            const needleY = centerY + needleLength * Math.sin(needleAngle);
-
-            ctx.beginPath();
-            ctx.moveTo(centerX, centerY);
-            ctx.lineTo(needleX, needleY);
-            ctx.lineWidth = 4;
-            ctx.strokeStyle = '#495057';
-            ctx.lineCap = 'round';
-            ctx.stroke();
-
-            // Draw center circle
-            ctx.beginPath();
-            ctx.arc(centerX, centerY, 12, 0, 2 * Math.PI);
-            ctx.fillStyle = '#495057';
-            ctx.fill();
-
-            // Draw labels
-            ctx.fillStyle = '#495057';
-            ctx.font = 'bold 16px Arial';
-            ctx.textAlign = 'center';
-            
-            // Right label (0ms)
-            ctx.fillText(`${gaugeMin}ms`, centerX + radius + 30, centerY + 5);
-            
-            // Left label (max ms)
-            ctx.fillText(`${gaugeMax}ms`, centerX - radius - 30, centerY + 5);
-
-            // Center value
-            ctx.font = 'bold 28px Arial';
-            ctx.fillStyle = '#667eea';
-            ctx.fillText(`${Math.round(value)}ms`, centerX, centerY + 50);
-        }
-
-        function updateGaugeRange(average) {
-            if (average < gaugeMax) {
-                // Adjust gauge min dynamically
-                gaugeMax = Math.ceil(average / 100) * 100 + 100;
-                if (gaugeMax < 100) gaugeMax = 100;
-            }
-        }
-
-        async function startBenchmark() {
-            const primeCount = parseInt(document.getElementById('primeCount').value);
-            
-            running = true;
-            testResults = [];
-            lastAverageChangeTime = Date.now();
-            previousAverage = 0;
-            gaugeMin = 0;
-            gaugeMax = 500;
-
-            document.getElementById('startBtn').disabled = true;
-            document.getElementById('stopBtn').style.display = 'inline-block';
-            document.getElementById('status').textContent = 'Benchmark running...';
-            document.getElementById('status').className = 'status running';
-
-            drawGauge(0);
-
-            while (running) {
-                await runSingleTest(primeCount);
-                
-                // Check if average has stabilized
-                const avg = testResults.reduce((a, b) => a + b, 0) / testResults.length;
-                const avgDiff = Math.abs(avg - previousAverage);
-                
-                if (testResults.length > 1 && avgDiff < 1) { // Less than 1ms change
-                    if (Date.now() - lastAverageChangeTime > 5000) {
-                        stopBenchmark();
-                        break;
-                    }
-                } else {
-                    lastAverageChangeTime = Date.now();
-                    previousAverage = avg;
-                }
-            }
-        }
-
-        async function runSingleTest(primeCount) {
-            // Estimate upper bound for the Nth prime using approximation
-            // For N > 5: N * (ln(N) + ln(ln(N)))
-            let upperBound;
-            if (primeCount < 6) {
-                upperBound = 15;
-            } else {
-                const logN = Math.log(primeCount);
-                const logLogN = Math.log(logN);
-                upperBound = Math.ceil(primeCount * (logN + logLogN) * 1.3); // 1.3 factor for safety
-            }
-
-            const startTime = performance.now();
-            const promises = [];
-            workers = [];
-
-            // Divide the search range among workers
-            const rangePerWorker = Math.ceil(upperBound / coreCount);
-
-            for (let i = 0; i < coreCount; i++) {
-                const worker = new Worker(workerUrl);
-                workers.push(worker);
-
-                const promise = new Promise((resolve) => {
-                    worker.onmessage = (e) => {
-                        resolve(e.data.primes);
-                    };
-                });
-
-                const start = i === 0 ? 2 : i * rangePerWorker + 1;
-                const end = Math.min((i + 1) * rangePerWorker, upperBound);
-
-                worker.postMessage({ start, end });
-                promises.push(promise);
-            }
-
-            const allPrimesArrays = await Promise.all(promises);
-            
-            // Combine all primes and take the first N
-            const allPrimes = allPrimesArrays.flat().sort((a, b) => a - b).slice(0, primeCount);
-            
-            const endTime = performance.now();
-            const duration = endTime - startTime;
-
-            // Clean up workers
-            workers.forEach(w => w.terminate());
-            workers = [];
-
-            // Store primes from this test
-            lastTestPrimes = allPrimes;
-
-            // Record results
-            testResults.push(duration);
-            updateStats(duration);
-
-            return duration;
-        }
-
-        function updateStats(duration) {
-            const testCount = testResults.length;
-            const avg = testResults.reduce((a, b) => a + b, 0) / testCount;
-            const best = Math.min(...testResults);
-            const worst = Math.max(...testResults);
-
-            document.getElementById('testCount').textContent = testCount;
-            document.getElementById('currentDuration').textContent = `${Math.round(duration)}ms`;
-            document.getElementById('avgDuration').textContent = `${Math.round(avg)}ms`;
-            document.getElementById('bestTime').textContent = `${Math.round(best)}ms`;
-            document.getElementById('worstTime').textContent = `${Math.round(worst)}ms`;
-
-            updateGaugeRange(avg);
-            drawGauge(avg);
-        }
-
-        function stopBenchmark() {
-            running = false;
-            
-            // Terminate any running workers
-            workers.forEach(w => w.terminate());
-            workers = [];
-
-            document.getElementById('startBtn').disabled = false;
-            document.getElementById('stopBtn').style.display = 'none';
-            
-            if (testResults.length > 0) {
-                document.getElementById('status').textContent = `Benchmark Complete! Ran ${testResults.length} tests.`;
-                document.getElementById('status').className = 'status complete';
-                
-                // Log count of primes found in last test
-                console.log(`Last test found ${lastTestPrimes.length} primes`);
-            } else {
-                document.getElementById('status').style.display = 'none';
-            }
-        }
-
-        // Initial gauge draw
-        drawGauge(0);
-    </script>
+    <script src="/primes/benchmark.js"></script>
 </body>
 </html>
-
-

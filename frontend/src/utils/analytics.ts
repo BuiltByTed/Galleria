@@ -8,166 +8,89 @@
 
 import { API_URL } from '../config';
 import { debug } from '../utils/logger';
-// import { showToast } from './toast'; // Disabled - working correctly
+import { analyticsEvent } from '../../../shared/analytics-event.js';
 
-interface AnalyticsEvent {
-  event_type: string;
-  timestamp: string;
-  page_url: string;
-  page_path: string;
-  referrer: string;
-  user_agent: string;
-  screen_width: number;
-  screen_height: number;
-  viewport_width: number;
-  viewport_height: number;
-  [key: string]: string | number | boolean;
-}
+type AnalyticsEvent = Record<string, string | number | boolean>;
 
 let analyticsEnabled = false;
 let eventQueue: AnalyticsEvent[] = [];
-let flushTimer: ReturnType<typeof setTimeout> | null = null;
-const FLUSH_INTERVAL = 5000; // 5 seconds
-const BATCH_SIZE = 20; // events
+let flushTimer: ReturnType<typeof setTimeout> | undefined;
+const FLUSH_INTERVAL = 5000;
+const BATCH_SIZE = 20;
 
-/**
- * Initialize analytics
- */
+function flushOnExit() {
+  void flushQueue(true);
+}
+
+function onVisibilityChange() {
+  if (document.visibilityState === 'hidden') flushOnExit();
+}
+
 export function initAnalytics(enabled: boolean) {
   analyticsEnabled = enabled;
-
   if (enabled) {
-    // Flush events when page is being unloaded
-    window.addEventListener('beforeunload', () => {
-      flushQueue(true);
-    });
-
-    // Flush events when page visibility changes (e.g., user switches tabs or minimizes)
-    document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'hidden') {
-        flushQueue(true);
-      }
-    });
-
-    // Flush events on page freeze (mobile browsers)
-    window.addEventListener('pagehide', () => {
-      flushQueue(true);
-    });
-  }
-}
-
-/**
- * Get base event data that's common to all events
- */
-function getBaseEventData(): Partial<AnalyticsEvent> {
-  const timestamp = new Date().toISOString();
-  return {
-    timestamp,
-    page_url: window.location.href,
-    page_path: window.location.pathname,
-    referrer: document.referrer || 'direct',
-    user_agent: navigator.userAgent,
-    screen_width: window.screen.width,
-    screen_height: window.screen.height,
-    viewport_width: window.innerWidth,
-    viewport_height: window.innerHeight,
-  };
-}
-
-/**
- * Flush the event queue by sending all queued events to the backend
- */
-async function flushQueue(useBeacon = false): Promise<void> {
-  if (eventQueue.length === 0) {
-    return;
-  }
-
-  // Take all events from the queue
-  const eventsToSend = [...eventQueue];
-  eventQueue = [];
-
-  // Clear the flush timer if it exists
-  if (flushTimer) {
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('pagehide', flushOnExit);
+  } else {
+    document.removeEventListener('visibilitychange', onVisibilityChange);
+    window.removeEventListener('pagehide', flushOnExit);
+    eventQueue = [];
     clearTimeout(flushTimer);
-    flushTimer = null;
+    flushTimer = undefined;
   }
+}
 
+async function flushQueue(keepalive = false) {
+  if (!analyticsEnabled || eventQueue.length === 0) return;
+  const events = eventQueue;
+  eventQueue = [];
+  clearTimeout(flushTimer);
+  flushTimer = undefined;
   try {
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
-    };
-    
-    // Use sendBeacon for page unload if available, otherwise use fetch
-    if (useBeacon && navigator.sendBeacon) {
-      const blob = new Blob([JSON.stringify(eventsToSend)], { type: 'application/json' });
-      navigator.sendBeacon(`${API_URL}/api/analytics/track`, blob);
-    } else {
-      await fetch(`${API_URL}/api/analytics/track`, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify(eventsToSend),
-        credentials: 'include', // Include cookies for session-based validation
-        keepalive: useBeacon, // Keep request alive during page unload
-      });
-    }
+    // Unlike sendBeacon, fetch lets us omit cookies and prevent token-bearing
+    // URLs from also being sent as the same-origin Referer header.
+    await fetch(`${API_URL}/api/analytics/track`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'omit',
+      referrerPolicy: 'origin',
+      redirect: 'error',
+      keepalive,
+      body: JSON.stringify(events),
+    });
   } catch (error) {
-    // Silently fail - don't break the app if analytics fails
     debug('Analytics tracking failed:', error);
   }
 }
 
-/**
- * Schedule a flush of the event queue
- */
-function scheduleFlush() {
-  if (flushTimer) {
-    return; // Timer already scheduled
-  }
-
-  flushTimer = setTimeout(() => {
-    flushQueue();
-  }, FLUSH_INTERVAL);
-}
-
-/**
- * Queue an event and flush if needed
- */
-async function queueEvent(eventData: Partial<AnalyticsEvent>) {
-  if (!analyticsEnabled) {
-    return;
-  }
-
-  const event: AnalyticsEvent = {
-    ...getBaseEventData(),
+function sendEvent(eventData: Partial<AnalyticsEvent>) {
+  if (!analyticsEnabled) return;
+  const event = analyticsEvent({
+    timestamp: new Date().toISOString(),
+    page_url: window.location.origin,
+    page_path: window.location.pathname,
+    referrer: document.referrer,
+    screen_width: window.screen.width,
+    screen_height: window.screen.height,
+    viewport_width: window.innerWidth,
+    viewport_height: window.innerHeight,
     ...eventData,
-  } as AnalyticsEvent;
-
+  });
+  if (!event) return;
   eventQueue.push(event);
-
-  // Flush immediately if we've reached the batch size
   if (eventQueue.length >= BATCH_SIZE) {
-    await flushQueue();
-  } else {
-    // Schedule a flush if not already scheduled
-    scheduleFlush();
+    void flushQueue();
+  } else if (flushTimer === undefined) {
+    flushTimer = setTimeout(() => void flushQueue(), FLUSH_INTERVAL);
   }
-}
-
-/**
- * Send an event (now queued for batching)
- * The backend validates the request origin to prevent unauthorized tracking
- */
-async function sendEvent(eventData: Partial<AnalyticsEvent>) {
-  return queueEvent(eventData);
 }
 
 /**
  * Track a page view
  */
-export function trackPageView(pagePath: string, pageTitle?: string) {
+export function trackPageView(pagePath: string, _pageTitle?: string) {
   sendEvent({
     event_type: 'pageview',
-    page_title: pageTitle || document.title,
     page_path: pagePath,
   });
 }
@@ -272,21 +195,18 @@ export function trackDropdownClose(dropdownType: 'albums' | 'links' | 'mobile_me
 /**
  * Track error events
  */
-export function trackError(errorMessage: string, errorContext?: string) {
+export function trackError(_errorMessage: string, _errorContext?: string) {
   sendEvent({
     event_type: 'error',
-    error_message: errorMessage,
-    error_context: errorContext || 'unknown',
   });
 }
 
 /**
  * Track search or filter actions
  */
-export function trackSearch(query: string, resultCount: number) {
+export function trackSearch(_query: string, resultCount: number) {
   sendEvent({
     event_type: 'search',
-    search_query: query,
     result_count: resultCount,
   });
 }
@@ -294,21 +214,18 @@ export function trackSearch(query: string, resultCount: number) {
 /**
  * Track successful admin login/portal access
  */
-export function trackLoginSucceeded(userEmail?: string, userName?: string) {
+export function trackLoginSucceeded(_userEmail?: string, _userName?: string) {
   sendEvent({
     event_type: 'login_succeeded',
-    user_email: userEmail || 'unknown',
-    user_name: userName,
   });
 }
 
 /**
  * Track logout
  */
-export function trackLogout(userEmail?: string) {
+export function trackLogout(_userEmail?: string) {
   sendEvent({
     event_type: 'logout',
-    user_email: userEmail || 'unknown',
   });
 }
 
@@ -345,12 +262,11 @@ export function trackAlbumDeleted(album: string) {
 /**
  * Track photo upload
  */
-export function trackPhotoUploaded(album: string, photoCount: number, photoTitles: string[]) {
+export function trackPhotoUploaded(album: string, photoCount: number, _photoTitles: string[]) {
   sendEvent({
     event_type: 'photo_uploaded',
     album: album,
     photo_count: photoCount,
-    photo_titles: photoTitles.join(', '),
   });
 }
 
@@ -638,10 +554,9 @@ export function trackConfigSettingsSaved(section: string) {
 /**
  * Track user invited
  */
-export function trackUserInvited(userEmail: string, role: string) {
+export function trackUserInvited(_userEmail: string, role: string) {
   sendEvent({
     event_type: 'admin_user_invited',
-    user_email: userEmail,
     role: role,
   });
 }
@@ -649,22 +564,18 @@ export function trackUserInvited(userEmail: string, role: string) {
 /**
  * Track user deleted
  */
-export function trackUserDeleted(userEmail: string, userId: number) {
+export function trackUserDeleted(_userEmail: string, _userId: number) {
   sendEvent({
     event_type: 'admin_user_deleted',
-    user_email: userEmail,
-    user_id: userId,
   });
 }
 
 /**
  * Track user role changed
  */
-export function trackUserRoleChanged(userEmail: string, userId: number, oldRole: string, newRole: string) {
+export function trackUserRoleChanged(_userEmail: string, _userId: number, oldRole: string, newRole: string) {
   sendEvent({
     event_type: 'admin_user_role_changed',
-    user_email: userEmail,
-    user_id: userId,
     old_role: oldRole,
     new_role: newRole,
   });
@@ -673,33 +584,28 @@ export function trackUserRoleChanged(userEmail: string, userId: number, oldRole:
 /**
  * Track MFA reset
  */
-export function trackMFAReset(userEmail: string, userId: number) {
+export function trackMFAReset(_userEmail: string, _userId: number) {
   sendEvent({
     event_type: 'admin_mfa_reset',
-    user_email: userEmail,
-    user_id: userId,
   });
 }
 
 /**
  * Track password reset sent
  */
-export function trackPasswordResetSent(userEmail: string, userId: number) {
+export function trackPasswordResetSent(_userEmail: string, _userId: number) {
   sendEvent({
     event_type: 'admin_password_reset_sent',
-    user_email: userEmail,
-    user_id: userId,
   });
 }
 
 /**
  * Track shared album view
  */
-export function trackSharedAlbumView(albumName: string, secretKeyHash: string) {
+export function trackSharedAlbumView(albumName: string) {
   sendEvent({
     event_type: 'shared_album_view',
     album: albumName,
-    secret_key_hash: secretKeyHash, // Hashed for privacy
   });
 }
 

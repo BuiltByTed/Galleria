@@ -30,12 +30,15 @@ export function timestampAnalyticsEvent(
     typeof normalizedEvent.timestamp === 'string'
       ? Date.parse(normalizedEvent.timestamp)
       : Number.NaN;
-  const epochMilliseconds = Number.isFinite(parsedTimestamp)
+  // Accept normal browser clock drift without allowing stale or far-future
+  // events to distort dashboard time ranges.
+  const epochMilliseconds = Math.abs(parsedTimestamp - fallbackEpochMilliseconds) <= 300_000
     ? parsedTimestamp
     : fallbackEpochMilliseconds;
 
   return {
     ...normalizedEvent,
+    timestamp: new Date(epochMilliseconds).toISOString(),
     _timestamp: millisecondsToMicroseconds(epochMilliseconds),
   };
 }
@@ -48,4 +51,18 @@ export function analyticsTimeRange(
   const startTime = (endTime - days * MICROSECONDS_PER_DAY) as EpochMicroseconds;
 
   return { startTime, endTime };
+}
+
+export function metricsRange(days: unknown = '30', offset: unknown = '0') {
+  if (typeof days !== 'string' || !/^\d{1,3}$/.test(days) || Number(days) < 1 || Number(days) > 365) return null;
+  if (typeof offset !== 'string' || !/^[+-]?\d{1,2}(?:\.\d{1,2})?$/.test(offset) || Math.abs(Number(offset)) > 14) return null;
+  // Offsets such as +05:45 and -03:30 need minute precision.
+  const minutes = Math.round(Number(offset) * 60);
+  const interval = `INTERVAL '${Math.abs(minutes)}' MINUTE`;
+  return {
+    days: Number(days),
+    toLocal: `${minutes >= 0 ? '+' : '-'} ${interval}`,
+    toUtc: `${minutes >= 0 ? '-' : '+'} ${interval}`,
+    ...analyticsTimeRange(Number(days)),
+  };
 }

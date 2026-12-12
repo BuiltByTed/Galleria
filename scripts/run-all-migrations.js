@@ -12,6 +12,7 @@
  */
 
 import { fileURLToPath } from 'url';
+import { dataDir } from './lib/files.js';
 import { dirname, join } from 'path';
 import { readdirSync, existsSync } from 'fs';
 import { spawnSync } from 'child_process';
@@ -20,8 +21,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 
 // Determine data directory and check if database exists
-const DATA_DIR = process.env.DATA_DIR || join(__dirname, '..', 'data');
-const DB_PATH = join(DATA_DIR, 'gallery.db');
+const DB_PATH = join(dataDir, 'gallery.db');
 
 if (!existsSync(DB_PATH)) {
   console.log('[Migrations] Database does not exist yet, skipping migrations');
@@ -35,6 +35,8 @@ const scriptsDir = __dirname;
 const files = readdirSync(scriptsDir);
 const migrationScripts = files
   .filter(file => file.startsWith('migrate-') && file.endsWith('.js'))
+  // Resetting user-selected colors is an explicit maintenance action.
+  .filter(file => file !== 'migrate-reset-colors.js')
   .sort(); // Sort alphabetically for consistent execution order
 
 if (migrationScripts.length === 0) {
@@ -54,7 +56,7 @@ for (const script of migrationScripts) {
 
   console.log(`[Migrations] Running: ${script}...`);
 
-  const result = spawnSync('node', [scriptPath], {
+  const result = spawnSync(process.execPath, [scriptPath], {
     stdio: 'inherit',
     env: { ...process.env }
   });
@@ -65,6 +67,7 @@ for (const script of migrationScripts) {
   } else {
     console.error(`[Migrations] ✗ ${scriptName} failed with exit code ${result.status}`);
     failedMigrations.push(script);
+    break;
   }
 }
 

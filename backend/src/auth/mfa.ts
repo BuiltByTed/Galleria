@@ -40,6 +40,7 @@ export async function generateQRCode(otpauthUrl: string): Promise<string> {
  * Verify TOTP token
  */
 export function verifyTOTP(secret: string, token: string): boolean {
+  if (typeof token !== "string" || !/^\d{6}$/.test(token)) return false;
   return speakeasy.totp.verify({
     secret: secret,
     encoding: "base32",

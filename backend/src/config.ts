@@ -1,26 +1,29 @@
 /**
- * Backend configuration - reads from config/config.json
+ * Backend configuration - reads from DATA_DIR/config.json
  * This is the ONLY source of truth for all configuration
  */
 
-// Load environment variables from .env file first (before any other imports)
 import dotenv from "dotenv";
 import crypto from 'node:crypto';
 import { normalizeOrigin } from '../../shared/deployment.js';
-dotenv.config();
-
 import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
-import { info, warn, error, trace } from "./utils/logger.js";
+import { info, warn, error } from "./utils/logger.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+const projectRoot = path.resolve(__dirname, "../..");
+// Respect explicitly provided environment variables and existing backend-local
+// files, then fall back to the same root .env used by Vite and PM2.
+dotenv.config({
+  path: [path.join(projectRoot, "backend/.env"), path.join(projectRoot, ".env")],
+  quiet: true,
+});
 
 // Centralized data directory for all persistent data
 // This allows easy Docker volume mounting at /data
-export const DATA_DIR =
-  process.env.DATA_DIR || path.join(__dirname, "../../data");
+export const DATA_DIR = path.resolve(projectRoot, process.env.DATA_DIR || "data");
 
 // Load config.json (the single source of truth)
 const configPath = path.join(DATA_DIR, "config.json");
@@ -34,7 +37,7 @@ const defaultConfig = {
     },
     backend: {
       port: 3001,
-      allowedOrigins: ["http://localhost:3000"],
+      allowedOrigins: [],
     },
     security: {
       allowedHosts: ["localhost:3000"],
@@ -84,22 +87,37 @@ let configExists = false;
 // Function to load/reload configuration
 function loadConfig() {
   try {
-    if (fs.existsSync(configPath)) {
-      fullConfig = JSON.parse(fs.readFileSync(configPath, "utf8"));
-      configExists = true;
-      // Use console.log here since logger might not be initialized yet
-      info("[Config] Loaded configuration from config.json");
-      return true;
-    } else {
-      warn("[Config] config.json not found - using defaults for setup mode");
-      fullConfig = defaultConfig;
-      configExists = false;
+    const parsed = JSON.parse(fs.readFileSync(configPath, "utf8"));
+    const environment = parsed?.environment;
+    if (!environment?.frontend || !environment.backend || !environment.security || !environment.auth) {
+      throw new Error("Incomplete environment configuration");
+    }
+    // Apply secret overrides only to the in-memory copy. Runtime clients and
+    // startup validation must use the same credentials.
+    const google = environment.auth.google;
+    const analytics = parsed.analytics?.openobserve;
+    if (google && process.env.GOOGLE_CLIENT_SECRET) google.clientSecret = process.env.GOOGLE_CLIENT_SECRET;
+    if (analytics) {
+      if (process.env.ANALYTICS_USERNAME) analytics.username = process.env.ANALYTICS_USERNAME;
+      if (process.env.ANALYTICS_PASSWORD) analytics.password = process.env.ANALYTICS_PASSWORD;
+      if (process.env.ANALYTICS_SERVICE_TOKEN) analytics.serviceToken = process.env.ANALYTICS_SERVICE_TOKEN;
+    }
+    fullConfig = parsed;
+    configExists = true;
+    info("[Config] Loaded configuration from config.json");
+    return true;
+  } catch (err) {
+    // A missing file on first start is the only way to enter setup mode.
+    // Never discard a working configuration during an interrupted update.
+    if (configExists) {
+      error("[Config] Could not reload config.json, retaining previous configuration");
       return false;
     }
-  } catch (err) {
-    error("[Config] Failed to load config.json, using defaults:", err);
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+      throw new Error("Could not load config.json. Check permissions and JSON structure before restarting.");
+    }
+    warn("[Config] config.json not found - using defaults for setup mode");
     fullConfig = defaultConfig;
-    configExists = false;
     return false;
   }
 }
@@ -129,131 +147,40 @@ export function isEnvSet(value: string | undefined): boolean {
 
 // Export dynamic getters for config values that can change
 export function getAllowedOrigins(): string[] {
-  const origins: string[] = [];
-  const domain = normalizeOrigin(process.env.DOMAIN);
-  if (domain) origins.push(domain);
-  const siteUrl = fullConfig.environment.frontend.siteUrl;
-  if (siteUrl) origins.push(siteUrl);
-
-  trace("[CORS Debug] Environment variables:");
-  trace("  FRONTEND_DOMAIN:", process.env.FRONTEND_DOMAIN || "(not set)");
-  trace("  BACKEND_DOMAIN:", process.env.BACKEND_DOMAIN || "(not set)");
-  trace("  ALLOWED_ORIGINS:", process.env.ALLOWED_ORIGINS || "(not set)");
-
-  // Add FRONTEND_DOMAIN if provided (supports http:// and https://)
-  if (isEnvSet(process.env.FRONTEND_DOMAIN)) {
-    const frontendDomain = process.env.FRONTEND_DOMAIN!.trim();
-    if (
-      frontendDomain.startsWith("http://") ||
-      frontendDomain.startsWith("https://")
-    ) {
-      origins.push(frontendDomain);
-      trace("[CORS Debug] Added FRONTEND_DOMAIN:", frontendDomain);
-    } else {
-      // Auto-detect protocol based on BACKEND_DOMAIN or default to https
-      const protocol =
-        isEnvSet(process.env.BACKEND_DOMAIN) &&
-        process.env.BACKEND_DOMAIN!.startsWith("https://")
-          ? "https"
-          : "https";
-      const fullUrl = `${protocol}://${frontendDomain}`;
-      origins.push(fullUrl);
-      trace("[CORS Debug] Added FRONTEND_DOMAIN with protocol:", fullUrl);
+  const origins = new Set<string>();
+  const add = (value: unknown) => {
+    try {
+      const origin = normalizeOrigin(value);
+      if (origin) origins.add(origin);
+    } catch {
+      // Ignore invalid entries rather than accepting a URL with credentials or a path.
     }
+  };
+
+  const { FRONTEND_DOMAIN, BACKEND_DOMAIN, DOMAIN, API_URL, ALLOWED_ORIGINS } = process.env;
+  add(FRONTEND_DOMAIN);
+  add(DOMAIN);
+  add(BACKEND_DOMAIN);
+  add(API_URL);
+  if (isEnvSet(ALLOWED_ORIGINS)) {
+    ALLOWED_ORIGINS!.split(",").forEach(add);
   }
-
-  // Add BACKEND_DOMAIN if provided (for same-origin requests)
-  if (isEnvSet(process.env.BACKEND_DOMAIN)) {
-    const backendDomain = process.env.BACKEND_DOMAIN!.trim();
-    if (
-      backendDomain.startsWith("http://") ||
-      backendDomain.startsWith("https://")
-    ) {
-      origins.push(backendDomain);
-      trace("[CORS Debug] Added BACKEND_DOMAIN:", backendDomain);
-    } else {
-      const protocol = backendDomain.includes("localhost") ? "http" : "https";
-      const fullUrl = `${protocol}://${backendDomain}`;
-      origins.push(fullUrl);
-      trace("[CORS Debug] Added BACKEND_DOMAIN with protocol:", fullUrl);
-    }
+  if (!isEnvSet(FRONTEND_DOMAIN) && !isEnvSet(DOMAIN)) {
+    add(fullConfig.environment.frontend.siteUrl);
+    const saved = fullConfig.environment.backend.allowedOrigins;
+    if (!isEnvSet(ALLOWED_ORIGINS) && Array.isArray(saved)) saved.forEach(add);
   }
-
-  // Always allow localhost on any port (for development)
-  origins.push("http://localhost:3000");
-  origins.push("http://localhost:3001");
-  origins.push("http://127.0.0.1:3000");
-  origins.push("http://127.0.0.1:3001");
-
-  // Allow internal IPs on ports 3000 and 3001 (for Docker networking)
-  // Pattern: http://<any-ip>:3000 or http://<any-ip>:3001
-  // We'll handle this dynamically in the CORS middleware
-
-  // Add ALLOWED_ORIGINS from environment if provided
-  if (process.env.ALLOWED_ORIGINS) {
-    const envOrigins = process.env.ALLOWED_ORIGINS.split(",").map((o: string) =>
-      o.trim()
-    );
-    origins.push(...envOrigins);
-  }
-
-  // Add origins from config.json (if exists and not overridden)
-  if (
-    !isEnvSet(process.env.ALLOWED_ORIGINS) &&
-    !isEnvSet(process.env.FRONTEND_DOMAIN)
-  ) {
-    const configOrigins = fullConfig.environment.backend.allowedOrigins || [];
-    origins.push(...configOrigins);
-    trace("[CORS Debug] Added origins from config.json:", configOrigins);
-  }
-
-  // Remove duplicates
-  const uniqueOrigins = [...new Set(origins)];
-  trace("[CORS Debug] Final allowed origins:", uniqueOrigins);
-  return uniqueOrigins;
+  return [...origins];
 }
 
-/**
- * Whether a request Origin may be reflected with Access-Control-Allow-Credentials.
- * Mirrors the global CORS origin callback in server.ts so route-level headers
- * cannot bypass the allowlist (credentialed ACAO must never be set for unlisted origins).
- */
+/** Only explicitly configured HTTP(S) origins may receive credentialed CORS. */
 export function isOriginAllowed(origin: string | undefined | null): boolean {
-  if (!origin) {
-    return false;
-  }
-
-  // During OOBE (setup mode), allow any HTTPS origin — same as server CORS
-  if (!getConfigExists() && origin.startsWith("https://")) {
-    return true;
-  }
-
-  const allowedOrigins = getAllowedOrigins();
-  if (allowedOrigins.indexOf(origin) !== -1) {
-    return true;
-  }
-
+  if (!origin || !/^https?:\/\//i.test(origin)) return false;
   try {
-    const url = new URL(origin);
-    if (url.hostname === "localhost" || url.hostname === "127.0.0.1") {
-      return true;
-    }
-
-    // Docker / Unraid direct access: any IPv4 on ports 3000 or 3001
-    const port = url.port
-      ? parseInt(url.port, 10)
-      : url.protocol === "https:"
-        ? 443
-        : 80;
-    const ipPattern = /^\d+\.\d+\.\d+\.\d+$/;
-    if (ipPattern.test(url.hostname) && (port === 3000 || port === 3001)) {
-      return true;
-    }
+    return getAllowedOrigins().includes(normalizeOrigin(origin));
   } catch {
     return false;
   }
-
-  return false;
 }
 
 // Export constants
@@ -275,6 +202,7 @@ export function reloadConfig() {
   info("🔄 Reloading configuration...");
   const success = loadConfig();
   if (success) {
+    config = getCurrentConfig();
     info("✅ Configuration reloaded successfully");
   }
   return { success, configExists };
@@ -313,13 +241,6 @@ export function getCurrentConfig() {
   };
 }
 
-// Export the full config for routes that need it (analytics, sitemap, etc)
-export default {
-  ...fullConfig.environment,
-  analytics: fullConfig.analytics,
-  branding: fullConfig.branding,
-  externalLinks: fullConfig.externalLinks,
-  email: fullConfig.email,
-  frontend: fullConfig.environment.frontend,
-  pushNotifications: fullConfig.pushNotifications,
-};
+// A live binding keeps existing default imports current after setup and settings changes.
+let config = getCurrentConfig();
+export { config as default };

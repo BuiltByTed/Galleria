@@ -87,7 +87,3 @@ export const LICENSE_OPTIONS: LicenseOption[] = [
 export function getLicenseById(id: string): LicenseOption | undefined {
   return LICENSE_OPTIONS.find(license => license.id === id);
 }
-
-export function getDefaultLicense(): LicenseOption {
-  return LICENSE_OPTIONS.find(license => license.id === 'cc-by') || LICENSE_OPTIONS[0];
-}
