@@ -44,7 +44,7 @@ data/.installation-analytics.json
 # Video files (HLS playlists and segments)
 video/
 
-# PM2 config (generated at runtime from ecosystem.local.cjs or ecosystem.docker.cjs)
+# PM2 config (generated at runtime from ecosystem.local.cjs)
 ecosystem.config.cjs
 
 # Database (persist gallery data across updates)
@@ -69,3 +69,8 @@ restart.log
 .vscode/
 *.swp
 *.swo
+
+# Rust build output
+/backend/target/
+/.releases/
+!/backend/src/video/

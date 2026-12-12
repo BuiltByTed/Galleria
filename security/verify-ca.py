@@ -48,8 +48,9 @@ def inspect(image, platform):
         'image': image, 'platform': platform, 'id': metadata['Id'], 'count': len(certs),
         'g3': any(c['g3'] for c in certs), 'certificates': certs,
         'bundle_sha256': hashlib.sha256(bundle).hexdigest(),
-        'node_uses_bundle': env.get('SSL_CERT_FILE') == BUNDLE
-        and '--use-openssl-ca' in env.get('NODE_OPTIONS', '').split(),
+        # Both native TLS clients load SSL_CERT_FILE via rustls-native-certs.
+        # An additional certificate directory would bypass this bundle check.
+        'native_uses_bundle': env.get('SSL_CERT_FILE') == BUNDLE and not env.get('SSL_CERT_DIR'),
     }
 
 
@@ -72,11 +73,11 @@ def main():
         new_roots = {c['fingerprint']: c['subject'] for c in current['certificates']}
         current['removed_roots'] = [old_roots[x] for x in sorted(old_roots.keys() - new_roots.keys())]
         current['added_roots'] = [new_roots[x] for x in sorted(new_roots.keys() - old_roots.keys())]
-    current['verified'] = not args.record_baseline and not current['g3'] and current['node_uses_bundle']
+    current['verified'] = not args.record_baseline and not current['g3'] and current['native_uses_bundle']
     args.output.write_text(json.dumps(current, indent=2) + '\n')
     print(json.dumps({k: v for k, v in current.items() if k != 'certificates'}))
     if not args.record_baseline and not current['verified']:
-        raise RuntimeError('G3 remains trusted or Node is not configured to use the checked bundle')
+        raise RuntimeError('G3 remains trusted or the native TLS clients have an unexpected CA source')
 
 
 if __name__ == '__main__':

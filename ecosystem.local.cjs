@@ -1,28 +1,33 @@
-// PM2 reads this as ecosystem.config.cjs. Supply absolute paths for services
-// running in different working directories, including a relative DATA_DIR.
+// This file is copied to <install>/.releases/<id>/ecosystem.config.cjs.
+// Unique names let PM2 retain the stopped previous process until both ports
+// serve the new revision. PM2 receives a restricted environment from deploy-native.
 const path = require('node:path');
-require('dotenv').config({ path: path.join(__dirname, '.env'), quiet: true });
-const { apps } = require('./ecosystem.docker.cjs');
-const dataDir = path.resolve(__dirname, process.env.DATA_DIR || 'data');
-
+const root = process.env.GALLERIA_INSTALL_DIR;
+const data = process.env.DATA_DIR;
+if (!path.isAbsolute(root) || !path.isAbsolute(data)) {
+  throw new Error('Run restart.sh to resolve the installation and data directories.');
+}
 module.exports = {
-  apps: apps.map(app => ({
-    ...app,
+  apps: [{
+    name: 'galleria-' + path.basename(__dirname),
+    cwd: root,
+    script: path.join(__dirname, 'galleria'),
+    interpreter: 'none',
+    exec_mode: 'fork',
+    instances: 1,
+    autorestart: true,
+    kill_timeout: 15000,
+    restart_delay: 1500,
     env: {
-      ...app.env,
-      NODE_ENV: process.env.NODE_ENV || 'production',
-      HOST: process.env.HOST || '0.0.0.0',
-      DATA_DIR: dataDir,
-      // A blank public API URL uses the current browser origin.
-      API_URL: process.env.API_URL || '',
-      DOMAIN: process.env.DOMAIN || '',
-      FRONTEND_DOMAIN: process.env.FRONTEND_DOMAIN || '',
-      BACKEND_DOMAIN: process.env.BACKEND_DOMAIN || '',
-      ALLOWED_ORIGINS: process.env.ALLOWED_ORIGINS || '',
+      GALLERIA_ROOT: __dirname,
+      DATA_DIR: data,
+      BIND_HOST: process.env.BIND_HOST || '127.0.0.1',
+      PORT: '3000',
+      BACKEND_PORT: '3001',
     },
-    error_file: path.join(dataDir, 'logs', app.name + '-error.log'),
-    out_file: path.join(dataDir, 'logs', app.name + '-out.log'),
-    wait_ready: true,
-    listen_timeout: 10000,
-  })),
+    error_file: path.join(data, 'logs', 'galleria-error.log'),
+    out_file: path.join(data, 'logs', 'galleria-out.log'),
+    log_date_format: 'YYYY-MM-DD HH:mm:ss Z',
+    merge_logs: true,
+  }],
 };

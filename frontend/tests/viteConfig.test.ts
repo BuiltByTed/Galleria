@@ -16,7 +16,7 @@ test('development uses the selected deployment and restricts file serving', asyn
   });
   process.env = {
     ...previous, DATA_DIR: dataDir, DOMAIN: '', FRONTEND_DOMAIN: '', BACKEND_DOMAIN: '',
-    API_URL: '', BACKEND_INTERNAL_URL: '',
+    API_URL: '', BACKEND_INTERNAL_URL: '', BACKEND_PORT: '',
   };
   writeFileSync(path.join(dataDir, 'config.json'), JSON.stringify({
     environment: {
@@ -32,7 +32,7 @@ test('development uses the selected deployment and restricts file serving', asyn
   const { define, server } = loaded.config;
   assert.equal(define?.['import.meta.env.VITE_SITE_NAME'], JSON.stringify('Test Gallery'));
   assert.ok(!JSON.stringify(define).includes('private-test-value'));
-  assert.equal(server?.port, 4545);
+  assert.equal(server?.port, 5173);
   assert.deepEqual(server.allowedHosts, ['gallery.example.com']);
   assert.ok(server.fs?.allow);
   assert.ok(!server.fs.allow.includes(path.resolve('..')));
@@ -70,4 +70,17 @@ test('development uses the selected deployment and restricts file serving', asyn
   assert.equal(icon.headers.get('content-type'), 'image/png');
   assert.ok((await icon.arrayBuffer()).byteLength > 0);
   assert.equal((await fetch(url + '/albums-data/homepage.json')).status, 404);
+
+  process.env.BACKEND_PORT = '4848';
+  const customPort = await loadConfigFromFile({ command: 'serve', mode: 'development' });
+  const route = Object.values(customPort?.config.server?.proxy ?? {})[0];
+  assert.ok(route && typeof route !== 'string');
+  assert.equal(route.target, 'http://127.0.0.1:4848');
+
+  // A release build cannot depend on a local installation or its branding.
+  writeFileSync(path.join(dataDir, 'config.json'), 'not a configuration');
+  process.env.API_URL = 'https://development.example.com';
+  const built = await loadConfigFromFile({ command: 'build', mode: 'production' });
+  assert.equal(built?.config.define?.['import.meta.env.VITE_SITE_NAME'], JSON.stringify('Galleria'));
+  assert.equal(built?.config.define?.['import.meta.env.VITE_API_URL'], JSON.stringify(''));
 });

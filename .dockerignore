@@ -1,18 +1,21 @@
-# Keep the build context limited to the source used by the three images.
+# Include only the client, Rust sources and runtime assets used by Dockerfile.
 **
 !package.json
 !package-lock.json
-!backend/
+!backend/Cargo.toml
+!backend/Cargo.lock
+!backend/src/
+!backend/public/
 !frontend/
-!scripts/
 !shared/
-!config/
-!security/
-!ecosystem.docker.cjs
+!config/config.defaults.json
+!config/icons/
+!security/remove-g3.sh
 !start-docker.sh
 
-# Exclude host binaries, private settings and generated files at any depth.
+/.releases/
 **/node_modules
+**/target
 **/dist
 **/build
 **/coverage
@@ -27,7 +30,6 @@
 **/*.backup
 **/*.local*
 **/*.tsbuildinfo
-config/config.json
 frontend/public/albums-data
 frontend/public/favicon.*
 frontend/public/icon-*.png

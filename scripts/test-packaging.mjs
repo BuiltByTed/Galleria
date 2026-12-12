@@ -1,140 +1,135 @@
-// Run copies against disposable data with process, network and npm stand-ins.
+// Exercise the exact executable or Docker entrypoint used to migrate a release.
+// No PM2 daemon, production data directory, or package installed in node_modules is needed.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { gzipSync } from 'node:zlib';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
+const image = process.env.GALLERIA_TEST_IMAGE;
+const binary = path.resolve(process.env.GALLERIA_TEST_BINARY || path.join(root, 'backend/target/release/galleria'));
 
 function fixture(t) {
-  const dir = mkdtempSync(path.join(tmpdir(), 'galleria-package-'));
+  const dir = realpathSync(mkdtempSync(path.join(tmpdir(), 'galleria-cli-')));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  for (const sub of ['bin', 'scripts', 'data', 'frontend', 'backend']) mkdirSync(path.join(dir, sub));
-  for (const file of ['restart.sh', 'test-setup-wizard.sh', 'start-docker.sh', 'ecosystem.docker.cjs',
-    'ecosystem.local.cjs', 'scripts/download-geoip.sh']) copyFileSync(path.join(root, file), path.join(dir, file));
-  // Resolve dotenv locally even when the host uses a different workspace path.
-  mkdirSync(path.join(dir, 'node_modules'));
-  symlinkSync(path.join(root, 'node_modules/dotenv'), path.join(dir, 'node_modules/dotenv'), 'dir');
-  const write = (name, text) => writeFileSync(path.join(dir, name), text, { mode: 0o700 });
-  const read = name => readFileSync(path.join(dir, name), 'utf8');
-  const stub = (name, source) => write('bin/' + name, '#!/bin/sh\nset -eu\n' + source + '\n');
-  const run = (file, extra = {}) => spawnSync('bash', [file], {
-    cwd: dir,
-    encoding: 'utf8',
-    timeout: 20000,
-    env: {
-      PATH: [path.join(dir, 'bin'), path.dirname(process.execPath), '/usr/bin', '/bin'].join(':'),
-      DATA_DIR: path.join(dir, 'data'),
-      TMPDIR: dir,
-      HOME: dir,
-      PM2_HOME: path.join(dir, '.pm2'),
-      ...extra,
-    },
-  });
-  stub('curl', 'exit 42');
-  for (const command of ['pm2', 'pm2-runtime', 'npm']) stub(command, 'echo "$0 $*" >> calls');
-  return { dir, read, write, stub, run };
+  const data = path.join(dir, 'private data');
+  mkdirSync(data);
+  const mounted = image ? '/data' : data;
+  const database = path.join(data, 'gallery.db');
+  const config = path.join(data, 'config.json');
+
+  function run(command, { fail = false } = {}) {
+    const result = image
+      ? spawnSync('docker', [
+        'run', '--rm', '--pull=never', '--network=none',
+        '--user', `${process.getuid()}:${process.getgid()}`,
+        '-v', `${data}:${mounted}`, '-e', `DATA_DIR=${mounted}`, image, command,
+      ], { timeout: 30000, encoding: 'utf8' })
+      : spawnSync(binary, [command], {
+        cwd: dir, timeout: 30000, encoding: 'utf8',
+        env: {
+          PATH: process.env.PATH, HOME: dir, TMPDIR: dir,
+          GALLERIA_ROOT: dir, DATA_DIR: 'private data', GALLERIA_INSTALL_ANALYTICS: 'false',
+        },
+      });
+    assert.ifError(result.error);
+    const detail = `${command} exited with ${result.status}: ${result.stderr}`;
+    // Docker reserves 125–127 for failures to launch the entrypoint.
+    if (fail) assert.ok(result.status > 0 && result.status < 125, detail);
+    else assert.equal(result.status, 0, detail);
+    return result.stdout.trim();
+  }
+  return { data, mounted, database, config, run };
 }
 
-test('restart refuses a PM2 name belonging to a different checkout', t => {
+test('data-dir resolves the configured mount and backup never creates a missing database', t => {
   const f = fixture(t);
-  f.stub('pm2', `case "$1" in
-    ping) ;;
-    jlist) echo '[{"name":"backend","pm_id":7,"pm2_env":{"pm_cwd":"/another/backend"}}]' ;;
-    *) echo "$*" >> calls ;;
-  esac`);
-  const result = f.run('restart.sh');
-  assert.equal(result.status, 1);
-  assert.match(result.stderr, /PM2 name conflict/);
-  assert.equal(existsSync(path.join(f.dir, 'calls')), false);
+  assert.equal(f.run('data-dir'), f.mounted);
+  f.run('backup', { fail: true });
+  assert.equal(existsSync(f.database), false);
 });
 
-test('PM2 preserves same-origin setup and normalizes a custom data directory', t => {
+test('repeated migration preserves existing albums, changes the default for newly created ones', t => {
   const f = fixture(t);
-  f.write('.env', 'DATA_DIR="private data"\nDOMAIN=https://photos.example.com\n');
-  f.write('inspect.cjs', 'console.log(JSON.stringify(require("./ecosystem.local.cjs").apps))');
-  f.write('inspect.sh', 'node inspect.cjs');
-  const result = f.run('inspect.sh', { DATA_DIR: undefined });
-  assert.equal(result.status, 0, result.stderr);
-  const apps = JSON.parse(result.stdout);
-  assert.equal(apps.length, 2);
-  for (const app of apps) {
-    assert.equal(app.env.DOMAIN, 'https://photos.example.com');
-    assert.equal(app.env.API_URL, '');
-    assert.equal(app.env.DATA_DIR, path.join(f.dir, 'private data'));
-    assert.equal(app.autorestart, true);
+  const old = new DatabaseSync(f.database);
+  try {
+    old.exec(`
+      CREATE TABLE albums (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL UNIQUE,
+        published BOOLEAN NOT NULL DEFAULT 1,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+      );
+      INSERT INTO albums (id, name, published) VALUES (7, 'Public', 1), (8, 'Private', 0);
+    `);
+  } finally {
+    old.close();
+  }
+  f.run('migrate');
+  f.run('migrate');
+  const current = new DatabaseSync(f.database);
+  try {
+    current.exec("INSERT INTO albums (name) VALUES ('New')");
+    const albums = current.prepare('SELECT id, name, published FROM albums ORDER BY id').all();
+    assert.deepEqual(albums.map(row => [row.id, row.name, row.published]), [
+      [7, 'Public', 1], [8, 'Private', 0], [9, 'New', 0],
+    ]);
+    assert.deepEqual(current.prepare('PRAGMA foreign_key_check').all(), []);
+    assert.equal(current.prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
+    assert.ok(current.prepare('PRAGMA table_info(share_links)').all().some(column => column.name === 'video_id'));
+  } finally {
+    current.close();
   }
 });
 
-test('setup wizard test uses disposable storage and leaves PM2 and existing data untouched', t => {
+test('backup before migration captures committed WAL data and keeps the source untouched', t => {
   const f = fixture(t);
-  f.write('data/config.json', 'existing');
-  f.write('package-lock.json', 'locked');
-  f.stub('npm', 'test "$*" = "run dev"\necho "$DATA_DIR" > wizard-dir\ntest -d "$DATA_DIR"\ntest ! -e "$DATA_DIR/config.json"');
-  const result = f.run('test-setup-wizard.sh');
-  assert.equal(result.status, 0, result.stderr);
-  assert.equal(f.read('data/config.json'), 'existing');
-  assert.equal(f.read('package-lock.json'), 'locked');
-  assert.equal(existsSync(f.read('wizard-dir').trim()), false);
-  assert.equal(existsSync(path.join(f.dir, 'calls')), false);
-});
-
-test('failed migrations stop Docker startup before caches and workers', t => {
-  const f = fixture(t);
-  f.write('scripts/run-all-migrations.js', 'process.exit(9)');
-  const result = f.run('start-docker.sh');
-  assert.equal(result.status, 9, result.stderr);
-  assert.equal(existsSync(path.join(f.dir, 'calls')), false);
-});
-
-test('partial GeoIP downloads are discarded and a complete retry is installed', t => {
-  const f = fixture(t);
-  f.write('partial.gz', gzipSync('city').subarray(0, -1));
-  f.write('complete.gz', gzipSync('city'));
-  f.stub('curl', 'for dest do :; done\ncp "$INPUT" "$dest"');
-  assert.equal(f.run('scripts/download-geoip.sh', { INPUT: 'partial.gz' }).status, 0);
-  assert.equal(existsSync(path.join(f.dir, 'data/GeoLite2-City.mmdb')), false);
-  assert.equal(f.run('scripts/download-geoip.sh', { INPUT: 'complete.gz' }).status, 0);
-  assert.equal(f.read('data/GeoLite2-City.mmdb'), 'city');
-});
-
-test('restart replaces only owned PM2 workers and checks the proxied API before saving', t => {
-  const f = fixture(t);
-  f.write('data/GeoLite2-City.mmdb', 'test');
-  f.write('data/config.json', '{}');
-  f.write('data/gallery.db', 'test');
-  f.write('.env', 'EXAMPLE=$(touch env-was-executed)\n');
-  for (const file of ['validate-translations', 'run-all-migrations', 'generate-homepage-html', 'check-version-update']) {
-    f.write('scripts/' + file + '.js', '');
+  const config = JSON.stringify({ branding: { siteName: 'Original gallery' } });
+  writeFileSync(f.config, config, { mode: 0o600 });
+  const source = new DatabaseSync(f.database);
+  try {
+    source.exec(`
+      PRAGMA journal_mode=WAL;
+      PRAGMA wal_autocheckpoint=0;
+      CREATE TABLE legacy (title TEXT);
+      PRAGMA wal_checkpoint(TRUNCATE);
+      INSERT INTO legacy VALUES ('Committed in WAL');
+    `);
+    assert.ok(statSync(f.database + '-wal').size > 0);
+    const reported = f.run('backup');
+    assert.equal(path.dirname(reported), path.join(f.mounted, 'backups'));
+    const backup = path.join(f.data, 'backups', path.basename(reported));
+    assert.equal(readFileSync(path.join(backup, 'config.json'), 'utf8'), config);
+    assert.equal(readFileSync(f.config, 'utf8'), config);
+    assert.equal(source.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE name='users'").get().n, 0);
+    source.exec("UPDATE legacy SET title='Changed after backup'");
+    const snapshot = new DatabaseSync(path.join(backup, 'gallery.db'), { readOnly: true });
+    try {
+      assert.equal(snapshot.prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
+      assert.equal(snapshot.prepare('SELECT title FROM legacy').get().title, 'Committed in WAL');
+    } finally {
+      snapshot.close();
+    }
+    if (process.platform !== 'win32') {
+      for (const file of ['config.json', 'gallery.db']) {
+        assert.equal(statSync(path.join(backup, file)).mode & 0o077, 0);
+      }
+    }
+  } finally {
+    source.close();
   }
-  const workers = [
-    { name: 'backend', pm_id: 3, pm2_env: { pm_cwd: path.join(f.dir, 'backend'), status: 'online' } },
-    { name: 'frontend', pm_id: 7, pm2_env: { pm_cwd: path.join(f.dir, 'frontend'), status: 'online' } },
-    { name: 'another-service', pm_id: 11, pm2_env: { pm_cwd: '/elsewhere', status: 'online' } },
-  ];
-  f.write('workers.json', JSON.stringify(workers));
-  f.stub('pm2', 'if [ "$1" = jlist ]; then cat workers.json; else echo "$*" >> events; fi');
-  f.stub('curl', 'echo "$*" >> events\necho \'{"status":"ok"}\'');
-  const result = f.run('restart.sh');
-  assert.equal(result.status, 0, result.stderr);
-  assert.equal(existsSync(path.join(f.dir, 'env-was-executed')), false);
-  assert.match(f.read('events'), /^ping\ndelete 3\ndelete 7\nstart ecosystem\.config\.cjs\n[^\n]*127\.0\.0\.1:3000\/api\/health\nsave\n$/);
 });
 
-test('Docker startup migrates, refreshes data, then hands off to the process supervisor', t => {
+test('a corrupt database stops migration without replacing gallery storage', t => {
   const f = fixture(t);
-  f.write('data/GeoLite2-City.mmdb', 'test');
-  f.write('data/config.json', '{}');
-  f.write('data/gallery.db', 'test');
-  for (const file of ['run-all-migrations', 'generate-static-json', 'generate-homepage-html']) {
-    f.write('scripts/' + file + '.js', "require('node:fs').appendFileSync('events', '" + file + "\\n')");
-  }
-  f.stub('pm2-runtime', 'echo "$*" >> events');
-  const result = f.run('start-docker.sh');
-  assert.equal(result.status, 0, result.stderr);
-  assert.equal(f.read('events'), 'run-all-migrations\ngenerate-static-json\ngenerate-homepage-html\nstart ecosystem.config.cjs\n');
+  const broken = Buffer.alloc(4096, 0x42);
+  writeFileSync(f.database, broken);
+  f.run('migrate', { fail: true });
+  assert.deepEqual(readFileSync(f.database), broken);
+  assert.equal(existsSync(f.config), false);
 });

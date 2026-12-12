@@ -1,443 +1,207 @@
 # Galleria
 
-A modern photography portfolio website built with React 19, TypeScript, Express 5, and SQLite. Features optimized image delivery, admin panel, analytics tracking, and responsive design.
+Galleria is a self-hosted photo and video portfolio. Organize albums, publish a gallery, share private media and manage users from a browser.
 
-**🌐 Live Demo:** [tedcharles.net](https://tedcharles.net)
+Galleria 1.3 runs one Rust server for the gallery, API, media processing and background jobs. It serves a React and TypeScript client and stores accounts and gallery metadata in SQLite. The production container includes FFmpeg and runs without Node.js or PM2.
 
----
+[Live demo](https://tedcharles.net) · [Docker Hub](https://hub.docker.com/r/tedcharles/galleria) · [Source](https://github.com/BuiltByTed/Galleria) · [Issues](https://github.com/BuiltByTed/Galleria/issues)
 
-## 🐳 Docker Hub
+**Upgrading an existing gallery?** Read [Upgrading and protecting your data](#upgrading-and-protecting-your-data) before starting the new version.
 
-Pre-built Docker images are available on Docker Hub: **[hub.docker.com/r/tedcharles/galleria](https://hub.docker.com/r/tedcharles/galleria)**
+## Quick start with Docker
 
-```bash
-# Pull latest production image
-docker pull tedcharles/galleria:latest
-
-# Pull latest development image
-docker pull tedcharles/galleria:dev
-
-# Pull specific version
-docker pull tedcharles/galleria:v1.2.0
-```
-
-**Quick Start with Docker Hub image:**
+On the Docker host, run the following commands to make the gallery available on loopback only.
 
 ```bash
-# Create data directory
-mkdir -p ~/galleria-data
-
-# Run with Docker
+mkdir -p "$HOME/galleria-data"
 docker run -d \
   --name galleria \
-  -p 3000:3000 \
-  -v ~/galleria-data:/data \
+  --restart unless-stopped \
+  -p 127.0.0.1:3000:3000 \
+  -v "$HOME/galleria-data:/data" \
   -e DATA_DIR=/data \
-  tedcharles/galleria:latest
+  -e GALLERIA_SUPERVISED=1 \
+  tedcharles/galleria:v1.3.0
 ```
 
-Keep the server on a trusted network until you create the first admin account. Open `http://YOUR-SERVER-IP:3000` and create a username and password. No email address, DNS setup, or second exposed port is required. Email is requested only when you choose Google sign-in. Local accounts can use MFA and passkeys; email password recovery requires an email-based account.
+1. Open [the gallery](http://localhost:3000) on the host. For a remote server, use an SSH tunnel, for example `ssh -L 3000:127.0.0.1:3000 user@server`. Keep setup private until you create the first administrator.
+2. Choose a site name, an administrator name, a username and a password. You can also choose Google sign-in. Local username accounts support MFA and passkeys. Email-based password recovery requires an account with an email address and a configured SMTP server.
+3. Open [the admin panel](http://localhost:3000/admin), create an album and upload photos or videos. Allow processing to finish, review the results and publish the album when ready.
+4. Check the running version with `curl -fsS http://127.0.0.1:3000/api/health`. The JSON includes `status`, `runtime`, `version` and the build `revision`.
 
-For Nginx Proxy Manager, create one proxy host pointing to your server's WebUI port, using HTTP upstream, and enable SSL. No custom API location is needed. For plain nginx:
+The `tedcharles/galleria:latest` tag tracks production builds. Version tags such as `v1.3.0` pin a release. The `dev` tag tracks development builds.
 
-```nginx
-server {
-    listen 443 ssl;
-    server_name photos.example.com;
-    # Configure your ssl_certificate and ssl_certificate_key here.
-    client_max_body_size 0;
-    location / {
-        proxy_pass http://YOUR-SERVER-IP:3000;
-        proxy_set_header Host $http_host;
-        proxy_set_header X-Forwarded-Host $http_host;
-        proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_buffering off;
-        proxy_read_timeout 3600s;
-    }
-}
-```
-
-`DOMAIN=https://photos.example.com` is optional. Leaving it blank uses your browser's origin. If your public hostname changes after setup, set `DOMAIN` to update generated links and Google/passkey origins.
-
-**Upgrading existing Unraid/Docker installations:** keep your current volumes, port mappings, and environment variables. `/app/data` remains the default for existing Unraid templates; installations using `DATA_DIR=/data` remain supported. Existing email/password accounts keep their logins and data. `FRONTEND_DOMAIN`, `BACKEND_DOMAIN`, `API_URL`, `ALLOWED_ORIGINS`, and saved split-domain API URLs remain supported. To intentionally switch an existing split-domain installation to one domain, remove `BACKEND_DOMAIN`/`API_URL`, set `DOMAIN` to the public URL, and point the reverse proxy to port 3000. Update your Google OAuth redirect URI if you use Google sign-in.
-
-| Variable | Default / purpose |
-| --- | --- |
-| `DOMAIN` | Optional public URL; blank for automatic same-origin access |
-| `FRONTEND_DOMAIN` | Legacy frontend URL override |
-| `BACKEND_DOMAIN` / `API_URL` | Legacy public API URL; explicit values preserve split-domain access |
-| `BACKEND_INTERNAL_URL` | Internal proxy target; defaults to `http://127.0.0.1:3001` |
-| `DATA_DIR` | `/app/data` in Docker unless explicitly set, e.g. `/data` |
-| `ALLOWED_ORIGINS` | Optional additional allowed browser origins |
-| `TRUSTED_PROXIES` | Comma-separated addresses or subnets. Defaults to loopback, link-local and private networks. Narrow this to your actual proxy, e.g. `loopback,192.0.2.1`. Keep loopback for the internal web proxy. |
-| `GALLERIA_INSTALL_ANALYTICS` | Defaults to false. Set to true to send the event type and timestamp for installation and setup to galleria.website. This is independent of gallery analytics. |
-
-**Available tags:**
-
-- `:latest` - Latest production build
-- `:dev` - Latest development build
-- `:vX.Y.Z` - Specific version (e.g., `:v1.2.3`)
-
----
-
-## Quick Start
-
-### Prerequisites
-
-- **Node.js** 22+ (for development)
-- **Docker & Docker Compose** (for Docker deployment)
-- **Google OAuth credentials** (optional - password-based authentication works without it)
-
----
-
-## 🚀 Getting Started
-
-### Option 1: Docker (Recommended)
-
-**Single container deployment with PM2 process management.**
-
-1. **Clone the repository:**
+### Build with Docker Compose
 
 ```bash
 git clone https://github.com/BuiltByTed/Galleria.git
 cd Galleria
+mkdir -p "$HOME/galleria-data"
+DATA_DIR="$HOME/galleria-data" docker compose up -d --build
 ```
 
-2. **Create a data directory:**
+The checked-in Compose file publishes port 3000 on all host interfaces. Restrict it to a trusted network during setup or change the mapping to `127.0.0.1:3000:3000` for a proxy running on the host. To persist the host storage path between Compose commands, set `DATA_DIR` to the absolute host directory in the project's `.env`. Compose mounts that directory at `/data` inside the container.
+
+## Upgrading and protecting your data
+
+1. Stop the server and save a complete copy of the data directory, including the original media, database, configuration and any SQLite sidecar files. Keep it outside the live volume. Save the previous image tag or executable, environment and volume mappings as well.
+2. Keep the existing data mount. The Docker image defaults to `/app/data` for older Unraid templates. Installations using `DATA_DIR=/data` should continue to mount `/data`. A setup prompt on a configured installation is a reason to stop and verify the mount and configuration.
+3. Start the new server with the same data directory. It migrates the SQLite schema on startup. **Sign in again** after switching from the Node server. The Rust server uses a new session format. Check the gallery, album visibility, sign-in, downloads, and any Google or SMTP integrations you use.
+4. Review private video links created on older versions. Some old records grant access to the whole album because they have no video identifier. Revoke those links and create new video-only links where needed.
+
+To roll back, stop the new server and preserve any changes made since the upgrade. Restore the matching pre-upgrade data, configuration and software together before restarting. Keep only one server writing to a gallery at a time.
+
+### Database snapshots
 
 ```bash
-mkdir -p ~/galleria-data
+# Running container
+docker exec galleria galleria backup
+
+# Native build, from the project root
+./backend/target/release/galleria backup
 ```
 
-3. **Configure environment variables** in `docker-compose.yml`:
+The `backup` command (also available as `backup-database`) prints a new directory under `DATA_DIR/backups`. It takes a consistent SQLite snapshot, checks its integrity and copies `config.json` when present. An optional output directory selects a different parent for the snapshot. A container needs a persistent mount for that location. Keep copies off the host and manage retention yourself. Snapshots contain credentials and exclude photos and videos.
 
-```yaml
-environment:
-  - DATA_DIR=/data
-  - DOMAIN= # Optional, e.g. https://photos.yourdomain.com
-volumes:
-  - ~/galleria-data:/data
+## Public access and configuration
+
+Point your HTTPS reverse proxy at port 3000 over HTTP. This one port serves the browser application, API, images and video. Nginx Proxy Manager needs one proxy host and an SSL certificate. For nginx running on the Docker host, these directives belong in your existing TLS server block.
+
+```nginx
+server_name photos.example.com;
+client_max_body_size 0;
+location / {
+    proxy_pass http://127.0.0.1:3000;
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Forwarded-Host $http_host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_buffering off;
+    proxy_read_timeout 3600s;
+}
 ```
 
-4. **Build and start:**
+The example lets Galleria handle upload limits. Set a lower proxy limit if appropriate. For a gallery first set up on localhost, set `DOMAIN=https://photos.example.com` to the real public origin and recreate the container. When the proxy runs in another container, connect both services to a private Docker network and use the gallery service name for the upstream.
 
-```bash
-docker compose up -d --build
-```
+Use **Admin → Settings** for branding, accounts, quality, notifications and integrations. Set deployment variables in the container environment or copy `.env.example` to `.env` in the native installation. For native runs, exported variables take precedence over `backend/.env`, which takes precedence over the root `.env`. Keep secrets out of source control.
 
-5. **Access the application:**
+| Variable | Purpose |
+| --- | --- |
+| `DOMAIN` | Public origin, such as `https://photos.example.com`. Setup otherwise records the browser origin. Set this when changing the public hostname. |
+| `FRONTEND_DOMAIN` | Explicit frontend origin. Takes precedence over `DOMAIN`. |
+| `API_URL` or `BACKEND_DOMAIN` | Public API origin for split-domain deployments. `API_URL` takes precedence. |
+| `GALLERIA_ROOT` | Native installation root. Defaults to the working directory. Relative data paths resolve from here. |
+| `DATA_DIR` | Persistent storage. Defaults to `./data` for native installations and `/app/data` in the image. Compose uses `/data` inside the container. |
+| `BIND_HOST` | Listener address. Defaults to loopback for native installations and `0.0.0.0` inside Docker. |
+| `PORT` and `BACKEND_PORT` | Override the default gallery port 3000 and compatibility port 3001. Publish the latter only if needed by an existing proxy. |
+| `ALLOWED_ORIGINS` | Comma-separated trusted browser origins. Use full origins, including scheme and any nonstandard port. |
+| `TRUSTED_PROXIES` | Addresses or subnets allowed to supply forwarded headers. Defaults to loopback, link-local and private networks. Narrow this to the actual proxy addresses, or use `none` for direct connections. |
+| `GALLERIA_SUPERVISED` | Set to `1` only when a supervisor or container restart policy will restart the server after an administrator requests a restart. |
+| `GALLERIA_INSTALL_ANALYTICS` | Off by default. Set to `true` to send installation and setup events with timestamps to galleria.website. Gallery analytics are configured separately. |
 
-- Frontend: http://localhost:3000
-- Admin Panel: http://localhost:3000/admin
+### Google OAuth and split domains
 
----
+Create OAuth credentials in [Google Cloud Console](https://console.cloud.google.com) and configure **Settings → Google OAuth**. Register the redirect URI for the public origin serving your API.
 
-### Option 2: Development Setup
+- Single domain — `https://photos.example.com/api/auth/google/callback`
+- Local installation — `http://localhost:3000/api/auth/google/callback`
+- Separate API origin — `https://api.example.com/api/auth/google/callback`
 
-1. **Clone and install dependencies:**
+To consolidate a split-domain installation, remove `BACKEND_DOMAIN` and `API_URL`, set `DOMAIN` to the public gallery origin, and remove or update any `FRONTEND_DOMAIN` override. Route requests to port 3000 and update the OAuth redirect URI. Review saved browser origins and sign-in options whenever the hostname changes.
+
+### Security and privacy
+
+- Give users the least access they need through the viewer, manager and administrator roles.
+- Managers and administrators can view location metadata. Original downloads can include embedded metadata.
+- Enabling AI title generation sends image thumbnails to OpenAI and may incur charges. Configure the API key under **Settings → OpenAI**.
+- Use TLS for authenticated SMTP and test delivery after upgrading.
+- Review access to old logs and analytics records. Rotate any exposed VAPID private key in push settings and resubscribe devices. Revoke private links or invitations exposed in old logs.
+
+## Video encoding
+
+Install FFmpeg and FFprobe on native hosts. Both tools are included in the image. Enable **Settings → Video Quality → Hardware Transcoding** to use compatible hardware. Available encoders depend on the FFmpeg build, drivers and devices. The server checks NVIDIA NVENC, Intel Quick Sync, AMD AMF, Apple VideoToolbox and VA-API.
+
+For NVIDIA in Docker, install the host driver and [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/install-guide.html). Uncomment `runtime: nvidia` in `docker-compose.yml`. The Compose file already sets `NVIDIA_VISIBLE_DEVICES=all` and `NVIDIA_DRIVER_CAPABILITIES=compute,video,utility`. Recreate the container after enabling GPU access.
+
+## Native builds and development
+
+Install Git, a C toolchain, Rust through rustup, Node.js 22.13 or later with npm, and FFmpeg with FFprobe on your path. The repository pins Rust 1.98.0 in `rust-toolchain.toml`. Node.js builds the browser client and runs development tools.
 
 ```bash
 git clone https://github.com/BuiltByTed/Galleria.git
 cd Galleria
 npm ci --include=dev
+npm run build
+npm run build:server
+./backend/target/release/galleria serve
 ```
 
-2. **Start the development server:**
+Open [the gallery](http://localhost:3000) and complete setup. Start the native server from the project root or set `GALLERIA_ROOT` to that directory. To run a debug build with the compiled client, use `cargo run --locked --manifest-path backend/Cargo.toml -- serve`.
+
+For frontend development, run `npm run dev` from the root and open the Vite URL, normally `http://localhost:5173`. Vite forwards API requests to the Rust listener on port 3001. Use a separate `DATA_DIR` for development so local setup and media jobs cannot affect the live gallery.
+
+### Checks
 
 ```bash
-npm run dev
+npm test
+npm run lint
+npm run validate-translations
 ```
 
-3. **Open your browser:**
-   Navigate to `http://localhost:3000` - the setup wizard will guide you through initial configuration.
-
----
-
-## 📦 Production Deployment
-
-### Using PM2
-
-Use Node.js 22 with npm, FFmpeg, curl and gzip. From the repository root, install PM2 once and run the local deployment script.
+`npm test` runs frontend and Rust tests, builds both components and exercises the release server with disposable storage. To check a local image, build it first and pass its tag to the deployment tests.
 
 ```bash
-npm install -g pm2
-./restart.sh
+docker build -t galleria:local .
+GALLERIA_TEST_IMAGE=galleria:local npm run test:deployment
 ```
 
-The script installs workspace dependencies, applies migrations, builds the frontend, checks backend types and verifies the proxy before saving the PM2 process list. It stops if the names `backend` or `frontend` already belong to another checkout. Run `pm2 startup` once and follow the command it prints if you want startup on boot.
+### Deploying a native build with PM2
 
-### Using Docker
-
-See [Docker Deployment](#option-1-docker-recommended) section above.
-
-### Automated Deployment
-
-**Via GitHub Actions:**
-
-Push to `master` (prod) or `devel` branch, and GitHub Actions automatically deploys.
-
-**Manual deployment:**
+Linux hosts using `restart.sh` also need Bash, Python 3 with SQLite, `flock` and PM2. Install PM2 once with `npm install -g pm2`. Run the script from a separate source checkout when upgrading an existing Node deployment. Point `GALLERIA_INSTALL_DIR` at the existing installation that owns the configuration and data.
 
 ```bash
-git pull origin <branch>
-./restart.sh
+GALLERIA_INSTALL_DIR=/absolute/path/to/installation ./restart.sh
 ```
 
-The `restart.sh` script handles:
-
-- Install all dependencies
-- Optimize all images
-- Build both frontend and backend
-- Restart services via PM2
-
----
-
-## 🎬 Hardware Video Encoding
-
-Galleria supports hardware-accelerated video encoding for faster video processing using your GPU.
-
-### Supported Hardware
-
-- **NVIDIA GPUs** (NVENC) - Docker and native
-- **Intel Quick Sync Video** (QSV) - Native only
-- **AMD GPUs** (AMF) - Native only
-- **Apple VideoToolbox** - macOS native only
-- **VA-API** - Linux native only
-
-### Docker Setup (NVIDIA GPUs)
-
-**Prerequisites:**
-1. NVIDIA GPU with driver installed on host
-2. NVIDIA Container Toolkit installed: [Installation Guide](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/install-guide.html)
-
-**Enable in `docker-compose.yml`:**
-
-```yaml
-services:
-  app:
-    runtime: nvidia  # Enable NVIDIA runtime
-    environment:
-      - NVIDIA_VISIBLE_DEVICES=all
-      - NVIDIA_DRIVER_CAPABILITIES=compute,video,utility
-```
-
-### Non-Docker Setup
-
-Hardware encoding automatically detects and uses available GPU encoders on your system. No special configuration needed - just ensure GPU drivers are installed.
-
-### Enable Hardware Encoding
-
-1. Navigate to **Admin Panel → Settings → Video Quality**
-2. Toggle **Hardware Transcoding** to enabled
-3. Video processing will now use GPU acceleration when available
-
-**Performance:** Hardware encoding can be 5-10x faster than software encoding, especially for high-resolution videos.
-
----
-
-## ⚙️ Configuration
-
-Configuration is managed through environment variables or the admin panel - you don't need to edit config files directly.
-
-### Docker Deployment
-
-Configure via environment variables in `docker-compose.yml`:
-
-```yaml
-environment:
-  - DATA_DIR=/data
-  - DOMAIN= # Optional, e.g. https://photos.yourdomain.com
-```
-
-### Non-Docker Deployment
-
-1. **Copy the example environment file:**
-
-   ```bash
-   cp .env.example .env
-   ```
-
-2. **Edit `.env` with your settings:**
-   ```bash
-   DOMAIN= # Optional public URL
-   DATA_DIR=./data
-   ```
-
-After initial setup, all configuration is managed through the **Admin Panel** at `/admin` → Settings.
-
-### Google OAuth Setup (Optional)
-
-Google OAuth is completely optional. You can use password-based authentication without any OAuth setup.
-
-**To enable Google OAuth login:**
-
-1. Go to [Google Cloud Console](https://console.cloud.google.com)
-2. Create OAuth 2.0 credentials
-3. Add authorized redirect URIs:
-   - Single-domain: `https://photos.yourdomain.com/api/auth/google/callback`
-   - Local: `http://localhost:3000/api/auth/google/callback`
-   - Existing split-domain: keep your backend URL, e.g. `https://api.yourdomain.com/api/auth/google/callback`
-4. Configure OAuth credentials in Admin Panel → Settings → Advanced Settings → Authentication
-
----
-
-## 📸 Adding Photos
-
-1. Navigate to `/admin`
-2. Select album → Upload Photos
-3. Images auto-optimize in background
-
----
-
-## 🛠️ Common Tasks
-
-**View logs (PM2):**
-
-```bash
-pm2 logs backend
-pm2 logs frontend
-```
-
-**View logs (Docker):**
-
-```bash
-docker exec galleria pm2 logs
-```
-
-**Restart services:**
-
-```bash
-pm2 restart backend
-pm2 restart frontend
-# or for Docker
-docker compose restart app
-```
-
-**Optimize images:**
-
-```bash
-node scripts/optimize_all_images.js
-```
-
----
-
-## 📚 Project Structure
-
-```
-galleria/
-├── backend/              # Express API
-│   ├── src/
-│   │   ├── server.ts    # Main server
-│   │   └── routes/      # API endpoints
-│   └── package.json
-├── frontend/            # React app
-│   ├── src/
-│   └── package.json
-├── data/                # Data directory (not in Git)
-│   ├── config.json      # Configuration (auto-generated, managed via admin panel)
-│   ├── photos/          # Original photos
-│   ├── optimized/       # Generated images
-│   └── gallery.db       # SQLite database
-├── .env.example         # Environment variables template (copy to .env)
-├── scripts/             # Utility scripts
-├── Dockerfile           # Docker container
-├── docker-compose.yml   # Docker Compose config
-└── package.json         # Root dependencies
-```
-
----
-
-## Upgrading and protecting your data
-
-Back up the entire data directory before upgrading. Stop writes while snapshotting the media and configuration. For a consistent SQLite backup, run `node scripts/backup-database.js` from an installed checkout with the correct `DATA_DIR`. This command retains 30 database snapshots and does not back up photos or videos.
-
-- Review legacy links to private videos. Older versions recorded those as access to the entire album. Revoke them and create new video-only links from the updated sharing dialog.
-- Review who could read old logs and analytics. If a VAPID private key was logged, rotate the key pair in push settings and resubscribe devices. Revoke any private share or invitation links exposed in old logs.
-- Managers and administrators can view location metadata. Downloads of original files can include embedded metadata.
-- Authenticated SMTP requires TLS. Test delivery after upgrading.
-- Filename normalization and duplicate repair now preview changes. Pass `--apply` only after reviewing the preview. Bulk album deletion requires `--confirm-delete-all-albums`.
-
-## Checks
-
-With the development dependencies installed, run `npm test`, `npm run lint --workspace frontend`, and `npm run validate-translations`. Deployment tests use disposable storage. To test a local combined container image, set `GALLERIA_TEST_IMAGE` when running `node --test scripts/test-deployment.mjs`.
-
-## 🔒 Security
-
-- ✅ CSRF protection on all mutations
-- ✅ Rate limiting (configurable)
-- ✅ Input validation and sanitization
-- ✅ Path traversal protection
-- ✅ Security headers (Helmet)
-- Terminate HTTPS at your reverse proxy and forward the original scheme and host
-- ✅ Multiple auth methods (OAuth, password, passkey)
-- ✅ Role-based access control (viewer, manager, admin)
-
----
-
-## 🌍 Internationalization
-
-Galleria supports **37 languages** with full UI and SEO localization:
-
-- 🇺🇸 English
-- 🇪🇸 Spanish
-- 🇫🇷 French
-- 🇵🇹 Portuguese
-- 🇷🇺 Russian
-- 🇩🇪 German
-- 🇹🇷 Turkish
-- 🇮🇹 Italian
-- 🇵🇱 Polish
-- 🇺🇦 Ukrainian
-- 🇷🇴 Romanian
-- 🇳🇱 Dutch
-- 🇬🇷 Greek
-- 🇭🇺 Hungarian
-- 🇨🇿 Czech
-- 🇪🇸 Catalan
-- 🇸🇪 Swedish
-- 🇧🇬 Bulgarian
-- 🇷🇸 Serbian
-- 🇩🇰 Danish
-- 🇫🇮 Finnish
-- 🇳🇴 Norwegian
-- 🇸🇰 Slovak
-- 🇭🇷 Croatian
-- 🇱🇹 Lithuanian
-- 🇸🇮 Slovenian
-- 🐑 Basque
-- 🏛️ Latin
-- 🇨🇳 Chinese (Simplified)
-- 🇮🇩 Indonesian
-- 🇯🇵 Japanese
-- 🇻🇳 Vietnamese
-- 🇰🇷 Korean
-- 🇵🇭 Filipino
-- 🇹🇭 Thai
-- 🇲🇾 Malay
-- 🇲🇲 Burmese
-
-### Changing Language
-
-1. Navigate to **Admin Panel → Settings → Branding**
-2. Select your preferred language from the dropdown
-3. The entire site (including SEO meta tags) updates instantly
-
-The selected language applies to:
-- All UI elements and buttons
-- Navigation and menus
-- Admin panel
-- SEO titles and descriptions
-- Error messages and notifications
-
----
-
-## 🔗 Links
-
-- **📦 Repository:** [github.com/BuiltByTed/Galleria](https://github.com/BuiltByTed/Galleria)
-- **🐛 Issues:** [GitHub Issues](https://github.com/BuiltByTed/Galleria/issues)
-- **📧 Contact:** [me@tedcharles.net](mailto:me@tedcharles.net)
-
----
-
-**Built by [Ted Charles](https://tedcharles.net) with React, TypeScript, and Express**
+The script builds a new release in `.releases/` before stopping the previous Galleria processes. It verifies a private database and configuration snapshot for an existing gallery, starts one native process under PM2 and checks the running version, revision and browser bundle on both ports. If startup verification fails, it attempts to restore the saved database, configuration and previous processes. The PM2 process list is saved after verification. Run `pm2 startup` and follow the printed instructions to configure startup on boot.
+
+The repository's [production workflow](https://github.com/BuiltByTed/Galleria/blob/master/.github/workflows/prod-update.yml) and [development workflow](https://github.com/BuiltByTed/Galleria/blob/master/.github/workflows/devel-update.yml) target self-hosted runners. Review the runner labels, installation path and deployment environment before using them on another host.
+
+### Common tasks
+
+| Task | Command |
+| --- | --- |
+| Show container logs | `docker logs --tail 100 galleria` |
+| Restart the container | `docker restart galleria` |
+| Find the active PM2 process | `pm2 list` |
+| Show logs for that process | `pm2 logs <id>` |
+| Restart that process | `pm2 restart <id>` |
+| Show native CLI commands | `./backend/target/release/galleria --help` |
+| Test video encoders in Docker | `docker exec galleria galleria test-gpu` |
+| Optimize an album offline | `./backend/target/release/galleria optimize-all-images --album "Summer"` |
+| Print the resolved native data directory | `./backend/target/release/galleria data-dir` |
+
+Run maintenance commands against the intended `DATA_DIR`. Stop writes and take a full backup before repairs. `normalize-all-filenames`, `collapse-spaces-in-db`, `sync-db-to-disk` and `fix-duplicate-images` preview changes unless you pass `--apply`. Bulk album deletion requires `--confirm-delete-all-albums`.
+
+## Project layout
+
+| Location | Contents |
+| --- | --- |
+| `backend/src/main.rs` | Server startup and maintenance commands |
+| `backend/src/lib.rs` | HTTP routing and middleware |
+| `backend/src/schema/` | SQLite schema and migrations |
+| `frontend/src/` | React application |
+| `frontend/dist/` | Compiled browser assets served by Rust |
+| `DATA_DIR/config.json` | Private configuration managed through the admin panel |
+| `DATA_DIR/gallery.db` | SQLite database |
+| `DATA_DIR/photos/` | Original photos and videos |
+| `DATA_DIR/optimized/`, `DATA_DIR/video/` | Generated images and streaming media |
+| `scripts/` | Translation, test and deployment tools |
+
+## Languages
+
+Galleria ships with 37 languages. Choose the gallery language in **Settings → General**. The browser loads the selected catalog on demand. The Rust binary embeds email and push notification translations. See [Maintaining translations](https://github.com/BuiltByTed/Galleria/blob/master/TRANSLATION_WORKFLOW.md) to contribute.
+
+Supported languages include Basque, Bulgarian, Burmese, Catalan, Chinese (Simplified), Croatian, Czech, Danish, Dutch, English, Filipino, Finnish, French, German, Greek, Hungarian, Indonesian, Italian, Japanese, Korean, Latin, Lithuanian, Malay, Norwegian, Polish, Portuguese, Romanian, Russian, Serbian, Slovak, Slovenian, Spanish, Swedish, Thai, Turkish, Ukrainian and Vietnamese.
+
+Built by [Ted Charles](https://tedcharles.net) · [Contact](mailto:me@tedcharles.net)

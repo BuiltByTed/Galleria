@@ -1,21 +1,27 @@
 #!/usr/bin/env bash
-# Open a fresh setup wizard without moving an existing installation, dropping
-# the lockfile or touching other applications managed by PM2.
+# Exercise the native server and a fresh client build in a temporary gallery.
 set -euo pipefail
+umask 077
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
-case "${1:-}" in
-    --force) npm ci --include=dev ;;
-    '') ;;
+case "$#:${1:-}" in
+    0:) ;;
+    1:--force) npm ci --include=dev ;;
     *) echo "Usage: $0 [--force]" >&2; exit 2 ;;
 esac
 
-# The wizard is a temporary test. Once it exits only the directory created by
-# this invocation is removed, including any photos uploaded during the test.
-DATA_DIR=$(mktemp -d "${TMPDIR:-/tmp}/galleria-wizard.XXXXXXXX")
-export DATA_DIR
-trap 'rm -rf -- "$DATA_DIR"' EXIT
-export GALLERIA_INSTALL_ANALYTICS=false HOST=127.0.0.1
-export DOMAIN=http://localhost:3000 FRONTEND_DOMAIN= BACKEND_DOMAIN= API_URL= BACKEND_INTERNAL_URL=http://127.0.0.1:3001
-echo "Temporary setup wizard at http://localhost:3000"
+# Keep the test away from live data, existing frontend assets and .env files.
+workspace=$(mktemp -d "${TMPDIR:-/tmp}/galleria-wizard.XXXXXXXX")
+trap 'rm -r -- "$workspace"' EXIT
+GALLERIA_ROOT=$(cd "$workspace" && pwd -P)
+export GALLERIA_ROOT DATA_DIR="$GALLERIA_ROOT/data"
+mkdir -p "$DATA_DIR" "$GALLERIA_ROOT/config"
+cp -R config/icons "$GALLERIA_ROOT/config/"
+npm run build --workspace=frontend -- --outDir "$GALLERIA_ROOT/frontend/dist"
+
+export PORT=3000 BACKEND_PORT=3001 BIND_HOST=127.0.0.1
+export DOMAIN="http://$BIND_HOST:$PORT" FRONTEND_DOMAIN= BACKEND_DOMAIN= API_URL=
+export ALLOWED_ORIGINS= TRUSTED_PROXIES=none GALLERIA_INSTALL_ANALYTICS=false
+export GALLERIA_DISABLE_BACKGROUND=1 GALLERIA_SUPERVISED=0
+echo "Temporary setup wizard at $DOMAIN"
 echo "Test data in $DATA_DIR will be deleted when you stop the server."
-npm run dev
+cargo run --locked --manifest-path backend/Cargo.toml --bin galleria -- serve

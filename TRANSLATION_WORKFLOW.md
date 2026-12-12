@@ -2,8 +2,13 @@
 
 Galleria has English source files and 36 target languages. Keep UI text in
 `frontend/src/i18n/locales/en.json` and email and push notification templates in
-`backend/src/i18n/locales/en.json`. Edit the source files directly. The build
-produces the runtime copies.
+`backend/src/i18n/locales/en.json`. Edit the source files directly. Vite builds
+a separate browser bundle for each frontend language. The Rust server embeds
+email and push catalogs in the executable during compilation.
+
+Run the translation tools from the repository root after `npm ci --include=dev`.
+They use Node.js 22.13 or later. The production container runs the compiled
+server and excludes these development tools.
 
 ## Add or update text
 
@@ -20,6 +25,11 @@ produces the runtime copies.
    `OPENAI_API_KEY` in the environment or the root `.env`. Never commit credentials.
 4. Run `npm run validate-translations` and `node scripts/validate-translations.js`.
    Review the diff and commit the source and affected translations together.
+5. For backend edits, run
+   `cargo test --locked --manifest-path backend/Cargo.toml email::tests`.
+   Rebuild the affected components with `npm run build` for the browser or
+   `npm run build:server` for Rust. Restart the native server after replacing
+   its executable. Docker deployments need a rebuilt image.
 
 The automatic translator sends up to 50 strings at a time. It checks that the
 response includes each requested key with its formatting, HTML tags and variables.
@@ -50,7 +60,14 @@ reference. Check for dynamic keys before removing anything. The repair, splittin
 marking and deletion scripts can change many files. Run them in a clean working
 tree, review each change and repeat both validation commands afterward.
 
-When adding a language, create a locale file in both source directories, register
-its code and name in `scripts/translation-languages.js`, update the app's language
-selection, then rerun the workflow. Starting a new locale from `{}` is supported
-by the sync script.
+## Add a language
+
+1. Create `<code>.json` in both locale directories. The sync script accepts
+   `{}` for a new catalog.
+2. Register the language in `scripts/translation-languages.js` and
+   `frontend/src/components/LanguageSwitcher.languages.ts`.
+3. Add its code to `catalogs!` in `backend/src/email/locale.rs`. The Rust
+   test checks the embedded list against the backend catalog directory.
+4. Run the translation and validation steps above. Verify the language in
+   **Settings → General** and preview an email or notification. Missing or
+   marked translations fall back to English.

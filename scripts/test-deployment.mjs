@@ -1,19 +1,24 @@
-// Real HTTP regression tests using isolated storage. Set GALLERIA_TEST_IMAGE to
-// test the combined Docker image, including the original Unraid volume mount.
+// Real HTTP regression tests for the Rust executable or GALLERIA_TEST_IMAGE.
+// All mutable state, including the gallery and its sessions, is disposable.
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { spawn, execFileSync } from 'node:child_process';
-import { cpSync, mkdtempSync, writeFileSync, readFileSync, mkdirSync, rmSync, existsSync, symlinkSync } from 'node:fs';
+import { once } from 'node:events';
+import { cpSync, mkdtempSync, writeFileSync, readFileSync, mkdirSync, rmSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import net from 'node:net';
 import { fileURLToPath } from 'node:url';
-import Database from 'better-sqlite3';
-import sharp from 'sharp';
+import { DatabaseSync } from 'node:sqlite';
+import { setTimeout as pause } from 'node:timers/promises';
 
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const root = fileURLToPath(new URL('../', import.meta.url));
 const image = process.env.GALLERIA_TEST_IMAGE;
-const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+const binary = path.resolve(process.env.GALLERIA_TEST_BINARY || path.join(root, 'backend/target/release/galleria'));
+const png = readFileSync(path.join(root, 'config/icons/icon-192.png'));
+// An 8 × 8 JPEG used as the already-transcoded poster for the video sharing test.
+const jpg = Buffer.from('/9j/4AAQSkZJRgABAgAAAQABAAD//gAQTGF2YzYxLjE5LjEwMQD/2wBDAAgEBAQEBAUFBQUFBQYGBgYGBgYGBgYGBgYHBwcICAgHBwcGBgcHCAgICAkJCQgICAgJCQoKCgwMCwsODg4RERT/xABMAAEBAAAAAAAAAAAAAAAAAAAABwEBAQAAAAAAAAAAAAAAAAAABQcQAQAAAAAAAAAAAAAAAAAAAAARAQAAAAAAAAAAAAAAAAAAAAD/wAARCAAIAAgDASIAAhEAAxEA/9oADAMBAAIRAxEAPwCOAL+Lf//Z', 'base64');
+
 // Keep requests on the fixture even if a server accidentally redirects to a public URL.
 const request = (url, options = {}) => fetch(url, { signal: AbortSignal.timeout(15000), ...options, redirect: 'manual' });
 
@@ -32,105 +37,119 @@ async function ports() {
   }
 }
 
-// The backend writes and prunes frontend/dist/albums-data outside DATA_DIR.
-// Run the HTTP services from a temporary copy so neither that directory nor
-// the developer's .env, generated homepage or gallery can affect the tests.
+// Never load a developer's .env, pre-rendered HTML or album snapshots.
 function copyRuntime(app) {
-  for (const file of [
-    'package.json', 'config/config.defaults.json', 'config/icons', 'shared', 'scripts',
-    'backend/package.json', 'backend/tsconfig.json', 'backend/src', 'backend/public',
-    'frontend/package.json', 'frontend/server.js', 'frontend/proxy.js', 'frontend/logger.js',
-  ]) {
+  for (const file of ['config/config.defaults.json', 'config/icons', 'backend/public',
+    'frontend/dist/index.html', 'frontend/dist/assets', 'frontend/dist/sw.js']) {
     cpSync(path.join(root, file), path.join(app, file), { recursive: true });
   }
-  for (const dir of ['', 'backend', 'frontend']) {
-    const modules = path.join(root, dir, 'node_modules');
-    if (existsSync(modules)) symlinkSync(modules, path.join(app, dir, 'node_modules'), 'junction');
-  }
-  // Exercise the built HTML if available, but don't require a Vite build to test HTTP routes.
-  const built = path.join(root, 'frontend/dist/index.html');
-  cpSync(existsSync(built) ? built : path.join(root, 'frontend/index.html'), path.join(app, 'frontend/dist/index.html'));
 }
+
 async function fixture(t, overrides = {}, mount = '/app/data') {
   const [webPort, apiPort] = await ports();
-  const app = mkdtempSync(path.join(tmpdir(), 'galleria-deployment-'));
+  const app = mkdtempSync(path.join(tmpdir(), 'galleria-http-'));
   const data = path.join(app, 'data');
+  const url = `http://127.0.0.1:${webPort}`;
+  const apiUrl = `http://127.0.0.1:${apiPort}`;
+  // Do not start network-backed updates or send installation metrics during tests.
+  const env = { GALLERIA_DISABLE_BACKGROUND: '1', GALLERIA_INSTALL_ANALYTICS: 'false', ...overrides };
+  let child;
+  let container;
+  let logs;
   t.after(async () => {
     try { await stop(); }
     finally { rmSync(app, { recursive: true, force: true }); }
   });
-  let children = [];
-  let container;
-  let logs = '';
   mkdirSync(data);
-  for (const dir of ['photos', 'optimized', 'logs']) mkdirSync(path.join(data, dir));
-  // Suppress unrelated external download/analytics traffic in test fixtures.
-  writeFileSync(path.join(data, 'GeoLite2-City.mmdb'), 'test');
-  writeFileSync(path.join(data, '.installation-analytics.json'), JSON.stringify({ installation_started: true, setup_complete: true }));
-  const url = `http://127.0.0.1:${webPort}`;
-  const env = { DOMAIN: '', FRONTEND_DOMAIN: '', BACKEND_DOMAIN: '', API_URL: '', ALLOWED_ORIGINS: '', LOG_LEVEL: 'error', GALLERIA_INSTALL_ANALYTICS: 'false', ...overrides };
-  const ownData = () => {
-    if (container) execFileSync('docker', ['exec', container, 'chown', '-R', `${process.getuid()}:${process.getgid()}`, mount], { stdio: 'ignore' });
-  };
+  if (!image) copyRuntime(app);
+
+  function docker(...args) {
+    return execFileSync('docker', args, { encoding: 'utf8', timeout: 20000 }).trim();
+  }
+
   async function stop() {
     if (container) {
-      try { ownData(); }
+      try { docker('stop', '--time', '5', container); }
       finally {
-        execFileSync('docker', ['rm', '-f', container], { stdio: 'ignore' });
+        docker('rm', '-f', container);
         container = undefined;
       }
     }
-    await Promise.all(children.map(child => new Promise(resolve => {
-      if (child.exitCode !== null || child.signalCode !== null) return resolve();
+    if (child?.pid && child.exitCode === null && child.signalCode === null) {
+      const exited = once(child, 'exit');
       const timer = setTimeout(() => child.kill('SIGKILL'), 5000);
-      child.once('exit', () => { clearTimeout(timer); resolve(); });
       child.kill('SIGTERM');
-    })));
-    children = [];
+      try { await exited; }
+      finally { clearTimeout(timer); }
+    }
+    child = undefined;
   }
-  const start = async () => {
+
+  async function start() {
+    logs = '';
     if (image) {
-      const args = ['run', '-d', '--name', `galleria-test-${webPort}`, '-p', `127.0.0.1:${webPort}:3000`, '-p', `127.0.0.1:${apiPort}:3001`, '-v', `${data}:${mount}`];
+      // Run as the invoking UID, so files remain readable across restarts without chown.
+      const args = ['run', '-d', '--pull=never', '--user', `${process.getuid()}:${process.getgid()}`,
+        '-p', `127.0.0.1:${webPort}:3000`, '-p', `127.0.0.1:${apiPort}:3001`,
+        '-v', `${data}:${mount}`];
       for (const [key, value] of Object.entries(env)) args.push('-e', `${key}=${value}`);
       if (mount === '/data') args.push('-e', 'DATA_DIR=/data');
-      container = execFileSync('docker', [...args, image], { encoding: 'utf8' }).trim();
+      container = docker(...args, image);
     } else {
-      for (const [cwd, args, servicePort] of [
-        ['backend', ['--import', 'tsx', 'src/server.ts'], apiPort],
-        ['frontend', ['server.js'], webPort],
-      ]) {
-        const child = spawn(process.execPath, args, {
-          cwd: path.join(app, cwd),
-          env: {
-            PATH: process.env.PATH, TMPDIR: app, NODE_ENV: 'test', ...env, DATA_DIR: data,
-            PORT: String(servicePort), HOST: '127.0.0.1',
-            BACKEND_INTERNAL_URL: `http://127.0.0.1:${apiPort}`,
-          },
-          stdio: ['ignore', 'pipe', 'pipe'],
-        });
-        for (const stream of [child.stdout, child.stderr]) stream.on('data', chunk => { logs = (logs + chunk).slice(-16000); });
-        children.push(child);
+      child = spawn(binary, ['serve'], {
+        cwd: app,
+        env: {
+          PATH: process.env.PATH, HOME: app, TMPDIR: app, ...env,
+          DATA_DIR: data, GALLERIA_ROOT: app, BIND_HOST: '127.0.0.1',
+          PORT: String(webPort), BACKEND_PORT: String(apiPort),
+        },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      await once(child, 'spawn');
+      for (const stream of [child.stdout, child.stderr]) {
+        stream.on('data', chunk => { logs = (logs + chunk).slice(-16000); });
       }
     }
-    for (let i = 0; i < 160; i++) {
-      if (children.some(child => child.exitCode !== null || child.signalCode !== null)) break;
-      try {
-        const response = await request(`${url}/api/health`, { signal: AbortSignal.timeout(1500) });
-        if (response.ok && (await response.json()).status === 'ok') return;
-        await response.body?.cancel();
-      } catch {}
-      await pause(250);
+
+    // A healthy UI alone is not sufficient for a legacy split-port deployment.
+    const deadline = Date.now() + 30000;
+    for (const base of [url, apiUrl]) {
+      let health;
+      while (Date.now() < deadline) {
+        if (child && (child.exitCode !== null || child.signalCode !== null)) break;
+        try {
+          health = await request(base + '/api/health', { signal: AbortSignal.timeout(1500) });
+          break;
+        } catch {
+          await pause(100);
+        }
+      }
+      if (!health) {
+        if (container) logs = docker('logs', '--tail=60', container);
+        assert.fail(`Did not reach ${base}/api/health within startup window.\n${logs}`);
+      }
+      assert.equal(health.status, 200);
+      assert.match(health.headers.get('content-type') || '', /^application\/json/);
+      const body = await health.json();
+      assert.equal(body.status, 'ok');
+      assert.equal(body.runtime, 'rust');
+      assert.equal(body.version, '1.3.0');
     }
-    if (container) logs = execFileSync('docker', ['logs', container], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
-    throw new Error(`Services did not become ready:\n${logs}`);
-  };
-  if (!image) copyRuntime(app);
+  }
+
   await start();
-  return { ownData, url, apiUrl: `http://127.0.0.1:${apiPort}`, data, env, restart: async () => { await stop(); await start(); } };
+  return { url, apiUrl, data, env, restart: async () => { await stop(); await start(); } };
 }
+
 async function json(url, endpoint, body, headers = {}, method = 'POST') {
-  const response = await request(url + endpoint, { method, headers: { 'content-type': 'application/json', origin: url, ...headers }, body: body === undefined ? undefined : JSON.stringify(body) });
-  return { status: response.status, headers: response.headers, body: await response.json() };
+  const response = await request(url + endpoint, {
+    method, headers: { 'content-type': 'application/json', origin: url, ...headers },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const text = await response.text();
+  assert.match(response.headers.get('content-type') || '', /^application\/json/,
+    `${method} ${endpoint} returned ${response.status}: ${text.slice(0, 300)}`);
+  return { status: response.status, headers: response.headers, body: JSON.parse(text) };
 }
 const password = 'A-test-password-123!';
 const setup = { siteName: 'Test Gallery', authMethod: 'password', adminName: 'Test Admin', adminUsername: 'photographer', adminPassword: password };
@@ -148,12 +167,24 @@ async function login(f, identifier = { username: 'photographer' }, base = f.url,
 
 test('fresh single-origin setup, upload, CSRF, login and restart on a custom web port', { timeout: 120000 }, async t => {
   const f = await fixture(t);
-  assert.match(await (await request(f.url)).text(), new RegExp(`window.__RUNTIME_API_URL__ = "${f.url}"`));
+  const page = await request(f.url);
+  assert.equal(page.status, 200);
+  const html = await page.text();
+  assert.ok(html.includes(`window.__RUNTIME_API_URL__ = "${f.url}"`));
+  const nonce = html.match(/<script nonce="([^"]+)">window\.__RUNTIME_API_URL__/)?.[1];
+  assert.ok(nonce && page.headers.get('content-security-policy')?.includes(`'nonce-${nonce}'`));
+  const entry = html.match(/<script [^>]*src="(\/assets\/[^"]+\.js)"/)?.[1];
+  assert.ok(entry, 'Vite entry script must be present in rendered pages');
+  const script = await request(f.url + entry);
+  assert.equal(script.status, 200);
+  assert.match(script.headers.get('content-type') || '', /javascript/);
+  assert.ok((await script.arrayBuffer()).byteLength > 0);
+  const setupStatus = async () => (await (await request(`${f.url}/api/setup/status`)).json()).setupComplete;
+  assert.equal(await setupStatus(), false);
   assert.equal((await json(f.url, '/api/setup/initialize', { ...setup, adminUsername: 'bad@username' })).status, 400);
   assert.equal((await json(f.url, '/api/setup/initialize', { ...setup, authMethod: 'unknown' })).status, 400);
   assert.equal((await json(f.url, '/api/setup/initialize', { ...setup, authMethod: 'google', googleClientId: 'test', googleClientSecret: 'test' })).status, 400);
-  // Multipart avatar upload must reach the backend intact during OOBE.
-  const png = await sharp({ create: { width: 32, height: 32, channels: 3, background: '#3388aa' } }).png().toBuffer();
+  // The wizard uploads a multipart avatar before creating the first administrator.
   const avatar = new FormData(); avatar.append('avatar', new Blob([png], { type: 'image/png' }), 'avatar.png');
   const upload = await request(`${f.url}/api/setup/upload-avatar`, { method: 'POST', headers: { origin: f.url }, body: avatar });
   assert.equal(upload.status, 200, await upload.text());
@@ -162,12 +193,15 @@ test('fresh single-origin setup, upload, CSRF, login and restart on a custom web
     json(f.url, '/api/setup/initialize', setup),
   ]);
   assert.deepEqual(attempts.map(result => result.status).sort(), [200, 409]);
+  assert.equal(await setupStatus(), true);
   assert.equal((await json(f.url, '/api/setup/initialize', setup)).status, 409);
-  f.ownData();
   const config = JSON.parse(readFileSync(path.join(f.data, 'config.json')));
   assert.equal(config.environment.frontend.apiUrl, '');
   assert.equal(config.environment.frontend.siteUrl, f.url);
   assert.deepEqual(config.environment.auth.authorizedEmails, []);
+  const manifest = await request(f.url + '/manifest.json');
+  assert.equal((await manifest.json()).name, setup.siteName);
+  assert.ok(!(await (await request(f.url)).text()).includes(config.environment.auth.sessionSecret));
   let cookie = await login(f);
   const status = await request(`${f.url}/api/auth/status`, { headers: { cookie } });
   assert.equal((await status.json()).authenticated, true);
@@ -177,10 +211,10 @@ test('fresh single-origin setup, upload, CSRF, login and restart on a custom web
   assert.equal(rejected.status, 403);
   const photo = new FormData(); photo.append('photo', new Blob([png], { type: 'image/png' }), 'photo.png');
   const photoUpload = await request(`${f.url}/api/albums/proxy-test/upload`, { method: 'POST', headers: { cookie, origin: f.url }, body: photo });
-  assert.equal(photoUpload.status, 200, await photoUpload.clone().text());
-  const uploaded = await photoUpload.json();
+  const payload = await photoUpload.text();
+  assert.equal(photoUpload.status, 200, payload);
+  const uploaded = JSON.parse(payload);
   assert.equal(uploaded.success, true);
-  f.ownData();
   assert.deepEqual(readFileSync(path.join(f.data, 'photos', 'proxy-test', uploaded.filename)), png);
   let asset;
   for (let i = 0; i < 40; i++) {
@@ -191,11 +225,12 @@ test('fresh single-origin setup, upload, CSRF, login and restart on a custom web
   }
   assert.equal(asset.status, 200);
   assert.ok((await asset.arrayBuffer()).byteLength > 0);
-  // Backend remains directly reachable for old reverse proxy mappings.
-  assert.equal((await request(`${f.apiUrl}/api/health`)).status, 200);
   await f.restart();
   const retained = await request(`${f.url}/api/auth/status`, { headers: { cookie } });
-  assert.equal((await retained.json()).authenticated, true, 'session survives first OOBE restart');
+  assert.equal((await retained.json()).authenticated, true, 'session survives first setup restart');
+  assert.equal((await json(f.url, '/api/auth/logout', {}, { cookie })).status, 200);
+  const loggedOut = await request(`${f.url}/api/auth/status`, { headers: { cookie } });
+  assert.equal((await loggedOut.json()).authenticated, false, 'logout invalidates the stored session');
   cookie = await login(f);
   assert.equal((await request(`${f.url}/api/auth/status`, { headers: { cookie } })).status, 200);
   assert.ok(existsSync(path.join(f.data, 'gallery.db')));
@@ -213,8 +248,7 @@ test('private media respects sharing, unpublishing and deletion after successful
   };
   await mutate('/api/albums', { name: album });
   // Seed completed video processing without requiring a codec or an external video.
-  f.ownData();
-  const db = new Database(path.join(f.data, 'gallery.db'), { fileMustExist: true });
+  const db = new DatabaseSync(path.join(f.data, 'gallery.db'));
   try {
     const insert = db.prepare('INSERT INTO image_metadata (album, filename, media_type) VALUES (?, ?, ?)');
     insert.run(album, 'Photo.jpg', 'photo');
@@ -223,7 +257,6 @@ test('private media respects sharing, unpublishing and deletion after successful
   } finally {
     db.close();
   }
-  const jpg = await sharp({ create: { width: 8, height: 8, channels: 3, background: '#115566' } }).jpeg().toBuffer();
   writeFileSync(path.join(f.data, 'photos', album, 'Photo.jpg'), jpg);
   for (const size of ['thumbnail', 'modal', 'download']) {
     const dir = path.join(f.data, 'optimized', size, album);
@@ -233,8 +266,10 @@ test('private media respects sharing, unpublishing and deletion after successful
   }
   for (const name of ['Film.mp4', 'Other.mp4']) {
     const dir = path.join(f.data, 'video', album, name);
-    mkdirSync(dir, { recursive: true });
+    mkdirSync(path.join(dir, '360p'), { recursive: true });
     writeFileSync(path.join(dir, 'master.m3u8'), '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000\n360p/playlist.m3u8\n');
+    writeFileSync(path.join(dir, '360p/playlist.m3u8'), '#EXTM3U\n#EXTINF:4,\nsegment000.ts\n#EXT-X-ENDLIST\n');
+    writeFileSync(path.join(dir, '360p/segment000.ts'), Buffer.from([1, 2, 3, 4, 5]));
   }
 
   async function read(endpoint, status, options = {}) {
@@ -267,6 +302,13 @@ test('private media respects sharing, unpublishing and deletion after successful
   const master = await read(playlist, 200);
   assert.ok(master.body.toString().includes('360p/playlist.m3u8' + key));
   assert.match(master.cache, /no-store/i);
+  const variant = `/api/video/${album}/Film.mp4/360p/`;
+  const track = await read(variant + 'playlist.m3u8' + key, 200);
+  assert.ok(track.body.toString().includes('segment000.ts' + key));
+  const segment = variant + 'segment000.ts' + key;
+  const range = await read(segment, 206, { headers: { range: 'bytes=1-3' } });
+  assert.deepEqual(range.body, Buffer.from([2, 3, 4]));
+  assert.match(range.cache, /no-store/i);
   await read(`/api/video/${album}/Other.mp4/master.m3u8${key}`, 403);
   for (const size of ['thumbnail', 'modal']) {
     assert.match((await read(`/optimized/${size}/${album}/Film.jpg${key}`, 200)).cache, /no-store/i);
@@ -274,6 +316,7 @@ test('private media respects sharing, unpublishing and deletion after successful
   for (const path of [thumbnail, modal, download]) await read(path + key, 403);
   await mutate(`/api/share-links/${video.id}`, undefined, 'DELETE');
   await read(playlist, 403);
+  await read(segment, 403);
   await read(`/optimized/thumbnail/${album}/Film.jpg${key}`, 403);
 
   const visibility = published => mutate(`/api/albums/${album}/visibility`, {
@@ -298,40 +341,39 @@ test('private media respects sharing, unpublishing and deletion after successful
 });
 
 for (const domain of ['', 'https://photos.example.com']) {
-test(`HTTPS proxy with DOMAIN=${domain || '(blank)'} preserves URLs, secure cookies and Google callback`, { timeout: 120000 }, async t => {
-  const f = await fixture(t, { DOMAIN: domain }, '/data');
-  const headers = { 'x-forwarded-host': 'photos.example.com', 'x-forwarded-proto': 'https', origin: 'https://photos.example.com' };
-  const crossOrigin = await json(f.url, '/api/setup/initialize', setup, { ...headers, origin: 'https://other.example.com' });
-  assert.equal(crossOrigin.status, 403);
-  assert.equal(existsSync(path.join(f.data, 'config.json')), false);
-  const page = await request(f.url, { headers });
-  assert.equal(page.status, 200);
-  assert.match(await page.text(), /window.__RUNTIME_API_URL__ = "https:\/\/photos.example.com"/);
-  const result = await json(f.url, '/api/setup/initialize', setup, headers);
-  assert.equal(result.status, 200, JSON.stringify(result.body));
-  await login(f, undefined, f.url, headers);
-  f.ownData();
-  const configPath = path.join(f.data, 'config.json');
-  const config = JSON.parse(readFileSync(configPath));
-  config.environment.auth.google = { enabled: true, clientId: 'test-client', clientSecret: 'test-secret' };
-  writeFileSync(configPath, JSON.stringify(config));
-  await f.restart();
-  const oauth = await request(`${f.url}/api/auth/google`, { headers });
-  assert.equal(oauth.status, 302);
-  assert.equal(new URL(oauth.headers.get('location')).searchParams.get('redirect_uri'), 'https://photos.example.com/api/auth/google/callback');
-});
-
+  test(`HTTPS proxy with DOMAIN=${domain || '(blank)'} preserves URLs, secure cookies and Google callback`, { timeout: 120000 }, async t => {
+    const f = await fixture(t, { DOMAIN: domain }, '/data');
+    const headers = { 'x-forwarded-host': 'photos.example.com', 'x-forwarded-proto': 'https', origin: 'https://photos.example.com' };
+    const crossOrigin = await json(f.url, '/api/setup/initialize', setup, { ...headers, origin: 'https://other.example.com' });
+    assert.equal(crossOrigin.status, 403);
+    assert.equal(existsSync(path.join(f.data, 'config.json')), false);
+    const page = await request(f.url, { headers });
+    assert.equal(page.status, 200);
+    assert.match(await page.text(), /window.__RUNTIME_API_URL__ = "https:\/\/photos.example.com"/);
+    const result = await json(f.url, '/api/setup/initialize', setup, headers);
+    assert.equal(result.status, 200, JSON.stringify(result.body));
+    await login(f, undefined, f.url, headers);
+    const configPath = path.join(f.data, 'config.json');
+    const config = JSON.parse(readFileSync(configPath));
+    config.environment.auth.google = { enabled: true, clientId: 'test-client', clientSecret: 'test-secret' };
+    writeFileSync(configPath, JSON.stringify(config));
+    await f.restart();
+    const oauth = await request(`${f.url}/api/auth/google`, { headers });
+    assert.equal(oauth.status, 302);
+    assert.equal(new URL(oauth.headers.get('location')).searchParams.get('redirect_uri'), 'https://photos.example.com/api/auth/google/callback');
+  });
 }
 
 test('legacy email accounts, persisted API config and split-domain environment survive upgrades', { timeout: 120000 }, async t => {
   const f = await fixture(t, { FRONTEND_DOMAIN: 'https://photos.example.com', BACKEND_DOMAIN: 'https://api.example.com' });
   const legacySetup = { ...setup, adminUsername: undefined, authorizedEmail: 'existing@example.com' };
   assert.equal((await json(f.url, '/api/setup/initialize', legacySetup)).status, 200);
-  f.ownData();
-  const db = new Database(path.join(f.data, 'gallery.db'));
-  const before = db.prepare('SELECT id, email, password_hash, role FROM users').get();
-  db.close();
-  f.ownData();
+  function admin() {
+    const db = new DatabaseSync(path.join(f.data, 'gallery.db'), { readOnly: true });
+    try { return db.prepare('SELECT id, email, password_hash, role FROM users').get(); }
+    finally { db.close(); }
+  }
+  const before = admin();
   const configPath = path.join(f.data, 'config.json');
   const config = JSON.parse(readFileSync(configPath));
   delete config.environment.frontend.siteUrl; // Pre-1.2.0 config shape.
@@ -341,15 +383,25 @@ test('legacy email accounts, persisted API config and split-domain environment s
   const page = await request(f.url, { headers });
   assert.equal(page.status, 200);
   assert.match(await page.text(), /window.__RUNTIME_API_URL__ = "https:\/\/api.example.com"/);
-  await login(f, { email: 'existing@example.com' }, f.apiUrl, { 'x-forwarded-host': 'api.example.com', 'x-forwarded-proto': 'https', origin: 'https://photos.example.com' });
+  async function checkBrowserLogin() {
+    const proxy = { 'x-forwarded-host': 'api.example.com', 'x-forwarded-proto': 'https', origin: 'https://photos.example.com' };
+    const preflight = await request(f.apiUrl + '/api/auth-extended/login', {
+      method: 'OPTIONS',
+      headers: { ...proxy, 'access-control-request-method': 'POST', 'access-control-request-headers': 'content-type' },
+    });
+    assert.equal(preflight.status, 204);
+    assert.equal(preflight.headers.get('access-control-allow-origin'), proxy.origin);
+    assert.equal(preflight.headers.get('access-control-allow-credentials'), 'true');
+    assert.match(preflight.headers.get('access-control-allow-methods') || '', /POST/);
+    assert.match(preflight.headers.get('access-control-allow-headers') || '', /content-type/i);
+    await login(f, { email: 'existing@example.com' }, f.apiUrl, proxy);
+  }
+  await checkBrowserLogin();
   // Persisted config alone must also keep an existing split deployment working.
   f.env.FRONTEND_DOMAIN = ''; f.env.BACKEND_DOMAIN = '';
   await f.restart();
   const savedPage = await request(f.url, { headers });
   assert.match(await savedPage.text(), /window.__RUNTIME_API_URL__ = "https:\/\/api.example.com"/);
-  await login(f, { email: 'existing@example.com' }, f.apiUrl, { 'x-forwarded-host': 'api.example.com', 'x-forwarded-proto': 'https', origin: 'https://photos.example.com' });
-  f.ownData();
-  const upgradedDb = new Database(path.join(f.data, 'gallery.db'));
-  assert.deepEqual(upgradedDb.prepare('SELECT id, email, password_hash, role FROM users').get(), before);
-  upgradedDb.close();
+  await checkBrowserLogin();
+  assert.deepEqual(admin(), before);
 });

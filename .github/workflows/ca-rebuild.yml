@@ -31,6 +31,7 @@ jobs:
         with:
           context: .
           platforms: linux/amd64
+          build-args: GALLERIA_REVISION=${{ github.sha }}
           pull: true
           no-cache: true
           load: true
@@ -41,12 +42,16 @@ jobs:
       - name: Verify before publishing
         env:
           IMAGE_ID: ${{ steps.build.outputs.imageid }}
-        run: python3 security/verify-ca.py "$IMAGE_ID" --baseline "$RUNNER_TEMP/ca-old.json" --output "$RUNNER_TEMP/ca-new.json"
+        run: |
+          test "$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$IMAGE_ID")" = "$GITHUB_SHA"
+          python3 security/verify-ca.py "$IMAGE_ID" --baseline "$RUNNER_TEMP/ca-old.json" --output "$RUNNER_TEMP/ca-new.json"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: ca-verification
           path: ${{ runner.temp }}/ca-*.json
+      - name: Require the exact production revision
+        run: bash scripts/verify-release.sh
       - name: Publish verified image
         env:
           VERSION: ${{ steps.version.outputs.value }}

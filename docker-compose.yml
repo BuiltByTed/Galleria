@@ -9,9 +9,10 @@ services:
       # Optional for existing split-domain reverse proxies:
       # - "3001:3001"
     environment:
-      - NODE_ENV=production
-      - PORT=3001
-      - HOST=0.0.0.0
+      - PORT=3000
+      - BACKEND_PORT=3001
+      - BIND_HOST=0.0.0.0
+      - GALLERIA_SUPERVISED=1
       - DATA_DIR=/data
       - DOMAIN=${DOMAIN:-}
       - FRONTEND_DOMAIN=${FRONTEND_DOMAIN:-}
