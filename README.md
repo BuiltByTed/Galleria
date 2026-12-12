@@ -119,7 +119,7 @@ To consolidate a split-domain installation, remove `BACKEND_DOMAIN` and `API_URL
 
 ## Video encoding
 
-Install FFmpeg and FFprobe on native hosts. Both tools are included in the image. Enable **Settings → Video Quality → Hardware Transcoding** to use compatible hardware. Available encoders depend on the FFmpeg build, drivers and devices. The server checks NVIDIA NVENC, Intel Quick Sync, AMD AMF, Apple VideoToolbox and VA-API.
+Install FFmpeg and FFprobe on native hosts. On Linux x86-64, if either is unavailable, `restart.sh` installs checksum-verified [FFmpeg Builds](https://github.com/FFmpeg-Builds/FFmpeg-Builds) binaries for Galleria under `.releases/`. This fallback requires curl, tar, xz and sha256sum. It leaves system paths unchanged. Both tools are included in the image. Enable **Settings → Video Quality → Hardware Transcoding** to use compatible hardware. Available encoders depend on the FFmpeg build, drivers and devices. The server checks NVIDIA NVENC, Intel Quick Sync, AMD AMF, Apple VideoToolbox and VA-API.
 
 For NVIDIA in Docker, install the host driver and [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/install-guide.html). Uncomment `runtime: nvidia` in `docker-compose.yml`. The Compose file already sets `NVIDIA_VISIBLE_DEVICES=all` and `NVIDIA_DRIVER_CAPABILITIES=compute,video,utility`. Recreate the container after enabling GPU access.
 

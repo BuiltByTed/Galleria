@@ -19,6 +19,7 @@ module.exports = {
     kill_timeout: 15000,
     restart_delay: 1500,
     env: {
+      PATH: process.env.PATH,
       GALLERIA_ROOT: __dirname,
       DATA_DIR: data,
       BIND_HOST: process.env.BIND_HOST || '127.0.0.1',
