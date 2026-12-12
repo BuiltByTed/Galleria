@@ -19,7 +19,7 @@ export interface UploadingImage {
   optimizeProgress?: number; // 0-100 for overall optimization progress (shown in circle)
   uploadIndex?: number; // Track original position in upload batch for maintaining order
   photo?: Photo; // When state='complete', this contains the complete photo data
-  retryOptimization?: boolean; // Server stored the original, retry processing only
+  retryCount?: number; // Number of retry attempts (max 5)
   videoStage?: string; // Track specific video processing stage (rotation, 240p, 360p, etc.)
   videoStageProgress?: number; // 0-100 for individual stage progress (shown next to stage name)
   message?: string; // Additional message from processing

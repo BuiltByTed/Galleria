@@ -4,7 +4,19 @@ on:
 permissions:
   contents: read
 jobs:
+  verify_live:
+    if: github.ref == 'refs/heads/master'
+    name: Check the running gallery from Borg
+    runs-on: [self-hosted, prod, photography-website]
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - run: bash scripts/verify-release.sh
+
   image:
+    needs: verify_live
     if: github.ref == 'refs/heads/master'
     concurrency:
       group: publish-galleria-prod
@@ -50,8 +62,6 @@ jobs:
         with:
           name: ca-verification
           path: ${{ runner.temp }}/ca-*.json
-      - name: Require the exact production revision
-        run: bash scripts/verify-release.sh
       - name: Publish verified image
         env:
           VERSION: ${{ steps.version.outputs.value }}

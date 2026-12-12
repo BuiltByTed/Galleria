@@ -1,56 +1,150 @@
-import { useTranslation } from 'react-i18next';
-import AuthSettings from '../components/AuthSettings';
-import { ConfigLoading, SettingsForm } from '../components/SettingsForm';
-import { maskSecret, useConfig, useConfigSave } from '../utils/configHelpers';
-import type { EnvironmentConfig, SectionProps } from '../types';
+/**
+ * Google OAuth Settings Page
+ */
 
-function withDefaults(value?: EnvironmentConfig['auth']): EnvironmentConfig['auth'] {
-  return {
-    ...value,
-    sessionSecret: value?.sessionSecret ?? '',
-    google: { enabled: false, clientId: '', clientSecret: '', ...value?.google },
-    authorizedEmails: value?.authorizedEmails ?? [],
-  };
+import { useState, useEffect } from 'react';
+import { useTranslation } from 'react-i18next';
+import { API_URL } from '../../../../config';
+import Breadcrumbs from '../components/Breadcrumbs';
+import AuthSettings from '../components/AuthSettings';
+import { ConfigData } from '../types';
+import { error } from '../../../../utils/logger';
+import {
+  updateConfig as updateConfigHelper,
+  updateArrayItem as updateArrayItemHelper,
+  addArrayItem as addArrayItemHelper,
+  removeArrayItem as removeArrayItemHelper,
+} from '../utils/configHelpers';
+
+interface GoogleOAuthPageProps {
+  setMessage: (message: { type: 'success' | 'error'; text: string }) => void;
 }
 
-export default function GoogleOAuthPage({ setMessage }: SectionProps) {
+const GoogleOAuthPage: React.FC<GoogleOAuthPageProps> = ({ setMessage }) => {
   const { t } = useTranslation();
-  const { config, setConfig, originalConfig, setOriginalConfig, loadFailed, retry } = useConfig();
-  const { save, saving } = useConfigSave(setMessage);
-  if (!config || !originalConfig) return <ConfigLoading loadFailed={loadFailed} retry={retry} />;
+  const [config, setConfig] = useState<ConfigData | null>(null);
+  const [originalConfig, setOriginalConfig] = useState<ConfigData | null>(null);
+  const [savingSection, setSavingSection] = useState<string | null>(null);
+  const [actionButtons, setActionButtons] = useState<React.ReactNode>(null);
 
-  const auth = withDefaults(config.environment.auth);
-  const dirty = JSON.stringify(auth) !== JSON.stringify(withDefaults(originalConfig.environment.auth));
-  const handleSave = async () => {
-    const authorizedEmails = [...new Set(auth.authorizedEmails.map(email => email.trim().toLowerCase()).filter(Boolean))];
-    if (auth.google.enabled && !authorizedEmails.length) {
-      setMessage({ type: 'error', text: t('testEmailModal.invalidEmail') });
-      return;
-    }
-    const updated = { ...auth, authorizedEmails };
-    if (await save({ environment: { auth: updated } }, t('settings.googleOAuth.title'))) {
-      const saved = {
-        ...config,
-        environment: {
-          ...config.environment,
-          auth: {
-            ...updated,
-            sessionSecret: maskSecret(updated.sessionSecret),
-            google: { ...updated.google, clientSecret: maskSecret(updated.google.clientSecret) },
-          },
-        },
-      };
-      setConfig(saved);
-      setOriginalConfig(saved);
+  useEffect(() => {
+    loadConfig();
+  }, []);
+
+  const loadConfig = async () => {
+    try {
+      const res = await fetch(`${API_URL}/api/config`, {
+        credentials: 'include',
+      });
+
+      if (res.ok) {
+        const data = await res.json();
+        setConfig(data);
+        setOriginalConfig(structuredClone(data));
+      } else {
+        setMessage({ type: 'error', text: 'Failed to load configuration' });
+      }
+    } catch (err) {
+      error('Failed to load config:', err);
+      setMessage({ type: 'error', text: 'Failed to load configuration' });
     }
   };
+
+  const updateConfig = (path: string[], value: any) => {
+    if (!config) return;
+    updateConfigHelper(config, setConfig, path, value);
+  };
+
+  const updateArrayItem = (path: string[], index: number, value: string) => {
+    if (!config) return;
+    updateArrayItemHelper(config, setConfig, path, index, value);
+  };
+
+  const addArrayItem = (path: string[]) => {
+    if (!config) return;
+    addArrayItemHelper(config, setConfig, path);
+  };
+
+  const removeArrayItem = (path: string[], index: number) => {
+    if (!config) return;
+    removeArrayItemHelper(config, setConfig, path, index);
+  };
+
+  const hasUnsavedChanges = (): boolean => {
+    if (!config || !originalConfig) return false;
+    return (
+      JSON.stringify(config.environment.auth) !== JSON.stringify(originalConfig.environment.auth)
+    );
+  };
+
+  const handleSave = async () => {
+    if (!config) return;
+    setSavingSection('Authentication');
+
+    try {
+      const res = await fetch(`${API_URL}/api/config`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify(config),
+      });
+
+      if (res.ok) {
+        setMessage({ type: 'success', text: 'Google OAuth settings saved successfully' });
+        setOriginalConfig(structuredClone(config));
+      } else {
+        const errorData = await res.json().catch(() => ({ error: 'Unknown error' }));
+        setMessage({ type: 'error', text: errorData.error || 'Failed to save settings' });
+      }
+    } catch (err) {
+      const errorMessage = err instanceof Error ? err.message : 'Error saving settings';
+      setMessage({ type: 'error', text: errorMessage });
+      error('Failed to save config:', err);
+    } finally {
+      setSavingSection(null);
+    }
+  };
+
+  if (!config) {
+    return (
+      <div className="settings-page">
+        <div className="loading-container">
+          <div className="loading-spinner"></div>
+          <p>Loading settings...</p>
+        </div>
+      </div>
+    );
+  }
 
   return (
-    <SettingsForm section="googleOAuth" dirty={dirty} saving={saving}
-      onCancel={() => setConfig(originalConfig)} onSave={handleSave}>
-      <AuthSettings auth={auth} onChange={next => setConfig({
-        ...config, environment: { ...config.environment, auth: next },
-      })} />
-    </SettingsForm>
+    <div className="settings-page">
+      <div className="settings-page-header">
+        <h2 className="settings-page-title">{t('settings.googleOAuth.title')}</h2>
+        <p className="settings-page-description">
+          {t('settings.googleOAuth.pageDescription')}
+        </p>
+      </div>
+
+      <Breadcrumbs 
+        section={t('settings.googleOAuth.title')}
+        actions={actionButtons}
+      />
+
+      <AuthSettings
+        config={config}
+        updateConfig={updateConfig}
+        updateArrayItem={updateArrayItem}
+        addArrayItem={addArrayItem}
+        removeArrayItem={removeArrayItem}
+        hasUnsavedChanges={hasUnsavedChanges()}
+        onSave={handleSave}
+        onCancel={() => setConfig(originalConfig)}
+        savingSection={savingSection}
+        setActionButtons={setActionButtons}
+      />
+    </div>
   );
-}
+};
+
+export default GoogleOAuthPage;
+

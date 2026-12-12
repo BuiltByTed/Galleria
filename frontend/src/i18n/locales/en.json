@@ -890,10 +890,10 @@
     "passkeysNote": "Note: Passkeys require HTTPS (or localhost) and a compatible device"
   },
   "expiredLink": {
-    "title": "This link has expired",
-    "message1": "This share link is no longer active.",
-    "message2": "Ask the sender for a new link.",
-    "backHome": "Back home"
+    "title": "Well, howdy there, pardner!",
+    "message1": "Looks like this here share link done rode off into the sunset.",
+    "message2": "It expired faster than a tumbleweed in a dust storm.",
+    "backHome": "Head Back Home"
   },
   "passwordReset": {
     "emailRequired": "Email is required",

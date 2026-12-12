@@ -3,12 +3,12 @@
  * Drag-and-drop enabled album card with drop zone for file uploads
  */
 
-import { useState, useEffect } from 'react';
+import { useRef, useState, useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useSortable } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
 import { Album } from '../types';
-import { DragHandleIcon, LockIcon, ImageIcon, FolderMinusIcon, UploadIcon, ChevronUpIcon, ChevronDownIcon, FolderArrowIcon } from '../../../icons';
+import { FolderMinusIcon, UploadIcon, ChevronUpIcon, ChevronDownIcon, FolderArrowIcon } from '../../../icons';
 
 interface SortableAlbumCardProps {
   album: Album;
@@ -65,16 +65,53 @@ const SortableAlbumCard: React.FC<SortableAlbumCardProps> = ({
     attributes,
     listeners,
     setNodeRef,
-    setActivatorNodeRef,
     transform,
     transition,
     isDragging,
   } = useSortable({ 
-    id: `album:${album.name}`,
+    id: album.name, 
     disabled: !canEdit || isMobile,
     animateLayoutChanges: () => true, // Always animate layout changes
   });
   
+
+  const touchStartPos = useRef<{ x: number; y: number } | null>(null);
+  const hasMoved = useRef(false);
+
+  const handleTouchStart = (e: React.TouchEvent) => {
+    const touch = e.touches[0];
+    touchStartPos.current = { x: touch.clientX, y: touch.clientY };
+    hasMoved.current = false;
+  };
+
+  const handleTouchMove = (e: React.TouchEvent) => {
+    if (!touchStartPos.current) return;
+    
+    const touch = e.touches[0];
+    const deltaX = Math.abs(touch.clientX - touchStartPos.current.x);
+    const deltaY = Math.abs(touch.clientY - touchStartPos.current.y);
+    
+    // If moved more than 5px, mark as scrolling/dragging
+    if (deltaX > 5 || deltaY > 5) {
+      hasMoved.current = true;
+    }
+  };
+
+  const handleTouchEnd = (e: React.TouchEvent) => {
+    // Only trigger onClick if it was a tap without movement
+    if (touchStartPos.current && !hasMoved.current) {
+      e.preventDefault(); // Prevent click event from firing
+      onClick();
+    }
+    touchStartPos.current = null;
+    hasMoved.current = false;
+  };
+
+  const handleClick = (e: React.MouseEvent) => {
+    // For desktop only - don't fire if touch already handled it
+    if (e.detail === 0) return; // Triggered by keyboard or already prevented
+    onClick();
+  };
 
   const style = {
     transform: CSS.Transform.toString(transform),
@@ -88,53 +125,16 @@ const SortableAlbumCard: React.FC<SortableAlbumCardProps> = ({
       style={style}
       className={`album-card ${isSelected ? 'selected' : ''} ${album.published === false ? 'unpublished' : ''} ${isAnimating ? 'animating' : ''} ${isDragging ? 'dragging' : ''} ${isDragOver ? 'drag-over-album' : ''}`}
       data-album-name={album.name}
-      onPointerDown={canEdit && !isMobile ? event => {
-        const control = (event.target as Element).closest('button');
-        if (!control || control.matches('.album-open, .album-drag-handle')) listeners?.onPointerDown?.(event);
-      } : undefined}
+      onClick={handleClick}
+      onTouchStart={handleTouchStart}
+      onTouchMove={handleTouchMove}
+      onTouchEnd={handleTouchEnd}
       onDragOver={canEdit && !isMobile ? onDragOver : undefined}
       onDragLeave={canEdit && !isMobile ? onDragLeave : undefined}
       onDrop={canEdit && !isMobile ? onDrop : undefined}
+      {...attributes}
+      {...(canEdit && !isMobile ? listeners : {})}
     >
-      <div className="album-card-header">
-        <h4>
-          <button type="button" className="album-open" title={album.name} onClick={onClick}>
-            {album.published === false
-              ? <span className="album-private" role="img" aria-label={t('albumsManager.unpublished')}><LockIcon width="18" height="18" /></span>
-              : <ImageIcon width="18" height="18" />}
-            <span className="album-name">{album.name}</span>
-          </button>
-        </h4>
-        {canEdit && !isMobile && (
-          <button
-            ref={setActivatorNodeRef}
-            type="button"
-            className="album-drag-handle"
-            {...attributes}
-            onKeyDown={event => listeners?.onKeyDown?.(event)}
-            aria-label={album.name}
-          >
-            <DragHandleIcon width="18" height="18" />
-          </button>
-        )}
-      </div>
-      {uploadProgress && uploadProgress.total > 0 ? (
-        <div className="album-upload-progress">
-          <div className="upload-progress-text">
-            {t('sse.uploadingLabel')}: {uploadProgress.completed}/{uploadProgress.total}
-          </div>
-          <div className="upload-progress-bar-container">
-            <div
-              className="upload-progress-bar"
-              style={{ width: `${(uploadProgress.completed / uploadProgress.total) * 100}%` }}
-            />
-          </div>
-        </div>
-      ) : album.photoCount !== undefined ? (
-        <div className="album-badge">
-          {album.photoCount} · {album.published === false ? t('albumsManager.unpublished') : t('albumsManager.published')}
-        </div>
-      ) : null}
       {canEdit && onRemoveFromFolder && album.folder_id && (
         <button
           className="album-remove-folder-btn"
@@ -142,7 +142,7 @@ const SortableAlbumCard: React.FC<SortableAlbumCardProps> = ({
             e.stopPropagation();
             onRemoveFromFolder(album.name);
           }}
-          title={t('albumsManager.removeFromFolder', 'Remove from folder')}
+                      title={t('albumsManager.removeFromFolder')}
         >
           <FolderMinusIcon width="16" height="16" />
         </button>
@@ -156,7 +156,7 @@ const SortableAlbumCard: React.FC<SortableAlbumCardProps> = ({
             e.stopPropagation();
             onMoveToFolder(album.name);
           }}
-          title={t('albumsManager.moveToFolder')}
+                      title={t('albumsManager.moveToFolder')}
         >
           <FolderArrowIcon width="16" height="16" />
         </button>
@@ -172,7 +172,12 @@ const SortableAlbumCard: React.FC<SortableAlbumCardProps> = ({
                 e.stopPropagation();
                 onMoveUp(album.name);
               }}
-              title={t('albumsManager.moveUp')}
+              onTouchEnd={(e) => {
+                e.stopPropagation();
+                e.preventDefault();
+                onMoveUp(album.name);
+              }}
+                      title={t('albumsManager.moveUp')}
             >
               <ChevronUpIcon width="16" height="16" />
             </button>
@@ -184,7 +189,12 @@ const SortableAlbumCard: React.FC<SortableAlbumCardProps> = ({
                 e.stopPropagation();
                 onMoveDown(album.name);
               }}
-              title={t('albumsManager.moveDown')}
+              onTouchEnd={(e) => {
+                e.stopPropagation();
+                e.preventDefault();
+                onMoveDown(album.name);
+              }}
+                      title={t('albumsManager.moveDown')}
             >
               <ChevronDownIcon width="16" height="16" />
             </button>
@@ -196,17 +206,49 @@ const SortableAlbumCard: React.FC<SortableAlbumCardProps> = ({
                 e.stopPropagation();
                 onMoveToFolder(album.name);
               }}
-              title={t('albumsManager.moveToFolder')}
+              onTouchEnd={(e) => {
+                e.stopPropagation();
+                e.preventDefault();
+                onMoveToFolder(album.name);
+              }}
+                      title={t('albumsManager.moveToFolder')}
             >
               <FolderArrowIcon width="16" height="16" />
             </button>
           )}
         </div>
       )}
+      <div className="album-card-header">
+        <h4>
+          <span className="album-name">
+            <span className={album.folder_id ? "album-card-icon-in-folder" : "album-card-icon-uncategorized"}>
+              {album.published !== false ? '📁' : '🔒'}{' '}
+            </span>
+            {album.name}
+          </span>
+        </h4>
+      </div>
+      {uploadProgress && uploadProgress.total > 0 ? (
+        <div className="album-upload-progress">
+          <div className="upload-progress-text">
+            {t('sse.uploadingLabel')}: {uploadProgress.completed}/{uploadProgress.total}
+          </div>
+          <div className="upload-progress-bar-container">
+            <div 
+              className="upload-progress-bar"
+              style={{ width: `${(uploadProgress.completed / uploadProgress.total) * 100}%` }}
+            />
+          </div>
+        </div>
+      ) : album.photoCount !== undefined ? (
+        <div className="album-badge">
+          {album.photoCount} {album.photoCount === 1 ? 'photo' : 'photos'}
+        </div>
+      ) : null}
       {isDragOver && (
         <div className="album-drop-overlay">
           <UploadIcon width="32" height="32" />
-          <span>{t('albumsManager.upload')}</span>
+          <span>Drop to upload</span>
         </div>
       )}
     </div>

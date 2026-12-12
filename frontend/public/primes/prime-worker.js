@@ -1,14 +1,14 @@
 self.onmessage = function(e) {
     const { start, end } = e.data;
-    let count = 0;
+    const primes = [];
     
     for (let num = start; num <= end; num++) {
         if (isPrime(num)) {
-            count++;
+            primes.push(num);
         }
     }
     
-    self.postMessage(count);
+    self.postMessage({ primes });
 };
 
 function isPrime(n) {

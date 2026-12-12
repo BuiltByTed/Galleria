@@ -9,7 +9,7 @@
 import React, { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useSortable, SortableContext } from '@dnd-kit/sortable';
-import { ImageIcon, LockIcon, UploadIcon, DragHandleIcon, ChevronUpIcon, ChevronDownIcon } from '../../../icons';
+import { PlusCircleIcon, UploadIcon, DragHandleIcon, ChevronUpIcon, ChevronDownIcon } from '../../../icons';
 import { useDroppable } from '@dnd-kit/core';
 import { CSS } from '@dnd-kit/utilities';
 import { rectSortingStrategy } from '@dnd-kit/sortable';
@@ -26,42 +26,34 @@ const FolderGhostTileDroppable: React.FC<{
   onGhostTileDragLeave: (e: React.DragEvent) => void;
   onGhostTileDrop: (e: React.DragEvent, folderId: number) => void;
   onGhostTileFileSelect: (e: React.ChangeEvent<HTMLInputElement>, folderId: number) => void;
-  folderGhostTileRef: React.RefObject<HTMLInputElement | null>;
+  folderGhostTileRef: React.RefObject<HTMLInputElement>;
 }> = ({ folderId, isGhostTileDragOver, uploadingImages, onGhostTileClick, onGhostTileDragOver, onGhostTileDragLeave, onGhostTileDrop, onGhostTileFileSelect, folderGhostTileRef }) => {
   const { t } = useTranslation();
   const { setNodeRef, isOver } = useDroppable({ id: `ghost-folder-${folderId}` });
   
   return (
-    <>
-      <button
-        type="button"
-        ref={setNodeRef}
-        disabled={uploadingImages.length > 0}
-        title={t('albumsManager.dragDropPhotos')}
-        className={`album-card ghost-album-tile ${isGhostTileDragOver ? 'drag-over-ghost' : ''} ${isOver ? 'drag-over-album' : ''} ${uploadingImages.length > 0 ? 'ghost-tile-disabled' : ''}`}
-        onClick={uploadingImages.length > 0 ? undefined : (e) => {
-          e.stopPropagation();
-          onGhostTileClick(folderId);
-        }}
-        onDragOver={uploadingImages.length > 0 ? undefined : (e) => onGhostTileDragOver(e, folderId)}
-        onDragLeave={uploadingImages.length > 0 ? undefined : onGhostTileDragLeave}
-        onDrop={uploadingImages.length > 0 ? undefined : (e) => onGhostTileDrop(e, folderId)}
-      >
-        <span className="ghost-tile-content">
-          {uploadingImages.length > 0 ? (
-            <span style={{ fontSize: '0.875rem', color: '#94a3b8', textAlign: 'center' }}>
-              {t('albumsManager.uploadInProgress')}
-            </span>
-          ) : isGhostTileDragOver ? (
-            <UploadIcon width="24" height="24" />
-          ) : (
-            <>
-              <UploadIcon width="24" height="24" />
-              {t('albumsManager.upload')}
-            </>
-          )}
-        </span>
-      </button>
+    <div 
+      ref={setNodeRef}
+      className={`album-card ghost-album-tile ${isGhostTileDragOver ? 'drag-over-ghost' : ''} ${isOver ? 'drag-over-album' : ''} ${uploadingImages.length > 0 ? 'ghost-tile-disabled' : ''}`}
+      onClick={uploadingImages.length > 0 ? undefined : (e) => {
+        e.stopPropagation();
+        onGhostTileClick(folderId);
+      }}
+      onDragOver={uploadingImages.length > 0 ? undefined : (e) => onGhostTileDragOver(e, folderId)}
+      onDragLeave={uploadingImages.length > 0 ? undefined : onGhostTileDragLeave}
+      onDrop={uploadingImages.length > 0 ? undefined : (e) => onGhostTileDrop(e, folderId)}
+    >
+      <div className="ghost-tile-content">
+        {uploadingImages.length > 0 ? (
+          <span style={{ fontSize: '0.875rem', color: '#94a3b8', textAlign: 'center' }}>
+            {t('albumsManager.uploadInProgress')}
+          </span>
+        ) : isGhostTileDragOver ? (
+          <UploadIcon width="48" height="48" />
+        ) : (
+          <PlusCircleIcon width="48" height="48" />
+        )}
+      </div>
       <input
         ref={folderGhostTileRef}
         type="file"
@@ -71,7 +63,7 @@ const FolderGhostTileDroppable: React.FC<{
         disabled={uploadingImages.length > 0}
         style={{ display: 'none' }}
       />
-    </>
+    </div>
   );
 };
 
@@ -126,7 +118,7 @@ const SortableFolderCard: React.FC<SortableFolderCardProps> = ({
   onAlbumDragOver,
   onAlbumDragLeave,
   onAlbumDrop,
-  onCreateAlbumInFolder,
+  // onCreateAlbumInFolder, // Not currently used - ghost tile handles creation
   onGhostTileClick,
   onGhostTileDragOver,
   onGhostTileDragLeave,
@@ -154,12 +146,11 @@ const SortableFolderCard: React.FC<SortableFolderCardProps> = ({
     window.addEventListener('resize', checkMobile);
     return () => window.removeEventListener('resize', checkMobile);
   }, []);
-  // Bind the input on the first render, before any state change.
-  const fileInputRef = React.useRef<HTMLInputElement>(null);
-  React.useLayoutEffect(() => {
-    const inputs = folderGhostTileRefs.current;
-    inputs.set(folder.id, fileInputRef as React.RefObject<HTMLInputElement>);
-    return () => { inputs.delete(folder.id); };
+  // Create/get ref for this folder's ghost tile file input
+  useEffect(() => {
+    if (!folderGhostTileRefs.current.has(folder.id)) {
+      folderGhostTileRefs.current.set(folder.id, React.createRef<HTMLInputElement>() as React.RefObject<HTMLInputElement>);
+    }
   }, [folder.id, folderGhostTileRefs]);
   const {
     attributes,
@@ -198,15 +189,26 @@ const SortableFolderCard: React.FC<SortableFolderCardProps> = ({
         className="folder-card-header"
       >
         {canEdit && !isMobile && (
-          <button
+          <div
             className="folder-drag-handle-icon"
-            type="button"
-            aria-label={folder.name}
             {...attributes}
             {...listeners}
+            style={{ 
+              cursor: isDragging ? 'grabbing' : 'grab',
+              position: 'absolute',
+              top: '8px',
+              left: '50%',
+              transform: 'translateX(-50%)',
+              zIndex: 10,
+              color: '#888',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              padding: '2px'
+            }}
           >
             <DragHandleIcon width="20" height="20" />
-          </button>
+          </div>
         )}
         
         {/* Mobile: Arrow buttons for reordering folders */}
@@ -243,7 +245,7 @@ const SortableFolderCard: React.FC<SortableFolderCardProps> = ({
           style={{ cursor: 'default' }}
         >
           <h4 className="folder-card-title">
-            {folder.published ? <ImageIcon /> : <LockIcon />} {folder.name}
+            {folder.published ? '📁' : '🔒'} {folder.name}
           </h4>
           <div className="folder-count">
             {albumCount} {albumCount === 1 ? t('albumsManager.album') : t('albumsManager.albums')}
@@ -251,14 +253,6 @@ const SortableFolderCard: React.FC<SortableFolderCardProps> = ({
         </div>
         {canEdit && (
           <div className="folder-controls">
-            <button
-              type="button"
-              className="photos-btn photos-btn-secondary"
-              onClick={() => onCreateAlbumInFolder(folder.id)}
-              disabled={uploadingImages.length > 0}
-            >
-              {t('albumsManager.createAlbum')}
-            </button>
             <label 
               className="toggle-switch" 
               style={{ 
@@ -293,7 +287,7 @@ const SortableFolderCard: React.FC<SortableFolderCardProps> = ({
       </div>
       
       {/* Albums inside the folder - the grid itself is the drop zone */}
-      <SortableContext items={albums.map(a => `album:${a.name}`)} strategy={rectSortingStrategy}>
+      <SortableContext items={albums.map(a => a.name)} strategy={rectSortingStrategy}>
         <div 
           ref={setDroppableRef}
           className="folder-albums-grid"
@@ -330,7 +324,7 @@ const SortableFolderCard: React.FC<SortableFolderCardProps> = ({
               onGhostTileDragLeave={onGhostTileDragLeave}
               onGhostTileDrop={onGhostTileDrop}
               onGhostTileFileSelect={onGhostTileFileSelect}
-              folderGhostTileRef={fileInputRef}
+              folderGhostTileRef={folderGhostTileRefs.current.get(folder.id) as React.RefObject<HTMLInputElement>}
             />
           )}
         </div>

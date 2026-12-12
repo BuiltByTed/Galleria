@@ -1,66 +1,198 @@
+/**
+ * Footer component styles
+ */
+
 .footer {
-  display: flex;
-  gap: 0.75rem 1.5rem;
-  align-items: center;
-  flex-wrap: wrap;
-  justify-content: space-between;
-  margin-top: auto;
-  padding: 1.25rem clamp(1rem, 2vw, 2rem) max(1.25rem, env(safe-area-inset-bottom, 0px));
-  color: #b9bcc3;
-  background: #191a1d;
-  border-top: 1px solid #ffffff1f;
-  font-size: 0.9375rem;
-  line-height: 1.5;
+  background-color: #252525;
+  padding: 2rem 0;
+  border-top: 1px solid #444;
+  position: relative;
+  z-index: 100;
 }
 
-.footer-credit {
-  overflow-wrap: anywhere;
+.footer-content {
+  margin: 0 auto;
+  padding: 0 1rem;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  color: #fff;
+}
+
+.footer-bottom {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  gap: 2rem;
+  position: relative;
+}
+
+.footer-left {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.5rem;
+  text-align: center;
+}
+
+.footer-right {
+  position: absolute;
+  right: 0;
+  display: flex;
+  align-items: center;
+  padding-right: 2rem;
 }
 
 .footer-links {
   display: flex;
-  gap: 1.5rem;
+  gap: 1rem;
+  align-items: center;
+  justify-content: center;
 }
 
-.footer a {
-  display: inline-block;
+.footer-separator {
+  color: #888;
+  user-select: none;
+}
+
+.footer-link {
   color: #fff;
   text-decoration: underline;
-  text-underline-offset: 0.25em;
-  text-decoration-color: color-mix(in srgb, currentColor 38%, transparent);
-  padding-block: 0.625rem;
   font-weight: 500;
 }
 
-.footer a:hover {
-  text-decoration-color: currentColor;
+.footer-link:hover,
+.footer-link:visited:hover {
+  opacity: 0.8;
 }
 
-.footer-powered-by a {
-  color: var(--primary-color);
-  color: color-mix(in srgb, var(--primary-color) 50%, white);
+.footer-link:visited {
+  color: #fff;
+}
+
+.footer-powered-by {
+  color: #888;
+}
+
+.footer-galleria-link {
+  color: #4ade80;
   text-decoration: none;
-  font-weight: 650;
+  font-weight: 600;
+  border-bottom: 1px solid transparent;
+  transition: all 0.2s ease;
 }
 
-.footer-powered-by a:hover {
-  text-decoration: underline;
+.footer-galleria-link:hover {
+  color: #22c55e;
+  border-bottom-color: #22c55e;
 }
 
-[data-photo-grid-theme="light"] .footer {
-  background: #f5f5f5;
-  color: #56585d;
-  border-top-color: #0002;
+.footer-galleria-link:visited {
+  color: #4ade80;
 }
 
-[data-photo-grid-theme="light"] .footer a {
-  color: #191b20;
+.footer-signin-btn {
+  display: inline-block;
+  padding: 0.5rem 1.5rem;
+  background-color: #444;
+  color: #fff;
+  text-decoration: none;
+  border: 1px solid #555;
+  border-radius: 4px;
+  font-weight: 500;
+  font-family: inherit;
+  cursor: pointer;
+  transition: all 0.2s ease;
 }
 
-@media (max-width: 700px) {
-  .footer {
+.footer-signin-btn:hover {
+  background-color: #555;
+  border-color: #666;
+}
+
+.footer-signin-btn:visited {
+  color: #fff;
+}
+
+.footer-signin-btn:visited:hover {
+  color: #fff;
+}
+
+/* Mobile responsive */
+@media (max-width: 768px) {
+  .footer-bottom {
     flex-direction: column;
-    gap: 0;
+    align-items: center;
+    text-align: center;
+    gap: 1rem;
+  }
+
+  .footer-left {
+    align-items: center;
     text-align: center;
   }
+
+  .footer-right {
+    position: static;
+    padding-right: 0;
+  }
+
+  .footer-links {
+    justify-content: center;
+  }
+}
+
+/* Photo Grid Light Theme - Footer */
+[data-photo-grid-theme="light"] .footer {
+  background-color: #f5f5f5;
+  border-top-color: #ddd;
+}
+
+[data-photo-grid-theme="light"] .footer-content {
+  color: #1e1e1e;
+}
+
+[data-photo-grid-theme="light"] .footer-separator {
+  color: #666;
+}
+
+[data-photo-grid-theme="light"] .footer-link {
+  color: #1e1e1e;
+}
+
+[data-photo-grid-theme="light"] .footer-link:visited {
+  color: #1e1e1e;
+}
+
+[data-photo-grid-theme="light"] .footer-powered-by {
+  color: #666;
+}
+
+[data-photo-grid-theme="light"] .footer-galleria-link,
+[data-photo-grid-theme="light"] .footer-galleria-link:visited {
+  color: #1e1e1e;
+}
+
+[data-photo-grid-theme="light"] .footer-galleria-link:hover {
+  color: #333;
+  border-bottom-color: #333;
+}
+
+[data-photo-grid-theme="light"] .footer-signin-btn {
+  background-color: #e8e8e8;
+  color: #1e1e1e;
+  border-color: #ccc;
+}
+
+[data-photo-grid-theme="light"] .footer-signin-btn:hover {
+  background-color: #ddd;
+  border-color: #bbb;
+}
+
+[data-photo-grid-theme="light"] .footer-signin-btn:visited,
+[data-photo-grid-theme="light"] .footer-signin-btn:visited:hover {
+  color: #1e1e1e;
 }

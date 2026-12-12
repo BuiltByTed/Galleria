@@ -3,15 +3,19 @@ import { useTranslation } from 'react-i18next';
 import { useSortable } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
 import { Photo, UploadingImage } from '../types';
-import { API_URL, cacheBustValue } from '../../../../config';
-import { VideoIcon } from '../../../icons';
-import { PhotoActions, UploadError, type PhotoActionProps } from './PhotoActions';
+import { API_URL } from '../../../../config';
+import { EditIcon, TrashIcon, VideoIcon, FolderArrowIcon } from '../../../icons';
 
-interface AlbumListItemProps extends PhotoActionProps {
+interface AlbumListItemProps {
   // Either an existing photo or an uploading image
   photo?: Photo;
   uploadingImage?: UploadingImage;
   uploadingIndex?: number;
+  
+  // Handlers
+  onEdit: (photo: Photo) => void;
+  onDelete: (album: string, filename: string, photoTitle: string, thumbnail: string, mediaType?: 'photo' | 'video') => void;
+  onMove?: (album: string, filename: string, photoTitle: string, thumbnail: string, mediaType?: 'photo' | 'video') => void;
   
   // State
   deletingPhotoId: string | null;
@@ -22,11 +26,11 @@ export const AlbumListItem: React.FC<AlbumListItemProps> = ({
   photo,
   uploadingImage,
   uploadingIndex,
-  selectedAlbum,
-  onRetryUpload,
+  onEdit,
+  onDelete,
+  onMove,
   deletingPhotoId,
   canEdit,
-  ...actions
 }) => {
   const { t } = useTranslation();
   // Determine the data source
@@ -36,12 +40,12 @@ export const AlbumListItem: React.FC<AlbumListItemProps> = ({
   
   // Extract info
   const photoId = photoData?.id || `uploading-${uploadingIndex}`;
-  const filename = photoData?.id.split('/').pop() || uploadingImage?.filename || t('albumsManager.uploadingEllipsis');
+  const filename = photoData?.id ? decodeURIComponent(photoData.id.split('/')[1]) : t('albumsManager.uploadingEllipsis');
+  const album = photoData?.id ? photoData.id.split('/')[0] : '';
   const title = photoData?.title || filename;
   const thumbnailUrl = photoData?.thumbnail || '';
   
   const isDeleting = deletingPhotoId === photoId;
-  const draggable = canEdit && isComplete && !isDeleting;
   
   // Drag and drop
   const {
@@ -53,7 +57,7 @@ export const AlbumListItem: React.FC<AlbumListItemProps> = ({
     isDragging,
   } = useSortable({
     id: photoId,
-    disabled: !draggable,
+    disabled: !canEdit,
   });
   
   const style = {
@@ -85,7 +89,7 @@ export const AlbumListItem: React.FC<AlbumListItemProps> = ({
       case 'generating-title':
         return t('sse.generatingTitleLowercase');
       case 'error':
-        return t('common.error');
+        return 'Error';
       default:
         return null;
     }
@@ -98,36 +102,24 @@ export const AlbumListItem: React.FC<AlbumListItemProps> = ({
       ref={setNodeRef}
       style={style}
       className={`list-item ${isDragging ? 'dragging' : ''} ${isDeleting ? 'deleting' : ''} ${isUploading ? 'uploading' : ''}`}
-      onPointerDown={draggable ? event => {
-        if (!(event.target as Element).closest('.list-item-actions')) listeners?.onPointerDown?.(event);
-      } : undefined}
+      {...attributes}
+      {...listeners}
     >
       {/* Thumbnail */}
       <div className="list-item-thumbnail">
-        {draggable && (
-          <button
-            className="photo-drag-target"
-            type="button"
-            aria-label={title}
-            {...attributes}
-            onKeyDown={event => listeners?.onKeyDown?.(event)}
-          />
-        )}
         {thumbnailUrl ? (
           <>
             <img
-              src={`${API_URL}${thumbnailUrl}?i=${cacheBustValue}`}
-              alt=""
-              loading="lazy"
-              draggable={false}
+              src={`${API_URL}${thumbnailUrl}?t=${Date.now()}`}
+              alt={title}
             />
             {photoData?.media_type === 'video' && (
-              <div className="album-video-indicator">
+              <div className="video-icon-overlay">
                 <VideoIcon width="20" height="20" />
               </div>
             )}
           </>
-        ) : isUploading && uploadingImage.state !== 'error' ? (
+        ) : isUploading ? (
           <div className="thumbnail-placeholder" style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', height: '100%', width: '100%' }}>
             <div className="loading-spinner" style={{ width: '24px', height: '24px', marginTop: '12px' }} />
           </div>
@@ -138,20 +130,50 @@ export const AlbumListItem: React.FC<AlbumListItemProps> = ({
 
       {/* Title */}
       <div className="list-item-title">
-        {uploadingImage?.state === 'error' ? (
-          <div className="upload-list-error">
-            <UploadError upload={uploadingImage} canEdit={canEdit} selectedAlbum={selectedAlbum} onRetryUpload={onRetryUpload} />
-          </div>
+        {statusText ? (
+          <div className="status-text">{statusText}</div>
         ) : (
-          <>
-            <div className="title-text" title={title}>{title}</div>
-            {statusText && <div className="status-text">{statusText}</div>}
-            {photoData?.optimizationError && <div className="error-reason">{t('albumsManager.optimizationFailed')}</div>}
-            {photoData?.aiError && <div className="error-reason">{t('albumsManager.aiGenerationFailed')}</div>}
-          </>
+          <div className="title-text">{title}</div>
         )}
       </div>
-      {draggable && photoData && <PhotoActions photo={photoData} view="list" {...actions} />}
+
+      {/* Actions */}
+      {isComplete && canEdit && (
+        <div className="list-item-actions">
+          <button
+            onClick={(e) => {
+              e.stopPropagation();
+              if (photoData) onEdit(photoData);
+            }}
+            className="list-action-btn"
+            title={t('albumsManager.editMetadata')}
+          >
+            <EditIcon width="16" height="16" />
+          </button>
+          {onMove && (
+            <button
+              onClick={(e) => {
+                e.stopPropagation();
+                onMove(album, filename, title, thumbnailUrl, photoData?.media_type);
+              }}
+              className="list-action-btn"
+              title={t('albumsManager.moveToAlbum')}
+            >
+              <FolderArrowIcon width="16" height="16" />
+            </button>
+          )}
+          <button
+            onClick={(e) => {
+              e.stopPropagation();
+              onDelete(album, filename, title, thumbnailUrl, photoData?.media_type);
+            }}
+            className="list-action-btn delete"
+            title={t('albumsManager.deletePhoto')}
+          >
+            <TrashIcon width="16" height="16" />
+          </button>
+        </div>
+      )}
     </div>
   );
 };

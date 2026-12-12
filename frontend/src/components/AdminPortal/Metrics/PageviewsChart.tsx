@@ -61,7 +61,7 @@ const PageviewsChart: React.FC<PageviewsChartProps> = ({ data, loading, secondar
               .map((d) => d.hour)}
             tickFormatter={(value: string) => {
               const date = new Date(value);
-              return date.toLocaleDateString(undefined, {
+              return date.toLocaleDateString('en-US', {
                 month: 'short',
                 day: 'numeric'
               });
@@ -81,10 +81,9 @@ const PageviewsChart: React.FC<PageviewsChartProps> = ({ data, loading, secondar
               boxShadow: '0 8px 24px rgba(0, 0, 0, 0.4)',
               color: '#e5e7eb'
             }}
-            labelFormatter={hour => new Date(String(hour)).toLocaleString()}
             labelStyle={{ color: '#f9fafb', fontWeight: 600 }}
             itemStyle={{ color: secondaryColor }}
-            formatter={(value) => [value ?? 0, t('metrics.charts.pageviews')]}
+            formatter={(value: number) => [value, t('metrics.charts.pageviews')]}
           />
           <Area 
             type="linear" 
@@ -93,7 +92,7 @@ const PageviewsChart: React.FC<PageviewsChartProps> = ({ data, loading, secondar
             strokeWidth={3}
             fillOpacity={1}
             fill="url(#colorPageviews)"
-            isAnimationActive={false}
+            animationDuration={1000}
           />
         </AreaChart>
       </ResponsiveContainer>

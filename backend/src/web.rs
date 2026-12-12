@@ -210,7 +210,25 @@ fn document(app: &App, origin: &str, path: &[String], photo: Option<&str>) -> Ap
     })?;
     let template = std::fs::read_to_string(index)?;
     let config = app.config();
-    let mut branding = setup::public_branding(&config["branding"]);
+    let stored = &config["branding"];
+    let mut branding = setup::public_branding(stored);
+    // The original browser bootstrap has a blue secondary accent when no
+    // installation color was saved. Existing configured colors take priority.
+    if stored["secondaryColor"].as_str().is_none_or(str::is_empty) {
+        branding["secondaryColor"] = json!("#3b82f6");
+    }
+    let name = branding["siteName"]
+        .as_str()
+        .unwrap_or("Galleria")
+        .to_owned();
+    if stored["metaDescription"].as_str().is_none_or(str::is_empty) {
+        branding["metaDescription"] = json!(format!("Photography portfolio by {name}."));
+    }
+    if stored["metaKeywords"].as_str().is_none_or(str::is_empty) {
+        branding["metaKeywords"] = json!(format!(
+            "{name}, photography, portfolio, photographer, landscape photography, portrait photography"
+        ));
+    }
     branding["headerAvatarBase64"] = json!(avatar(app));
     let api = app.api_url();
     let api = if api.is_empty() { origin } else { &api };

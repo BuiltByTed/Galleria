@@ -8,6 +8,9 @@ export interface User {
   passkey_count: number;
   auth_methods: string[];
   status?: string;
+  picture?: string;
+  /** Present only on create-invite response, never on list payload */
+  invite_token?: string | null;
 }
 
 export interface Passkey {
@@ -17,6 +20,7 @@ export interface Passkey {
 }
 
 export interface MFASetupData {
+  userId: number;
   qrCode: string;
   secret: string;
   backupCodes: string[];
@@ -26,9 +30,17 @@ export interface MFASetupData {
 export interface NewUserState {
   email: string;
   role: string;
+  inviteToken?: string;
+}
+
+export interface PasswordChangeState {
+  currentPassword: string;
+  newPassword: string;
+  confirmPassword: string;
 }
 
 export interface MessageType {
   type: "success" | "error";
   text: string;
 }
+

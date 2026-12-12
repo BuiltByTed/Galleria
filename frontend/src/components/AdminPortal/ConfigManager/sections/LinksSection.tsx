@@ -1,164 +1,251 @@
-import { useEffect, useId, useRef, useState } from 'react';
+/**
+ * Links Section Component
+ * Manages external links (social media, etc.)
+ */
+
+import React, { useState, useEffect, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
-import { useSearchParams } from 'react-router-dom';
 import { API_URL } from '../../../../config';
-import type { ExternalLink } from '../../types';
-import type { SectionProps } from '../types';
+import { useSearchParams } from 'react-router-dom';
+import { ExternalLink } from '../../types';
 import { trackExternalLinksUpdate } from '../../../../utils/analytics';
 import { ChevronUpIcon, ChevronDownIcon } from '../../../icons';
 import '../../LinksManager.css';
+import { info } from '../../../../utils/logger';
 
-interface LinksSectionProps extends SectionProps {
+
+interface LinksSectionProps {
   externalLinks: ExternalLink[];
   setExternalLinks: (links: ExternalLink[]) => void;
+  setMessage: (message: { type: "success" | "error"; text: string }) => void;
   setActionButtons: (buttons: React.ReactNode) => void;
 }
 
-export default function LinksSection({
-  externalLinks, setExternalLinks, setMessage, setActionButtons,
-}: LinksSectionProps) {
+const LinksSection: React.FC<LinksSectionProps> = ({
+  externalLinks,
+  setExternalLinks,
+  setMessage,
+  setActionButtons,
+}) => {
   const { t } = useTranslation();
   const [searchParams] = useSearchParams();
-  const [draft, setDraft] = useState<ExternalLink[]>();
-  const [saving, setSaving] = useState(false);
-  const formId = useId();
-  const form = useRef<HTMLFormElement>(null);
-  const focusNewLink = useRef(false);
-  const links = draft ?? externalLinks;
-  const dirty = draft !== undefined && JSON.stringify(draft) !== JSON.stringify(externalLinks);
-  const full = links.length >= 50;
+  const [originalExternalLinks, setOriginalExternalLinks] = useState<ExternalLink[]>([]);
+  const [savingLinks, setSavingLinks] = useState(false);
+  const [isInitialized, setIsInitialized] = useState(false);
+  const linksSectionRef = useRef<HTMLDivElement>(null);
 
+  // Initialize originalExternalLinks only once when data is first loaded
   useEffect(() => {
-    if (searchParams.get('section') === 'links') form.current?.scrollIntoView({ block: 'start' });
+    if (!isInitialized && externalLinks.length >= 0) {
+      info('[LinksSection] Initializing originalExternalLinks:', externalLinks);
+      setOriginalExternalLinks(structuredClone(externalLinks));
+      setIsInitialized(true);
+    }
+  }, [externalLinks, isInitialized]);
+
+  // Handle section parameter from URL (e.g., ?section=links)
+  useEffect(() => {
+    const section = searchParams.get('section');
+    if (!section) return;
+    
+    // Wait for component to mount and render
+    setTimeout(() => {
+      if (section === 'links') {
+        if (linksSectionRef.current) {
+          const yOffset = -100; // Offset to account for header
+          const element = linksSectionRef.current;
+          const y = element.getBoundingClientRect().top + window.pageYOffset + yOffset;
+          window.scrollTo({ top: y, behavior: "smooth" });
+        }
+      }
+    }, 100);
   }, [searchParams]);
 
-  useEffect(() => {
-    if (focusNewLink.current) {
-      form.current?.querySelector<HTMLInputElement>('.link-wrapper:last-child input')?.focus();
-      focusNewLink.current = false;
-    }
-  }, [links.length]);
-
-  // Buttons live in the page breadcrumb. Associate them with the form so
-  // keyboard submissions and clicks both use the current draft and validation.
-  useEffect(() => {
-    setActionButtons(
-      <>
-        <button type="button" className="btn-secondary" disabled={saving || full}
-          onClick={() => {
-            focusNewLink.current = true;
-            setDraft(current => [...(current ?? externalLinks), { title: '', url: '' }]);
-          }}>
-          + {t('links.addLink')}
-        </button>
-        {dirty && (
-          <>
-            <button type="reset" form={formId} className="btn-secondary" disabled={saving}>
-              {t('common.cancel')}
-            </button>
-            <button type="submit" form={formId} className="btn-primary" disabled={saving}>
-              {saving ? t('common.saving') : t('links.saveChanges')}
-            </button>
-          </>
-        )}
-      </>
-    );
-  }, [dirty, externalLinks, formId, full, saving, setActionButtons, t]);
-
-  const changeLink = (index: number, patch: Partial<ExternalLink>) => {
-    setDraft(links.map((link, i) => i === index ? { ...link, ...patch } : link));
+  const handleAddLink = () => {
+    setExternalLinks([...externalLinks, { title: "", url: "" }]);
   };
 
-  const moveLink = (index: number, target: number) => {
-    const reordered = [...links];
-    [reordered[index], reordered[target]] = [reordered[target], reordered[index]];
-    setDraft(reordered);
+  const handleDeleteLink = (index: number) => {
+    setExternalLinks(externalLinks.filter((_, i) => i !== index));
   };
 
-  const save = async (event: React.FormEvent) => {
-    event.preventDefault();
-    if (!dirty || saving) return;
-    setSaving(true);
-    const updated = links.map(({ title, url }) => ({ title: title.trim(), url: url.trim() }));
+  const handleLinkChange = (
+    index: number,
+    field: "title" | "url",
+    value: string
+  ) => {
+    const newLinks = [...externalLinks];
+    newLinks[index][field] = value;
+    setExternalLinks(newLinks);
+  };
+
+  const handleMoveUp = (index: number) => {
+    if (index === 0) return;
+    const newLinks = [...externalLinks];
+    const temp = newLinks[index];
+    newLinks[index] = newLinks[index - 1];
+    newLinks[index - 1] = temp;
+    setExternalLinks(newLinks);
+  };
+
+  const handleMoveDown = (index: number) => {
+    if (index === externalLinks.length - 1) return;
+    const newLinks = [...externalLinks];
+    const temp = newLinks[index];
+    newLinks[index] = newLinks[index + 1];
+    newLinks[index + 1] = temp;
+    setExternalLinks(newLinks);
+  };
+
+  const handleCancelLinks = () => {
+    setExternalLinks(structuredClone(originalExternalLinks));
+    setMessage({ type: "success", text: t('links.changesCancelled') });
+  };
+
+  const handleSaveLinks = async () => {
+    setSavingLinks(true);
+
     try {
-      const response = await fetch(`${API_URL}/api/external-links`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
-        body: JSON.stringify({ links: updated }),
+      const res = await fetch(`${API_URL}/api/external-links`, {
+        method: "PUT",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        credentials: "include",
+        body: JSON.stringify({ links: externalLinks }),
       });
-      if (!response.ok) {
-        const data = await response.json().catch(() => null);
-        setMessage({ type: 'error', text: data?.error || t('links.failedToSave') });
-        return;
+
+      if (res.ok) {
+        // Update original links after successful save
+        setOriginalExternalLinks(structuredClone(externalLinks));
+        setMessage({
+          type: "success",
+          text: t('links.savedSuccessfully'),
+        });
+        trackExternalLinksUpdate(externalLinks.length);
+        window.dispatchEvent(new Event("external-links-updated"));
+      } else {
+        const errorData = await res.json();
+        setMessage({
+          type: "error",
+          text: errorData.error || t('links.failedToSave'),
+        });
       }
-      setExternalLinks(updated);
-      setDraft(undefined);
-      setMessage({ type: 'success', text: t('links.savedSuccessfully') });
-      trackExternalLinksUpdate(updated.length);
-      window.dispatchEvent(new Event('external-links-updated'));
-    } catch {
-      setMessage({ type: 'error', text: t('common.networkError') });
+    } catch (error) {
+      setMessage({ type: "error", text: t('common.networkError') });
     } finally {
-      setSaving(false);
+      setSavingLinks(false);
     }
   };
+
+  const hasUnsavedLinksChanges = (): boolean => {
+    return (
+      JSON.stringify(externalLinks) !== JSON.stringify(originalExternalLinks)
+    );
+  };
+
+  // Update action buttons whenever state changes
+  useEffect(() => {
+    const buttons = [];
+
+    // Always show Add Link button
+    buttons.push(
+      <button
+        key="add-link"
+        onClick={handleAddLink}
+        className="btn-secondary"
+        style={{ fontSize: '0.875rem', padding: '0.4rem 0.8rem' }}
+      >
+        + {t('links.addLink')}
+      </button>
+    );
+
+    // Show Cancel/Save buttons when there are unsaved changes
+    if (hasUnsavedLinksChanges()) {
+      buttons.push(
+        <button
+          key="cancel"
+          onClick={handleCancelLinks}
+          className="btn-secondary"
+          disabled={savingLinks}
+          style={{ fontSize: '0.875rem', padding: '0.4rem 0.8rem' }}
+        >
+          {t('common.cancel')}
+        </button>,
+        <button
+          key="save"
+          onClick={handleSaveLinks}
+          className="btn-primary"
+          disabled={savingLinks}
+          style={{ fontSize: '0.875rem', padding: '0.4rem 0.8rem' }}
+        >
+          {savingLinks ? t('common.saving') : t('links.saveChanges')}
+        </button>
+      );
+    }
+
+    setActionButtons(<>{buttons}</>);
+  }, [externalLinks, originalExternalLinks, savingLinks, t, setActionButtons]);
 
   return (
-    <form id={formId} ref={form} style={{ scrollMarginTop: '100px' }} onSubmit={save}
-      onReset={event => {
-        event.preventDefault();
-        setDraft(undefined);
-        setMessage({ type: 'success', text: t('links.changesCancelled') });
-      }}>
+    <div ref={linksSectionRef}>
       <div className="links-list">
-        {links.map((link, index) => (
-          <div key={index} className="link-wrapper">
-            <div className="link-item">
-              <div className="link-fields">
-                <input
-                  type="text" maxLength={100} required pattern={'.*\\S.*'}
-                  aria-label={`${t('links.titlePlaceholder')} ${index + 1}`}
-                  placeholder={t('links.titlePlaceholder')} disabled={saving}
-                  value={link.title}
-                  onChange={event => changeLink(index, { title: event.target.value })}
-                  className="link-input"
-                />
-                <input
-                  type="text" inputMode="url" maxLength={2048} required
-                  aria-label={`${t('links.urlPlaceholder')} ${index + 1}`}
-                  placeholder="https://example.com" spellCheck={false} disabled={saving}
-                  value={link.url}
-                  onChange={event => changeLink(index, { url: event.target.value })}
-                  className="link-input"
-                />
-              </div>
-              <div className="link-controls">
-                <div className="reorder-buttons">
-                  <button type="button" onClick={() => moveLink(index, index - 1)}
-                    className="btn-reorder" title={t('links.moveUp')}
-                    aria-label={`${t('links.moveUp')} · ${link.title || index + 1}`}
-                    disabled={saving || index === 0}>
-                    <ChevronUpIcon width="20" height="20" />
-                  </button>
-                  <button type="button" onClick={() => moveLink(index, index + 1)}
-                    className="btn-reorder" title={t('links.moveDown')}
-                    aria-label={`${t('links.moveDown')} · ${link.title || index + 1}`}
-                    disabled={saving || index === links.length - 1}>
-                    <ChevronDownIcon width="20" height="20" />
+          {externalLinks.map((link, index) => (
+            <div key={index} className="link-wrapper">
+              <div className="link-item">
+                <div className="link-fields">
+                  <input
+                    type="text"
+                    placeholder={t('links.titlePlaceholder')}
+                    value={link.title}
+                    onChange={(e) =>
+                      handleLinkChange(index, "title", e.target.value)
+                    }
+                    className="link-input"
+                  />
+                  <input
+                    type="text"
+                    placeholder={t('links.urlPlaceholder')}
+                    value={link.url}
+                    onChange={(e) =>
+                      handleLinkChange(index, "url", e.target.value)
+                    }
+                    className="link-input"
+                  />
+                </div>
+                <div className="link-controls">
+                  <div className="reorder-buttons">
+                    <button
+                      onClick={() => handleMoveUp(index)}
+                      className="btn-reorder"
+                      title={t('links.moveUp')}
+                      disabled={index === 0}
+                    >
+                      <ChevronUpIcon width="20" height="20" />
+                    </button>
+                    <button
+                      onClick={() => handleMoveDown(index)}
+                      className="btn-reorder"
+                      title={t('links.moveDown')}
+                      disabled={index === externalLinks.length - 1}
+                    >
+                      <ChevronDownIcon width="20" height="20" />
+                    </button>
+                  </div>
+                  <button
+                    onClick={() => handleDeleteLink(index)}
+                    className="btn-delete-link"
+                    title={t('links.deleteLink')}
+                  >
+                    {t('common.delete')}
                   </button>
                 </div>
-                <button type="button" disabled={saving}
-                  onClick={() => setDraft(links.filter((_, i) => i !== index))}
-                  className="btn-delete-link" title={t('links.deleteLink')}
-                  aria-label={`${t('links.deleteLink')} · ${link.title || index + 1}`}>
-                  {t('common.delete')}
-                </button>
               </div>
             </div>
-          </div>
-        ))}
+          ))}
       </div>
-    </form>
+    </div>
   );
-}
+};
+
+export default LinksSection;

@@ -1,105 +1,212 @@
 .settings-home-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 1rem;
-  margin-bottom: 1.75rem;
+  margin-bottom: 2rem;
 }
 
 .settings-home-header h2 {
   color: #fff;
   font-size: 1.8rem;
-  font-weight: 600;
-  margin: 0 0 0.5rem;
+  font-weight: 500;
+  margin: 0 0 0.5rem 0;
 }
 
-.settings-home-header p {
-  color: #b5bbc5;
+.settings-home-description {
+  color: #9ca3af;
   font-size: 1rem;
   line-height: 1.5;
   margin: 0;
 }
 
-.settings-home-header input[type="search"] {
-  width: min(100%, 17rem);
-  color-scheme: dark;
-}
-
 .settings-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 19rem), 1fr));
-  gap: 0.75rem;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 1.5rem 0.5rem;
 }
 
 .settings-card {
+  background: none;
+  border: none;
+  padding: 0;
+  cursor: pointer;
+  transition: all 0.2s ease;
+  text-align: center;
   display: flex;
-  align-items: flex-start;
-  gap: 1rem;
-  padding: 1.25rem;
-  border: 1px solid rgb(255 255 255 / 12%);
-  border-radius: 0.75rem;
-  background: rgb(255 255 255 / 3%);
-  text-decoration: none;
-  color: #fff;
-  transition: border-color 150ms, background 150ms;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.75rem;
 }
 
-.settings-card:hover,
-.settings-card:focus-visible {
-  color: #fff;
-  border-color: var(--primary-color);
-  background: color-mix(in srgb, var(--primary-color) 7%, transparent);
+.settings-card-icon-wrapper {
+  position: relative;
+  display: inline-block;
+}
+
+/* Only apply hover effects on devices that support hover (not touch devices) */
+@media (hover: hover) {
+  .settings-card:hover .settings-card-icon {
+    background: #55ff682e;
+    border-color: rgba(74, 222, 128, 0.3);
+    transform: scale(1.05);
+    box-shadow: 0px 0px 25px rgba(129, 255, 111, 0.13);
+  }
+}
+
+.settings-card:active .settings-card-icon {
+  transform: scale(1.02);
 }
 
 .settings-card-icon {
-  display: grid;
-  place-items: center;
-  flex: 0 0 2.75rem;
-  height: 2.75rem;
-  border-radius: 0.75rem;
-  background: color-mix(in srgb, var(--primary-color) 9%, transparent);
+  width: 88px;
+  height: 88px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 12px;
   color: var(--primary-color);
+  transition: all 0.2s ease;
 }
 
-.settings-card-copy {
-  display: grid;
-  gap: 0.35rem;
-  overflow-wrap: anywhere;
+.settings-card-icon > svg {
+  opacity: 0.8;
+}
+
+.settings-card-icon.needs-config {
+  background: rgba(245, 158, 11, 0.1);
+  border-color: rgba(245, 158, 11, 0.3);
+}
+
+.settings-card-icon.needs-config > svg {
+  color: #f59e0b;
+  opacity: 0.9;
+}
+
+/* Only apply hover effects on devices that support hover (not touch devices) */
+@media (hover: hover) {
+  .settings-card:hover .settings-card-icon.needs-config {
+    background: rgba(245, 158, 11, 0.15);
+    border-color: rgba(245, 158, 11, 0.4);
+    box-shadow: 0px 0px 25px rgba(245, 158, 11, 0.2);
+  }
+
+  .settings-card:hover .settings-card-icon.needs-config > svg {
+    opacity: 1;
+  }
+}
+
+.settings-card-badge {
+  position: absolute;
+  top: -4px;
+  right: -4px;
+  width: 20px;
+  height: 20px;
+  background: #f59e0b;
+  color: #1a1f2e;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 0.75rem;
+  font-weight: 700;
+  border: 2px solid #1a1f2e;
+  box-shadow: 0 2px 8px rgba(245, 158, 11, 0.4);
+  z-index: 1;
 }
 
 .settings-card-title {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: 0.25rem 0.6rem;
-  font-size: 1.05rem;
-  font-weight: 600;
-}
-
-.settings-card-description,
-.settings-card-state {
-  color: #b5bbc5;
+  color: #e5e7eb;
   font-size: 0.9rem;
-  font-weight: 400;
-  line-height: 1.45;
+  font-weight: 500;
+  margin: 0;
+  letter-spacing: 0.01em;
+  transition: all 0.2s ease;
 }
 
-.settings-card-state {
-  font-size: 0.8rem;
-}
-
-@media (max-width: 640px) {
-  .settings-home-header {
-    align-items: stretch;
-    flex-direction: column;
-    margin-bottom: 1rem;
-  }
-
-  .settings-home-header input[type="search"] {
-    width: 100%;
-  }
-
-  .settings-card {
-    padding: 1rem;
+/* Only apply hover effects on devices that support hover (not touch devices) */
+@media (hover: hover) {
+  .settings-card:hover .settings-card-title {
+    color: #fff;
+    transform: scale(1.05);
   }
 }
+
+/* Responsive adjustments */
+/* 0-480px: 3 columns (default) */
+@media (max-width: 480px) {
+  .settings-home-header h2 {
+    font-size: 1.5rem;
+  }
+
+  .settings-home-description {
+    font-size: 0.9rem;
+  }
+
+  .settings-grid {
+    gap: 1rem 0.5rem;
+  }
+
+  .settings-card-icon {
+    width: 64px;
+    height: 64px;
+  }
+
+  .settings-card-icon > svg {
+    width: 36px;
+    height: 36px;
+  }
+
+  .settings-card-badge {
+    width: 16px;
+    height: 16px;
+    font-size: 0.65rem;
+    top: -3px;
+    right: -3px;
+  }
+
+  .settings-card-title {
+    font-size: 0.8rem;
+  }
+}
+
+/* 480-600px: 4 columns */
+@media (min-width: 480px) {
+  .settings-grid {
+    grid-template-columns: repeat(4, 1fr);
+    gap: 1.25rem 0.5rem;
+  }
+
+  .settings-card-icon {
+    width: 72px;
+    height: 72px;
+  }
+
+  .settings-card-icon > svg {
+    width: 40px;
+    height: 40px;
+  }
+
+  .settings-card-badge {
+    width: 18px;
+    height: 18px;
+    font-size: 0.7rem;
+  }
+
+  .settings-card-title {
+    font-size: 0.85rem;
+  }
+}
+
+/* 600-800px: 5 columns */
+@media (min-width: 600px) {
+  .settings-grid {
+    grid-template-columns: repeat(5, 1fr);
+  }
+}
+
+/* 800px and up: 6 columns */
+@media (min-width: 800px) {
+  .settings-grid {
+    grid-template-columns: repeat(6, 1fr);
+  }
+}
+

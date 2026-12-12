@@ -3,11 +3,11 @@
  */
 
 export interface User {
-  id: number;
+  id: string;
   email: string;
   name: string;
   picture?: string;
-  role: 'admin' | 'manager' | 'viewer';
+  role?: string;
   mfa_enabled?: boolean;
   passkey_enabled?: boolean;
   auth_methods?: string[];
@@ -16,7 +16,6 @@ export interface User {
 export interface AuthStatus {
   authenticated: boolean;
   user?: User;
-  availableAuthMethods?: { google: boolean; passkey: boolean; password: boolean };
 }
 
 export interface ExternalLink {
@@ -96,6 +95,6 @@ export interface AlbumFolder {
 // The old version had a 'src' field which is no longer used (originals not served)
 export type { Photo } from '../../types/photo';
 
-export type { Tab } from '../../utils/adminHelpers';
+export type Tab = 'branding' | 'links' | 'albums' | 'metrics' | 'config';
 
 export type AuthMethod = 'google' | 'credentials' | 'passkey' | null;

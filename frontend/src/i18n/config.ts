@@ -1,71 +1,133 @@
-import i18n, { type BackendModule } from "i18next";
+import i18n from "i18next";
 import { initReactI18next } from "react-i18next";
 import LanguageDetector from "i18next-browser-languagedetector";
 
-interface Catalog {
-  [key: string]: string | Catalog;
-}
-
-// Use the files compiled into this build as the allowlist. Vite still splits each
-// language into its own chunk, so an English visit doesn't fetch every locale.
-const catalogs = import.meta.glob<Catalog>("./locales/*.json", { import: "default" });
-const supportedLngs = Object.keys(catalogs).map(path => path.slice("./locales/".length, -5));
-
-// The translation tools mark outstanding strings with [EN]. Omit those entries
-// so i18next resolves the current English source, without exposing editor markup.
-function localizedEntries(catalog: Catalog): Catalog {
-  const entries: Catalog = {};
-  for (const [key, value] of Object.entries(catalog)) {
-    if (typeof value === "string") {
-      if (!value.startsWith("[EN] ")) entries[key] = value;
-    } else {
-      entries[key] = localizedEntries(value);
-    }
+// Lazy load translation files only when needed
+const loadTranslation = async (language: string) => {
+  console.log(`[i18n] Loading translation for: ${language}`);
+  try {
+    const translations = await import(`./locales/${language}.json`);
+    console.log(`[i18n] Successfully loaded: ${language}`);
+    return translations.default;
+  } catch (error) {
+    console.error(`[i18n] Failed to load ${language}:`, error);
+    throw error;
   }
-  return entries;
-}
+};
 
-const lazyLoadBackend: BackendModule = {
+// Custom backend for lazy loading
+const lazyLoadBackend = {
   type: "backend",
-  init() {},
-  read(language, _namespace, callback) {
-    const load = catalogs[`./locales/${language}.json`];
-    if (!load) {
-      callback(new Error("Unsupported language"), null);
-      return;
-    }
-    load().then(
-      data => callback(null, language === "en" ? data : localizedEntries(data)),
-      error => callback(error, null)
+  init: () => {
+    console.log("[i18n] Backend initialized");
+  },
+  read: async (
+    language: string,
+    _namespace: string,
+    callback: (err: Error | null, data?: any) => void
+  ) => {
+    console.log(
+      `[i18n] Backend.read called for language: ${language}, namespace: ${_namespace}`
     );
+    try {
+      const data = await loadTranslation(language);
+      console.log(`[i18n] Backend.read successful for ${language}, keys:`, Object.keys(data).length);
+      callback(null, data);
+    } catch (error) {
+      console.error(`[i18n] Backend.read failed for ${language}:`, error);
+      callback(error as Error);
+    }
   },
 };
 
-// App.tsx applies later branding updates. A second request here could override
-// the setup wizard's selected language or contact the wrong origin.
-const runtime = (window as Window & { __RUNTIME_BRANDING__?: { language?: string } }).__RUNTIME_BRANDING__;
-const language = typeof runtime?.language === "string" ? runtime.language : undefined;
-
-i18n.on("languageChanged", () => {
-  document.documentElement.lang = i18n.resolvedLanguage || "en";
-});
-
-export const initPromise = i18n
-  .use(lazyLoadBackend)
-  .use(LanguageDetector)
-  .use(initReactI18next)
+// Initialize i18n with lazy loading
+i18n
+  .use(lazyLoadBackend as any)
+  .use(LanguageDetector) // Detects user language from browser settings
+  .use(initReactI18next) // Passes i18n down to react-i18next
   .init({
-    lng: language && supportedLngs.includes(language) ? language : undefined,
-    fallbackLng: "en",
-    supportedLngs,
-    load: "languageOnly",
+    fallbackLng: "en", // Default language
+    debug: true, // Set to true for development debugging
     interpolation: {
-      escapeValue: false, // React escapes text nodes.
+      escapeValue: false, // React already escapes values
     },
     detection: {
+      // Order of language detection (only used if lng not explicitly set)
       order: ["querystring", "localStorage", "navigator", "htmlTag"],
+      // Cache user language preference
       caches: ["localStorage"],
     },
+    supportedLngs: [
+      "en",
+      "es",
+      "fr",
+      "de",
+      "ja",
+      "nl",
+      "it",
+      "pt",
+      "ru",
+      "zh",
+      "ko",
+      "pl",
+      "tr",
+      "sv",
+      "no",
+      "ro",
+      "tl",
+      "vi",
+      "id",
+      "el",
+      "hu",
+      "cs",
+      "uk",
+      "ca",
+      "bg",
+      "hr",
+      "da",
+      "fi",
+      "sk",
+      "lt",
+      "sl",
+      "sr",
+      "eu",
+      "la",
+      "ms",
+      "th",
+      "my",
+    ],
+    // Prevent loading fallback language immediately - wait for branding API
+    load: "languageOnly",
+    // Use backend for all languages
+    partialBundledLanguages: false,
   });
+
+// After i18n is initialized, fetch and apply branding language
+const applyBrandingLanguage = async () => {
+  try {
+    const apiUrl = window.__RUNTIME_API_URL__ || "http://localhost:3001";
+    const response = await fetch(`${apiUrl}/api/branding`);
+    if (response.ok) {
+      const data = await response.json();
+      console.log(
+        `[i18n] Branding language: ${data.language}, current: ${i18n.language}`
+      );
+      if (data.language && i18n.language !== data.language) {
+        console.log(
+          `[i18n] Changing language from ${i18n.language} to ${data.language}`
+        );
+        await i18n.changeLanguage(data.language);
+        console.log(
+          `[i18n] Language changed successfully, now: ${i18n.language}`
+        );
+      }
+    }
+  } catch (error) {
+    console.warn("Could not fetch branding language:", error);
+  }
+};
+
+// Apply branding language after initialization
+applyBrandingLanguage();
 
 export default i18n;

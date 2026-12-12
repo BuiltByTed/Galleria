@@ -4,6 +4,35 @@
   gap: 2rem;
 }
 
+.create-album-section {
+  display: grid;
+  grid-template-columns: 1fr 320px;
+  gap: 1.5rem;
+  align-items: stretch;
+  margin-bottom: 2.5rem;
+}
+
+@media (max-width: 968px) {
+  .create-album-section {
+    grid-template-columns: 1fr;
+    gap: 1.5rem;
+  }
+}
+
+.create-album {
+  background: linear-gradient(135deg, rgba(255, 255, 255, 0.05) 0%, rgba(255, 255, 255, 0.02) 100%);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 12px;
+  padding: 1.5rem;
+  transition: all 0.3s ease;
+}
+
+.create-album:hover {
+  border-color: rgba(255, 255, 255, 0.15);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.2);
+}
+
+.create-album h3,
 .albums-list h3 {
   color: #fff;
   font-size: 1.1rem;
@@ -15,24 +44,19 @@
   letter-spacing: -0.01em;
 }
 
+.create-album h3::before {
+  content: '✨';
+  font-size: 1.2rem;
+}
+
 .albums-list h3 {
   padding-bottom: 0.625rem;
   border-bottom: 1px solid rgba(255, 255, 255, 0.08);
 }
 
-.uncategorized-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: baseline;
-  flex-wrap: wrap;
-  gap: 0.5rem;
-}
-
-.uncategorized-header h3 {
-  margin: 0;
-  padding: 0;
-  border: 0;
-  overflow-wrap: anywhere;
+.albums-list h3::before {
+  content: '📚';
+  font-size: 1.2rem;
 }
 
 .album-input-group {
@@ -347,9 +371,9 @@
 .album-card-header {
   display: flex;
   justify-content: space-between;
-  align-items: center;
-  gap: 0.25rem;
-  margin-bottom: 0.25rem;
+  align-items: start;
+  gap: 0.5rem;
+  margin-bottom: 0.5rem;
 }
 
 .album-card h4 {
@@ -376,82 +400,46 @@
   white-space: nowrap;
 }
 
-.album-open,
-.album-drag-handle,
-.folder-drag-handle-icon {
+.album-rename-btn {
+  position: absolute;
+  top: 0.5rem;
+  right: 0.5rem;
   display: inline-flex;
   align-items: center;
-  font: inherit;
-  color: inherit;
-  padding: 0;
-  background: transparent;
-  border: none;
-}
-
-.album-open {
-  width: 100%;
-  text-align: left;
-  cursor: pointer;
-  gap: 0.5rem;
-}
-
-.album-open svg,
-.folder-card-title svg {
-  flex-shrink: 0;
-  color: var(--primary-color);
-}
-
-.album-private {
-  display: inline-flex;
-}
-
-.album-private svg {
-  color: #fbbf24;
-}
-
-.album-open::after {
-  position: absolute;
-  inset: 0;
-  content: '';
-  z-index: 1;
-  border-radius: 8px;
-}
-
-.album-drag-handle,
-.folder-drag-handle-icon {
-  flex-shrink: 0;
-  width: 32px;
-  height: 32px;
   justify-content: center;
+  background: rgba(0, 0, 0, 0.6);
+  border: 1px solid rgba(255, 255, 255, 0.3);
   border-radius: 6px;
-  color: #a8afb6;
-  cursor: grab;
-  position: relative;
-  z-index: 2;
-  touch-action: none;
+  padding: 0.5rem;
+  cursor: pointer;
+  transition: all 0.2s ease;
+  backdrop-filter: blur(4px);
+  z-index: 10;
 }
 
-.album-drag-handle:hover,
-.folder-drag-handle-icon:hover {
-  background-color: #ffffff18;
-  color: #fff;
+/* On desktop, hide by default and show on hover */
+@media (min-width: 769px) {
+  .album-rename-btn {
+    display: none;
+  }
+  
+  .album-card:hover .album-rename-btn {
+    display: inline-flex;
+  }
 }
 
-.album-card:focus-visible,
-.album-card button:focus-visible,
-.folder-card button:focus-visible,
-.photos-modal button:focus-visible,
-.toggle-switch input:focus-visible + .toggle-slider,
-.album-open:focus-visible::after,
-.admin-photo-item:focus-visible,
-.list-item:focus-visible {
-  outline: 2px solid var(--primary-color);
-  outline-offset: -2px;
+.album-rename-btn:hover {
+  background: rgba(0, 0, 0, 0.8);
+  border-color: rgba(255, 255, 255, 0.5);
+  transform: scale(1.1);
 }
 
-.album-open:focus-visible {
-  outline: none;
+.album-rename-btn svg {
+  display: block;
+  stroke: #fff;
 }
+
+/* Icons now handled by JSX to allow conditional rendering based on folder_id */
 
 .btn-delete-small {
   background: rgba(220, 53, 69, 0.1);
@@ -482,15 +470,23 @@
 }
 
 .album-badge {
-  color: #b4bdc6;
-  font-size: 0.875rem;
-  line-height: 1.6;
-  overflow-wrap: anywhere;
-  min-height: 1.75rem;
+  padding: 0.25rem 0.5rem;
+  background: linear-gradient(135deg, var(--primary-color), color-mix(in srgb, var(--primary-color) 80%, white));
+  color: #000;
+  border-radius: 5px;
+  font-size: 0.7rem;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  box-shadow: 0 2px 6px color-mix(in srgb, var(--primary-color) 30%, transparent);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
-.album-card:has(.album-move-folder-btn) .album-badge {
-  padding-right: 2rem;
+.album-badge::before {
+  content: '📷';
+  font-size: 0.8rem;
 }
 
 .album-photos {
@@ -693,6 +689,38 @@
 .album-controls-row .btn-generate-link:hover {
   background: rgba(249, 115, 22, 0.25);
   border-color: rgba(249, 115, 22, 0.5);
+}
+
+.view-toggle {
+  display: flex;
+  gap: 0.25rem;
+  background: rgba(255, 255, 255, 0.05);
+  border-radius: 6px;
+  padding: 0.25rem;
+  margin-left: auto;
+}
+
+.view-toggle-btn {
+  padding: 0.4rem 0.6rem;
+  background: transparent;
+  border: none;
+  color: #888;
+  cursor: pointer;
+  border-radius: 4px;
+  transition: all 0.2s ease;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.view-toggle-btn:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: #fff;
+}
+
+.view-toggle-btn.active {
+  background: rgba(255, 255, 255, 0.12);
+  color: #fff;
 }
 
 .photos-panel-close-btn {
@@ -909,9 +937,8 @@
 
 @media (max-width: 768px) {
   .photos-grid {
-    grid-template-columns: repeat(auto-fill, minmax(min(100%, 7.5rem), 1fr));
-    padding: 0.75rem;
-    gap: 0.625rem;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 0.75rem;
   }
 }
 
@@ -1075,7 +1102,7 @@
 .admin-photo-item {
   position: relative;
   width: 100%;
-  aspect-ratio: 1;
+  padding-bottom: 100%; /* Creates square aspect ratio */
   border-radius: 12px;
   overflow: hidden;
   background: rgba(255, 255, 255, 0.03);
@@ -1120,27 +1147,39 @@
   }
 }
 
-.photo-drag-target {
-  display: block;
-  cursor: grab;
-  position: absolute;
-  inset: 0;
-  z-index: 3;
-  background: transparent;
-  border: none;
-  touch-action: pan-y;
-}
-
-.photo-drag-target:active {
-  cursor: grabbing;
-}
-
-.photos-modal-content.is-dragging .photo-drag-target {
-  touch-action: none;
+/* On touch devices, only show overlay when explicitly activated by JS */
+@media (hover: none) and (pointer: coarse) {
+  .photo-overlay {
+    opacity: 0 !important;
+    pointer-events: none !important;
+    transition: opacity 0.2s ease;
+  }
+  
+  .photo-overlay button {
+    pointer-events: none !important;
+  }
+  
+  /* Show overlay when active class is added via JS */
+  .admin-photo-item.show-overlay .photo-overlay {
+    opacity: 1 !important;
+    pointer-events: none !important;
+  }
+  
+  .admin-photo-item.show-overlay .photo-overlay .photo-actions {
+    pointer-events: auto !important;
+  }
+  
+  .admin-photo-item.show-overlay .photo-overlay button {
+    pointer-events: auto !important;
+  }
+  
+  /* Prevent image from capturing touches when overlay is visible */
+  .admin-photo-item.show-overlay .admin-photo-thumbnail {
+    pointer-events: none;
+  }
 }
 
 .admin-photo-thumbnail {
-  pointer-events: none;
   position: absolute;
   top: 0;
   left: 0;
@@ -1161,7 +1200,7 @@
 }
 
 /* Video indicator overlay */
-.album-video-indicator {
+.video-icon-overlay {
   position: absolute;
   bottom: 8px;
   right: 8px;
@@ -1191,26 +1230,16 @@
   pointer-events: none;
 }
 
-/* Keep drags on the image separate from the focused action buttons. */
-.admin-photo-item .photo-overlay button {
+.photo-overlay button {
   pointer-events: none;
 }
 
-.admin-photo-item.show-overlay .photo-overlay,
-.admin-photo-item .photo-overlay:focus-within,
-.admin-photo-item:has(.photo-drag-target:focus-visible) .photo-overlay {
-  opacity: 1;
-}
-
-.admin-photo-item.show-overlay .photo-overlay button,
-.admin-photo-item .photo-overlay:focus-within button {
+.admin-photo-item:hover .photo-overlay {
   pointer-events: auto;
 }
 
-@media (hover: hover) and (pointer: fine) {
-  .admin-photo-item:hover .photo-overlay button {
-    pointer-events: auto;
-  }
+.admin-photo-item:hover .photo-overlay button {
+  pointer-events: auto;
 }
 
 .btn-delete-photo {
@@ -1621,11 +1650,10 @@
 /* Photo Actions */
 .photo-actions {
   display: flex;
-  flex-wrap: wrap;
-  gap: 0.375rem;
+  gap: 0.5rem;
   justify-content: center;
   align-items: center;
-  pointer-events: none;
+  pointer-events: auto;
   position: relative;
   z-index: 11;
 }
@@ -1731,77 +1759,108 @@
   color: #000;
 }
 
-/* Native album dialogs use the shared ModalDialog shell. */
-.generic-modal.edit-modal,
-.generic-modal.move-folder-modal {
+/* Edit Title Modal */
+.edit-title-modal {
+  position: fixed;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 100%;
+  background: rgba(0, 0, 0, 0.8);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
   display: flex;
-  flex-direction: column;
-}
-
-.generic-modal.edit-modal .generic-modal-header,
-.generic-modal.move-folder-modal .generic-modal-header {
-  padding-block: 0.875rem;
-}
-
-.folder-delete-option {
-  display: flex;
-  align-items: baseline;
-  gap: 0.75rem;
+  align-items: center;
+  justify-content: center;
+  z-index: 10000;
   padding: 1rem;
-  border: 1px solid #ffffff24;
-  border-radius: 8px;
-  cursor: pointer;
-  color: #c9cdd2;
-  font-size: 0.9375rem;
-  line-height: 1.5;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  animation: fadeIn 0.2s ease-out;
 }
 
-.folder-delete-option strong {
-  display: block;
-  color: #fff;
-  font-size: 1rem;
+/* Fallback for iOS Safari - disable backdrop-filter if it causes issues */
+@supports not (backdrop-filter: blur(8px)) {
+  .edit-title-modal {
+    background: rgba(0, 0, 0, 0.9);
+  }
 }
 
-.folder-delete-option:has(:checked) {
-  border-color: var(--primary-color);
-  background: color-mix(in srgb, var(--primary-color) 8%, transparent);
+@keyframes fadeIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
 }
 
-.folder-delete-option.destructive:has(:checked) {
-  border-color: #ff8888;
-  background: #dc35451a;
+.edit-modal {
+  background: linear-gradient(135deg, #1f1f1f 0%, #181818 100%);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 12px;
+  max-width: 500px;
+  width: 100%;
+  max-height: 90vh;
+  overflow: hidden;
+  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.6);
+  animation: slideUp 0.3s ease-out;
+  position: relative;
+  z-index: 10001;
 }
 
-.folder-delete-option input {
-  accent-color: var(--primary-color);
+@keyframes slideUp {
+  from {
+    transform: translateY(20px);
+    opacity: 0;
+  }
+  to {
+    transform: translateY(0);
+    opacity: 1;
+  }
 }
 
-.folder-delete-option.destructive input {
-  accent-color: #ff8888;
+.edit-modal-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 1.5rem;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.1);
 }
 
-.folder-delete-option.destructive strong {
-  color: #ff9898;
-}
-
-.edit-modal-body.folder-delete-body {
-  display: grid;
-  gap: 1rem;
-}
-
-.folder-delete-body p {
+.edit-modal-header h3 {
   margin: 0;
+  color: #fff;
+  font-size: 1.25rem;
+  font-weight: 600;
 }
 
-.folder-delete-body p:last-child {
-  font-size: 0.875rem;
-  color: #b8bec5;
+.modal-close-btn {
+  background: transparent;
+  border: none;
+  color: #888;
+  font-size: 2rem;
+  line-height: 1;
+  cursor: pointer;
+  transition: all 0.2s ease;
+  width: 32px;
+  height: 32px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 4px;
+  padding: 0;
+}
+
+.modal-close-btn:hover {
+  background: rgba(255, 255, 255, 0.1);
+  color: #fff;
 }
 
 .edit-modal-body {
-  padding: 1.25rem 1.5rem;
+  padding: 0 1.5rem 1.5rem 1.5rem;
   overflow-y: auto;
-  overscroll-behavior: contain;
+  max-height: calc(90vh - 180px);
 }
 
 .edit-modal-photo {
@@ -1915,7 +1974,6 @@
 
 .edit-modal-footer {
   display: flex;
-  flex-wrap: wrap;
   justify-content: flex-end;
   gap: 1rem;
   padding: 1.5rem;
@@ -1923,6 +1981,12 @@
 }
 
 @media (max-width: 600px) {
+  .edit-modal {
+    max-width: 100%;
+    margin: 1rem;
+  }
+  
+  .edit-modal-header,
   .edit-modal-body,
   .edit-modal-footer {
     padding: 1rem;
@@ -2024,78 +2088,9 @@
 }
 
 .photo-state-overlay.error {
-  background: #391c20;
-  border: 1px solid #a84553;
+  background: rgba(139, 0, 0, 0.3);
+  border: 1px solid #dc3545;
   border-radius: 12px;
-  justify-content: flex-start;
-  padding: 0.625rem;
-  overflow: auto;
-}
-
-.photo-state-overlay.error .error-filename {
-  flex-shrink: 0;
-  width: 100%;
-}
-
-.photo-state-overlay.error .error-reason {
-  min-height: 1.25rem;
-  color: #fecaca;
-  overflow-y: auto;
-  overflow-wrap: anywhere;
-}
-
-.upload-list-error {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 0.25rem;
-}
-
-.upload-list-error .error-reason {
-  overflow-wrap: anywhere;
-}
-
-.photos-modal .retry-upload-btn {
-  margin: 0;
-  align-self: center;
-  padding: 0.45rem 0.75rem;
-  background: #a6293a;
-  overflow-wrap: anywhere;
-  max-width: 100%;
-}
-
-.upload-list-error .retry-upload-btn {
-  justify-self: start;
-}
-
-.photos-grid .photo-overlay {
-  padding: 0.4rem;
-}
-
-.photos-modal .photo-actions button {
-  width: 32px;
-  height: 32px;
-  border-radius: 6px;
-  flex-shrink: 0;
-}
-
-@media (max-width: 520px) {
-  .photos-modal .list-item {
-    display: grid;
-    grid-template-columns: auto minmax(0, 1fr);
-    gap: 0.5rem 1rem;
-    padding: 0.875rem 1rem;
-  }
-
-  .photos-modal .list-item-actions {
-    grid-column: 1 / -1;
-    flex-wrap: wrap;
-    justify-content: flex-end;
-  }
-
-  .photos-modal .list-item-actions button {
-    width: 40px;
-    height: 40px;
-  }
 }
 
 .retry-upload-btn {
@@ -2336,6 +2331,25 @@
   }
 }
 
+/* Cancel order button */
+.btn-cancel-order {
+  background: rgba(239, 68, 68, 0.15) !important;
+  border: 1.5px solid rgba(239, 68, 68, 0.3) !important;
+  color: #ef4444 !important;
+}
+
+.btn-cancel-order:hover:not(:disabled) {
+  background: rgba(239, 68, 68, 0.25) !important;
+  border-color: rgba(239, 68, 68, 0.5) !important;
+  transform: scale(1.05);
+  box-shadow: 0 4px 12px rgba(239, 68, 68, 0.3);
+}
+
+.btn-cancel-order:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
 /* Shuffle order button */
 @property --shuffle-angle {
   syntax: '<angle>';
@@ -2348,7 +2362,7 @@
   background: rgba(139, 92, 246, 0.15) !important;
   border: 1.5px solid rgba(139, 92, 246, 0.3) !important;
   border-radius: 8px !important;
-  color: #cbadff !important;
+  color: #8b5cf6 !important;
   transition: transform 0.2s ease, box-shadow 0.2s ease, color 0.2s ease;
   position: relative;
   z-index: 1;
@@ -2416,6 +2430,28 @@
   cursor: not-allowed;
 }
 
+/* Save order button */
+.btn-save-order {
+  animation: pulse-glow 2s ease-in-out infinite;
+  background: linear-gradient(135deg, var(--primary-color), color-mix(in srgb, var(--primary-color) 80%, white)) !important;
+  color: #000 !important;
+  font-weight: 600;
+}
+
+@keyframes pulse-glow {
+  0%, 100% {
+    box-shadow: 0 0 8px rgba(74, 222, 128, 0.3);
+  }
+  50% {
+    box-shadow: 0 0 16px rgba(74, 222, 128, 0.5);
+  }
+}
+
+.btn-save-order:hover {
+  transform: scale(1.05);
+  box-shadow: 0 4px 16px rgba(74, 222, 128, 0.4) !important;
+}
+
 /* Unsaved changes indicator matching ConfigManager */
 .unsaved-indicator {
   color: #fbbf24;
@@ -2481,7 +2517,6 @@
 
 .folder-card-header {
   display: flex;
-  flex-wrap: wrap;
   justify-content: space-between;
   align-items: center;
   margin-bottom: 0.5rem;
@@ -2490,7 +2525,7 @@
 }
 
 .folder-drag-handle {
-  flex: 1 1 12rem;
+  flex: 1;
   min-width: 0;
   display: flex;
   align-items: center;
@@ -2505,8 +2540,7 @@
   display: flex;
   align-items: center;
   gap: 0.5rem;
-  min-width: 0;
-  overflow-wrap: anywhere;
+  flex-shrink: 0;
 }
 
 .folder-controls {
@@ -2514,7 +2548,6 @@
   align-items: center;
   gap: 0.75rem;
   flex-shrink: 0;
-  flex-wrap: wrap;
 }
 
 .folder-delete-btn {
@@ -2537,7 +2570,7 @@
 .folder-delete-btn-text {
   background: rgba(220, 53, 69, 0.1);
   border: 1px solid rgba(220, 53, 69, 0.3);
-  color: #ff8c8c;
+  color: #ef4444;
   padding: 0.4rem 0.8rem;
   border-radius: 6px;
   cursor: pointer;
@@ -2556,9 +2589,8 @@
 }
 
 .folder-count {
-  font-size: 0.875rem;
-  flex-shrink: 0;
-  color: #b4bdc6;
+  font-size: 0.75rem;
+  color: #888;
   font-weight: 400;
   margin: 0;
 }
@@ -2583,7 +2615,6 @@
   }
 
   .folder-drag-handle {
-    flex-basis: auto;
     flex-direction: column;
     align-items: flex-start;
     gap: 0.25rem;
@@ -2625,10 +2656,7 @@
   padding: 0rem 1rem;
   display: flex;
   flex-direction: column;
-  height: auto;
-  min-height: 6.25rem;
-  font: inherit;
-  padding-block: 0.875rem;
+  height: 60px;
   box-sizing: border-box;
 }
 
@@ -2681,12 +2709,8 @@ body.dragging .ghost-folder-tile {
   align-items: center;
   justify-content: center;
   flex: 1;
-  gap: 0.5rem;
-  color: var(--primary-color);
-  font-size: 0.9375rem;
-  font-weight: 600;
-  width: 100%;
-  overflow-wrap: anywhere;
+  gap: 0.1rem;
+  color: rgba(74, 222, 128, 0.9);
 }
 
 .ghost-tile-content svg {
@@ -2723,7 +2747,6 @@ body.dragging .ghost-folder-tile {
 
 /* Album tile drop overlay */
 .album-drop-overlay {
-  pointer-events: none;
   position: absolute;
   top: 0;
   left: 0;
@@ -2751,20 +2774,21 @@ body.dragging .ghost-folder-tile {
 /* Mobile Arrow Buttons for Reordering */
 .album-mobile-arrows,
 .folder-mobile-arrows {
-  position: relative;
+  position: absolute;
+  top: 8px;
+  right: 8px;
   display: flex;
-  justify-content: flex-end;
-  flex-wrap: wrap;
-  gap: 6px;
-  z-index: 2;
+  flex-direction: row;
+  gap: 4px;
+  z-index: 15;
 }
 
 .arrow-btn {
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 40px;
-  height: 40px;
+  width: 32px;
+  height: 32px;
   background: rgba(0, 0, 0, 0.7);
   border: 1px solid rgba(255, 255, 255, 0.3);
   border-radius: 6px;
@@ -2815,35 +2839,10 @@ body.dragging .ghost-folder-tile {
   transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
 }
 
-@media (max-width: 768px) {
-  .folder-card, .uncategorized-section {
-    padding: 0.875rem;
-  }
-
-  .album-grid, .folder-albums-grid {
-    grid-template-columns: repeat(auto-fill, minmax(min(100%, 15rem), 1fr));
-    gap: 0.75rem;
-  }
-
-  .folder-albums-grid {
-    padding: 0;
-    background: transparent;
-    border-color: transparent;
-  }
-
-  .album-mobile-arrows:not(:empty) {
-    margin-top: 0.5rem;
-    padding-top: 0.5rem;
-    border-top: 1px solid #ffffff17;
-  }
-
-  .album-mobile-arrows:empty, .folder-mobile-arrows:empty {
-    display: none;
-  }
-
-  .folder-controls {
-    flex-wrap: wrap;
-  }
+/* Folder mobile arrows positioning */
+.folder-mobile-arrows {
+  top: 12px;
+  right: 12px;
 }
 
 /* Folders container for animation support */
@@ -2861,7 +2860,7 @@ body.dragging .ghost-folder-tile {
 /* Desktop Move to Folder Button */
 .album-move-folder-btn {
   position: absolute;
-  bottom: 0.65rem;
+  top: 0.5rem;
   right: 0.5rem;
   display: inline-flex;
   align-items: center;
@@ -2877,6 +2876,17 @@ body.dragging .ghost-folder-tile {
   color: var(--primary-color);
 }
 
+/* On desktop, hide by default and show on hover */
+@media (min-width: 769px) {
+  .album-move-folder-btn {
+    display: none;
+  }
+  
+  .album-card:hover .album-move-folder-btn {
+    display: inline-flex;
+  }
+}
+
 .album-move-folder-btn:hover {
   background: rgba(0, 0, 0, 0.8);
   border-color: var(--primary-color);
@@ -2889,6 +2899,69 @@ body.dragging .ghost-folder-tile {
 }
 
 /* Move to Folder Modal */
+.modal-backdrop {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  background: rgba(0, 0, 0, 0.7);
+  backdrop-filter: blur(4px);
+  z-index: 10000;
+  animation: fadeIn 0.2s ease-out;
+}
+
+.move-folder-modal {
+  position: fixed;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%) scale(0.95);
+  width: 90%;
+  max-width: 500px;
+  background: linear-gradient(135deg, #1f1f1f 0%, #181818 100%);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 12px;
+  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.6);
+  z-index: 10001;
+  opacity: 0;
+  animation: modalAppear 0.2s ease-out forwards;
+}
+
+@keyframes fadeIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes modalAppear {
+  from {
+    opacity: 0;
+    transform: translate(-50%, -50%) scale(0.95);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, -50%) scale(1);
+  }
+}
+
+.move-folder-modal-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 1.5rem;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.move-folder-modal-header h3 {
+  margin: 0;
+  color: #fff;
+  font-size: 1.25rem;
+  font-weight: 600;
+}
+
 .move-folder-modal-body {
   padding: 1.5rem;
   max-height: 60vh;
@@ -2939,15 +3012,12 @@ body.dragging .ghost-folder-tile {
 }
 
 .folder-option-icon {
-  display: inline-flex;
-  color: var(--primary-color);
+  font-size: 1.5rem;
   flex-shrink: 0;
 }
 
 .folder-option-name {
   flex: 1;
-  min-width: 0;
-  overflow-wrap: anywhere;
   color: #fff;
   font-size: 1rem;
   font-weight: 500;
@@ -2980,15 +3050,38 @@ body.dragging .ghost-folder-tile {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  margin-top: 1.5rem;
+  margin-top: 3rem;
   margin-bottom: 1rem;
   gap: 1rem;
 }
 
 .album-toolbar-top {
+  flex: 0 0 auto;
+}
+
+.album-toolbar-unsaved {
   display: flex;
-  flex-wrap: wrap;
+  align-items: center;
+  gap: 1rem;
+  flex: 0 0 auto;
+}
+
+.album-toolbar-unsaved .unsaved-text {
+  color: #fbbf24;
+  font-size: 0.9rem;
+  font-weight: 500;
+}
+
+.album-toolbar-unsaved .unsaved-actions {
+  display: flex;
   gap: 0.75rem;
+}
+
+/* Mobile: Hide icons only for albums in folders */
+@media (max-width: 768px) {
+  .album-card-icon-in-folder {
+    display: none;
+  }
 }
 
 /* Mobile: Stack toolbar vertically */
@@ -3005,10 +3098,34 @@ body.dragging .ghost-folder-tile {
   }
 
   .album-toolbar-top button {
-    flex: 1 1 auto;
+    width: 100%;
     justify-content: center;
   }
 
+  .album-toolbar-unsaved {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0.75rem;
+    padding: 1rem;
+    background: rgba(251, 191, 36, 0.08);
+    border: 1px solid rgba(251, 191, 36, 0.2);
+    border-radius: 8px;
+  }
+
+  .album-toolbar-unsaved .unsaved-text {
+    text-align: center;
+  }
+
+  .album-toolbar-unsaved .unsaved-actions {
+    display: flex;
+    gap: 0.5rem;
+    width: 100%;
+  }
+
+  .album-toolbar-unsaved .unsaved-actions button {
+    flex: 1;
+    min-width: 0;
+  }
 }
 
 /* Album Upload Progress */
@@ -3039,69 +3156,4 @@ body.dragging .ghost-folder-tile {
   background: linear-gradient(90deg, #10b981 0%, #34d399 100%);
   border-radius: 2px;
   transition: width 0.3s ease;
-}
-
-.video-thumbnail-picker video {
-  width: 100%;
-  max-height: 40vh;
-  border-radius: 6px;
-  background-color: #000;
-}
-
-.video-thumbnail-picker input[type="range"] {
-  width: 100%;
-  accent-color: var(--primary-color);
-}
-
-.video-thumbnail-picker [role="alert"] {
-  color: #ff9e9e;
-}
-
-.video-thumbnail-picker [role="status"] {
-  color: var(--primary-color);
-}
-
-.thumbnail-time {
-  display: flex;
-  justify-content: space-between;
-  color: #bdc5ce;
-  font-size: 0.875rem;
-}
-
-.thumbnail-buttons {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.75rem;
-  margin-top: 1rem;
-}
-
-.thumbnail-buttons button {
-  flex: 1 1 auto;
-  white-space: normal;
-  overflow-wrap: anywhere;
-  line-height: 1.4;
-}
-
-.folder-option-name small {
-  display: block;
-  margin-top: 0.3rem;
-  color: #b6bfc8;
-  font-size: 0.875rem;
-  font-weight: 400;
-}
-
-.edit-modal-footer [role="alert"] {
-  color: #ffcd93;
-  flex-basis: 100%;
-  line-height: 1.5;
-  margin: 0;
-}
-
-.edit-modal-footer button {
-  white-space: normal;
-  overflow-wrap: anywhere;
-}
-
-.edit-modal-body [role="alert"] {
-  color: #ff9e9e;
 }

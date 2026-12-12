@@ -54,7 +54,7 @@ const PagesTable: React.FC<PagesTableProps> = ({
               </tr>
             </thead>
             <tbody>
-              {(isExpanded ? pages : pages.slice(0, 5)).map((page, index) => {
+              {pages.map((page, index) => {
                 const percentage = totalPageViews > 0 
                   ? ((page.views / totalPageViews) * 100).toFixed(1)
                   : '0';
@@ -66,9 +66,7 @@ const PagesTable: React.FC<PagesTableProps> = ({
                       onClick={() => onToggleRow(index)}
                       style={{ cursor: 'pointer' }}
                     >
-                      <td className="page-path">
-                        <button type="button" className="metric-row-toggle" aria-expanded={expanded}>{page.page_path || t('common.unknown')}</button>
-                      </td>
+                      <td className="page-path">{page.page_path}</td>
                       <td className="text-right">{formatNumber(page.views)}</td>
                       <td className="text-right">{percentage}%</td>
                     </tr>
@@ -96,14 +94,12 @@ const PagesTable: React.FC<PagesTableProps> = ({
           </table>
         </div>
       </div>
-      {pages.length > 5 && <button
-        type="button"
-        aria-expanded={isExpanded}
-        className="view-more-btn"
+      <button 
+        className="view-more-btn" 
         onClick={onToggleTable}
       >
         {isExpanded ? t('metrics.viewLess') : t('metrics.viewMore')}
-      </button>}
+      </button>
     </>
   );
 };

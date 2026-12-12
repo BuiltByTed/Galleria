@@ -1,82 +1,139 @@
-import { useState } from 'react';
+/**
+ * Email (SMTP) Settings Page
+ */
+
+import { useState, useEffect, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
-import { ConfigLoading, SettingsForm } from '../components/SettingsForm';
-import { SMTPProvidersModal } from '../components/SMTPProvidersModal';
-import { TestEmailModal } from '../components/TestEmailModal';
+import { API_URL } from '../../../../config';
+import Breadcrumbs from '../components/Breadcrumbs';
 import SMTPSettings from '../components/SMTPSettings';
-import { maskSecret, useConfig, useConfigSave } from '../utils/configHelpers';
-import type { EmailConfig, SectionProps } from '../types';
+import { ConfigData } from '../types';
+import { error } from '../../../../utils/logger';
 
-const emptyEmail: EmailConfig = {
-  enabled: false,
-  smtp: { host: '', port: 587, secure: false, auth: { user: '', pass: '' } },
-  from: { name: '', address: '' },
-};
-
-function withDefaults(value?: EmailConfig): EmailConfig {
-  return {
-    ...emptyEmail,
-    ...value,
-    smtp: {
-      ...emptyEmail.smtp,
-      ...value?.smtp,
-      auth: { ...emptyEmail.smtp.auth, ...value?.smtp?.auth },
-    },
-    from: { ...emptyEmail.from, ...value?.from },
-  };
+interface EmailPageProps {
+  setMessage: (message: { type: 'success' | 'error'; text: string }) => void;
 }
 
-export default function EmailPage({ setMessage }: SectionProps) {
+const EmailPage: React.FC<EmailPageProps> = ({ setMessage }) => {
   const { t } = useTranslation();
-  const { config, setConfig, originalConfig, setOriginalConfig, loadFailed, retry } = useConfig();
-  const { save, saving } = useConfigSave(setMessage);
-  const [modal, setModal] = useState<'providers' | 'test' | null>(null);
-  if (!config || !originalConfig) return <ConfigLoading loadFailed={loadFailed} retry={retry} />;
+  const [config, setConfig] = useState<ConfigData | null>(null);
+  const [originalConfig, setOriginalConfig] = useState<ConfigData | null>(null);
+  const [savingSection, setSavingSection] = useState<string | null>(null);
+  const [actionButtons, setActionButtons] = useState<React.ReactNode>(null);
+  const sectionRef = useRef<HTMLDivElement>(null);
 
-  // Installations created without SMTP have no email block at all.
-  const email = withDefaults(config.email);
-  const dirty = JSON.stringify(email) !== JSON.stringify(withDefaults(originalConfig.email));
-  const handleSave = async () => {
-    if (email.smtp.host !== originalConfig.email?.smtp?.host && email.smtp.auth.pass === '********') {
-      setMessage({ type: 'error', text: t('settings.changeDestination', 'Re-enter or clear saved credentials before changing the destination.') });
-      return;
-    }
-    if (await save({ email }, t('settings.email.title'))) {
-      const { smtp } = email;
-      const saved = {
-        ...config,
-        email: {
-          ...email,
-          smtp: { ...smtp, auth: { ...smtp.auth, pass: maskSecret(smtp.auth.pass) } },
-        },
-      };
-      setConfig(saved);
-      setOriginalConfig(saved);
-      window.dispatchEvent(new Event('smtp-config-updated'));
+  useEffect(() => {
+    loadConfig();
+  }, []);
+
+  const loadConfig = async () => {
+    try {
+      const res = await fetch(`${API_URL}/api/config`, {
+        credentials: 'include',
+      });
+
+      if (res.ok) {
+        const data = await res.json();
+        setConfig(data);
+        setOriginalConfig(structuredClone(data));
+      } else {
+        setMessage({ type: 'error', text: 'Failed to load configuration' });
+      }
+    } catch (err) {
+      error('Failed to load config:', err);
+      setMessage({ type: 'error', text: 'Failed to load configuration' });
     }
   };
+
+  const updateConfig = (path: string[], value: any) => {
+    if (!config) return;
+    const newConfig = structuredClone(config);
+    let current: any = newConfig;
+    for (let i = 0; i < path.length - 1; i++) {
+      if (!current[path[i]]) {
+        current[path[i]] = {};
+      }
+      current = current[path[i]];
+    }
+    current[path[path.length - 1]] = value;
+    setConfig(newConfig);
+  };
+
+  const hasUnsavedChanges = (): boolean => {
+    if (!config || !originalConfig) return false;
+    return JSON.stringify((config as any).email) !== JSON.stringify((originalConfig as any).email);
+  };
+
+  const handleSave = async () => {
+    if (!config) return;
+    setSavingSection('Email');
+
+    try {
+      const res = await fetch(`${API_URL}/api/config`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify(config),
+      });
+
+      if (res.ok) {
+        setMessage({ type: 'success', text: 'Email settings saved successfully' });
+        setOriginalConfig(structuredClone(config));
+      } else {
+        const errorData = await res.json().catch(() => ({ error: 'Unknown error' }));
+        setMessage({ type: 'error', text: errorData.error || 'Failed to save settings' });
+      }
+    } catch (err) {
+      const errorMessage = err instanceof Error ? err.message : 'Error saving settings';
+      setMessage({ type: 'error', text: errorMessage });
+      error('Failed to save config:', err);
+    } finally {
+      setSavingSection(null);
+    }
+  };
+
+  if (!config) {
+    return (
+      <div className="settings-page">
+        <div className="loading-container">
+          <div className="loading-spinner"></div>
+          <p>Loading settings...</p>
+        </div>
+      </div>
+    );
+  }
 
   return (
-    <>
-      <SettingsForm section="email" dirty={dirty} saving={saving}
-        onCancel={() => setConfig(originalConfig)} onSave={handleSave}
-        actions={(
-          <>
-            <button type="button" className="btn-secondary" onClick={() => setModal('providers')}>
-              {t('smtpSettings.setupInstructions')}
-            </button>
-            {!dirty && email.enabled && email.smtp.host && (
-              <button type="button" className="btn-secondary" onClick={() => setModal('test')}>
-                {t('smtpSettings.testEmail')}
-              </button>
-            )}
-          </>
-        )}
-      >
-        <SMTPSettings email={email} onChange={next => setConfig({ ...config, email: next })} />
-      </SettingsForm>
-      {modal === 'providers' && <SMTPProvidersModal onClose={() => setModal(null)} />}
-      {modal === 'test' && <TestEmailModal onClose={() => setModal(null)} />}
-    </>
+    <div className="settings-page">
+      <div className="settings-page-header">
+        <h2 className="settings-page-title">{t('settings.email.title')}</h2>
+        <p className="settings-page-description">
+          {t('settings.email.pageDescription')}
+        </p>
+      </div>
+
+      <Breadcrumbs 
+        section={t('settings.email.title')}
+        actions={actionButtons}
+      />
+
+      <SMTPSettings
+        config={config}
+        originalConfig={originalConfig!}
+        setConfig={setConfig}
+        setOriginalConfig={setOriginalConfig}
+        updateConfig={updateConfig}
+        hasUnsavedChanges={hasUnsavedChanges()}
+        onSave={handleSave}
+        onCancel={() => setConfig(originalConfig)}
+        savingSection={savingSection}
+        setMessage={setMessage}
+        sectionRef={sectionRef}
+        setActionButtons={setActionButtons}
+      />
+    </div>
   );
-}
+};
+
+export default EmailPage;
+

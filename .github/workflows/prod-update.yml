@@ -155,7 +155,19 @@ jobs:
                --data-urlencode "text=$MESSAGE" \
                --silent --output /dev/null || true
 
+  verify_live:
+    if: github.ref == 'refs/heads/master' && github.event_name == 'workflow_dispatch' && inputs.build_docker
+    name: Check the running gallery from Borg
+    runs-on: [self-hosted, prod, photography-website]
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - run: bash scripts/verify-release.sh
+
   docker:
+    needs: verify_live
     if: github.ref == 'refs/heads/master' && github.event_name == 'workflow_dispatch' && inputs.build_docker
     concurrency:
       group: publish-galleria-prod
@@ -169,8 +181,6 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Require the exact production revision
-        run: bash scripts/verify-release.sh
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22.24.0
@@ -231,12 +241,10 @@ jobs:
           test "$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$IMAGE_ID")" = "$GITHUB_SHA"
           python3 security/verify-ca.py "$IMAGE_ID" --output "$RUNNER_TEMP/ca-new.json"
 
-      - name: Exercise the candidate and recheck the running gallery
+      - name: Exercise the candidate before publication
         env:
           GALLERIA_TEST_IMAGE: ${{ steps.build.outputs.imageid }}
-        run: |
-          node --test scripts/test-deployment.mjs scripts/test-packaging.mjs
-          bash scripts/verify-release.sh
+        run: node --test scripts/test-deployment.mjs scripts/test-packaging.mjs
 
       - name: Publish verified image
         env:

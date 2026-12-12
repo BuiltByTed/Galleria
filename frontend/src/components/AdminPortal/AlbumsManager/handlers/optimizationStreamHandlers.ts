@@ -1,115 +1,197 @@
-import { API_URL } from '../../../../config';
+/**
+ * Optimization Stream Handlers
+ * Connects to single SSE endpoint for all optimization updates
+ */
 
-export interface OptimizationUpdate {
-  jobId: string;
-  album: string;
-  filename: string;
-  state: string;
-  progress: number;
-  title?: string;
-  message?: string;
-  error?: string;
+import { UploadingImage } from '../types';
+import { API_URL } from '../../../../config';
+import { trackPhotoUploaded } from '../../../../utils/analytics';
+import { error as logError, warn, info } from '../../../../utils/logger';
+import { applyCompleteOptimizationUpdate } from './optimizationStreamState';
+
+
+interface OptimizationStreamHandlersProps {
+  setUploadingImages: React.Dispatch<React.SetStateAction<UploadingImage[]>>;
+  uploadingAlbumRef: React.MutableRefObject<string>;
 }
 
-export type WatchJob = (
-  jobId: string,
-  onUpdate: (update: OptimizationUpdate) => void,
-  onDisconnect: () => void
-) => void;
+export const createOptimizationStreamHandlers = (props: OptimizationStreamHandlersProps) => {
+  const { setUploadingImages, uploadingAlbumRef } = props;
 
-/** Share one stream across a batch, keyed by server job ID, never by display name. */
-export function createOptimizationStreamHandlers() {
-  let source: EventSource | null = null;
-  let timeout: ReturnType<typeof setTimeout> | undefined;
-  const listeners = new Map<string, { update: (job: OptimizationUpdate) => void; disconnect: () => void }>();
-  // An update on an open stream can win the race with a parallel upload response.
-  const early = new Map<string, OptimizationUpdate>();
+  let eventSource: EventSource | null = null;
 
-  function close() {
-    clearTimeout(timeout);
-    timeout = undefined;
-    source?.close();
-    source = null;
-    early.clear();
-    listeners.clear();
-  }
-
-  function fail() {
-    const pending = Array.from(listeners.values());
-    close();
-    pending.forEach(listener => listener.disconnect());
-  }
-
-  function receive(job: OptimizationUpdate) {
-    if (!job || typeof job.jobId !== 'string' || !source) return;
-    const listener = listeners.get(job.jobId);
-    if (!listener) {
-      if (early.size >= 256) early.delete(early.keys().next().value!);
-      early.set(job.jobId, job);
-      return;
+  /**
+   * Connect to optimization stream SSE endpoint
+   */
+  const connectOptimizationStream = () => {
+    // Don't reconnect if already connected or connecting
+    if (eventSource) {
+      if (eventSource.readyState === EventSource.OPEN) {
+        info('[Optimization Stream] Already connected, skipping reconnection');
+        return;
+      } else if (eventSource.readyState === EventSource.CONNECTING) {
+        info('[Optimization Stream] Connection in progress, skipping reconnection');
+        return;
+      } else {
+        // Connection is closed, clean it up
+        info('[Optimization Stream] Closing stale connection');
+        eventSource.close();
+        eventSource = null;
+      }
     }
-    listener.update(job);
-    if (job.state === 'complete' || job.state === 'error') {
-      listeners.delete(job.jobId);
-      if (!listeners.size) close();
-    }
-  }
 
-  const watchJob: WatchJob = (jobId, update, disconnect) => {
-    listeners.set(jobId, { update, disconnect });
-    const buffered = early.get(jobId);
-    if (buffered) {
-      early.delete(jobId);
-      receive(buffered);
-      return;
-    }
-    if (source) return;
-    try {
-      const stream = new EventSource(`${API_URL}/api/optimization-stream`, { withCredentials: true });
-      source = stream;
-      // Only jobs already accepted when connecting must exist in this snapshot.
-      let expected = new Set(listeners.keys());
-      timeout = setTimeout(fail, 60000);
-      stream.onopen = () => {
-        if (source !== stream) return;
-        clearTimeout(timeout);
-        timeout = undefined;
-      };
-      stream.onmessage = event => {
-        if (source !== stream) return;
-        try {
-          const data = JSON.parse(event.data);
-          if (data.type === 'initial-state' && Array.isArray(data.jobs)) {
-            for (const job of data.jobs) {
-              expected.delete(job.jobId);
-              receive(job);
-            }
-            // A restarted server can have lost the in-memory queue. Do not wait
-            // forever, or blindly re-upload originals it may have processed.
-            for (const jobId of expected) {
-              listeners.get(jobId)?.disconnect();
-              listeners.delete(jobId);
-            }
-            if (!listeners.size) close();
-          } else if (data.type === 'optimization-update') {
-            receive(data);
+    info('[Optimization Stream] Establishing new connection...');
+    
+    eventSource = new EventSource(`${API_URL}/api/optimization-stream`, {
+      withCredentials: true
+    });
+
+    eventSource.onopen = () => {
+      info('[Optimization Stream] ✅ Connected successfully');
+    };
+
+    eventSource.onmessage = (event) => {
+      try {
+        const data = JSON.parse(event.data);
+
+        if (data.type === 'initial-state') {
+          // Server sent current state of all jobs
+          info(`[Optimization Stream] Received ${data.jobs?.length || 0} active jobs`);
+          // TODO: Could sync with existing uploadingImages if needed
+        } else if (data.type === 'optimization-update') {
+          // Update for a specific photo/video
+          const { jobId, album, filename, progress, state, error, title, message } = data;
+
+          info(`[Optimization Stream] Update received: ${jobId} - ${state} (${progress}%) - Album: "${album}" vs Uploading: "${uploadingAlbumRef.current}"`);
+
+          // Only update if it's for the currently uploading album
+          if (album !== uploadingAlbumRef.current) {
+            info(`[Optimization Stream] Skipping update - album mismatch`);
+            return;
           }
-        } catch {
-          fail();
+
+          setUploadingImages((prev: UploadingImage[]) => {
+            const imageExists = prev.some(img => img.filename === filename);
+            if (!imageExists) {
+              warn(`[Optimization Stream] Image "${filename}" not found in uploadingImages array. Current images: [${prev.map(img => `"${img.filename}"`).join(', ')}]`);
+              return prev; // Return unchanged if image not found
+            }
+            
+            return prev.map((img: UploadingImage) => {
+              if (img.filename !== filename) return img;
+
+              // Map video processing states to 'optimizing'
+              if (state === 'rotation' || state === '240p' || state === '360p' || state === '720p' || state === '1080p' || state === 'thumbnail' || state === 'modal-preview') {
+                // Calculate overall progress across all stages
+                // Video processing stages: rotation → resolutions (240p, 360p, 720p, 1080p) → thumbnail → modal-preview
+                const allStages = ['rotation', '240p', '360p', '720p', '1080p', 'thumbnail', 'modal-preview'];
+                const currentStageIndex = allStages.indexOf(state);
+                const totalStages = allStages.length;
+                
+                // Overall progress = (completed stages + current stage progress) / total stages
+                const overallProgress = currentStageIndex >= 0 
+                  ? Math.round(((currentStageIndex * 100 + progress) / totalStages))
+                  : progress;
+
+                return {
+                  ...img,
+                  state: 'optimizing',
+                  optimizeProgress: overallProgress, // Overall progress for the circle
+                  videoStage: state, // Track the specific video stage
+                  videoStageProgress: progress, // Individual stage progress
+                  message
+                };
+              }
+
+              // Update progress for regular photo optimization
+              if (state === 'optimizing') {
+                return {
+                  ...img,
+                  state: 'optimizing',
+                  optimizeProgress: progress
+                };
+              }
+
+              // Update to AI generating
+              if (state === 'generating-title') {
+                return {
+                  ...img,
+                  state: 'generating-title'
+                };
+              }
+
+              // Complete
+              if (state === 'complete') {
+                info(`[Optimization Stream] ✅ Marking ${filename} as complete`);
+
+                trackPhotoUploaded(album, 1, [filename]);
+
+                return applyCompleteOptimizationUpdate(img, {
+                  state,
+                  album,
+                  filename,
+                  title,
+                  error
+                });
+              }
+
+              // Error
+              if (state === 'error') {
+                // Check if this is an optimization error or if we don't have a photo yet
+                if (!img.photo) {
+                  return {
+                    ...img,
+                    state: 'error',
+                    error: error || 'Unknown error'
+                  };
+                } else {
+                  // We have a photo, mark it complete with error
+                  return {
+                    ...img,
+                    state: 'complete',
+                    photo: {
+                      ...img.photo,
+                      optimizationError: error
+                    }
+                  };
+                }
+              }
+
+              return img;
+            });
+          });
         }
-      };
-      stream.onerror = () => {
-        if (source !== stream) return;
-        // Leave transient errors to EventSource's native reconnect. A new
-        // initial-state snapshot replays completions missed while offline.
-        expected = new Set(listeners.keys());
-        if (stream.readyState === EventSource.CLOSED) fail();
-        else timeout ??= setTimeout(fail, 60000);
-      };
-    } catch {
-      fail();
+      } catch (err) {
+        logError('[Optimization Stream] Parse error:', err);
+      }
+    };
+
+    eventSource.onerror = (err) => {
+      logError('[Optimization Stream] Connection error', err);
+      if (eventSource) {
+        info('[Optimization Stream] EventSource readyState:', eventSource.readyState);
+        eventSource.close();
+        eventSource = null;
+      }
+      // Don't auto-reconnect - the parent component will reconnect if needed
+    };
+  };
+
+  /**
+   * Disconnect from optimization stream
+   */
+  const disconnectOptimizationStream = () => {
+    if (eventSource) {
+      info('[Optimization Stream] 🔌 Disconnecting...');
+      eventSource.close();
+      eventSource = null;
+    } else {
+      info('[Optimization Stream] Already disconnected');
     }
   };
 
-  return { watchJob, close };
-}
+  return {
+    connectOptimizationStream,
+    disconnectOptimizationStream
+  };
+};

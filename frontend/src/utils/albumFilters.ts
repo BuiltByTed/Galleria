@@ -1,7 +1,12 @@
-/** Album navigation accepts both SQLite flags and JSON booleans. */
+/**
+ * Album and Folder Filtering Utilities
+ * Centralizes the logic for filtering albums and folders based on authentication
+ * and published status. This eliminates duplication across App.tsx.
+ */
+
 interface Album {
   name: string;
-  published: boolean | number;
+  published: boolean | number; // SQLite returns 1/0 for booleans
   folder_id?: number | null;
 }
 
@@ -11,38 +16,86 @@ interface Folder {
   published: boolean | number;
 }
 
-const isPublished = (item: Album | Folder) =>
-  item.published === true || item.published === 1;
-
-export function filterAlbums(albums: Album[], isAuthenticated: boolean): Album[] {
-  return albums.filter(album => album.name !== 'homepage' && (isAuthenticated || isPublished(album)));
-}
-
-export function filterFolders(folders: Folder[], isAuthenticated: boolean): Folder[] {
-  return isAuthenticated ? folders : folders.filter(isPublished);
-}
-
-/** Legacy responses are flat arrays. Older public servers return names only. */
-export function processAlbumData(
-  data: unknown,
+/**
+ * Filters albums based on authentication status
+ * - Always excludes 'homepage' album
+ * - Shows all albums to authenticated users
+ * - Shows only published albums to unauthenticated users
+ */
+export const filterAlbums = (
+  albums: Album[],
   isAuthenticated: boolean
-): { albums: Album[]; folders: Folder[] } {
-  const legacy = Array.isArray(data);
-  const source = legacy ? data : data && typeof data === 'object' && 'albums' in data ? data.albums : [];
-  const rawFolders = data && typeof data === 'object' && 'folders' in data ? data.folders : [];
-  const folders = filterFolders(
-    Array.isArray(rawFolders) ? rawFolders.filter(folder => folder && typeof folder.name === 'string' && Number.isInteger(folder.id)) : [],
-    isAuthenticated
-  );
-  const albums = Array.isArray(source) ? source
-    .map(album => typeof album === 'string' ? { name: album, published: true, folder_id: null } : album)
-    .filter(album => album && typeof album.name === 'string' && album.name.length > 0) : [];
-  const visible = filterAlbums(albums, isAuthenticated);
-  if (legacy || isAuthenticated) return { albums: visible, folders };
+): Album[] => {
+  return albums.filter((album) => {
+    // Always exclude homepage album from navigation
+    if (album.name === 'homepage') return false;
+    
+    // Show all albums to authenticated users
+    if (isAuthenticated) return true;
+    
+    // Only show published albums to public
+    // Note: SQLite returns boolean as 1/0, so we check for both true and 1
+    return album.published === true || album.published === 1;
+  });
+};
 
-  const folderIds = new Set(folders.map(folder => folder.id));
+/**
+ * Filters folders based on authentication status
+ * - Shows all folders to authenticated users
+ * - Shows only published folders to unauthenticated users
+ * 
+ * Note: SQLite returns boolean as 1/0, so we check for both true and 1
+ */
+export const filterFolders = (
+  folders: Folder[],
+  isAuthenticated: boolean
+): Folder[] => {
+  // Show all folders to authenticated users
+  if (isAuthenticated) return folders;
+  
+  // Only show published folders to public
+  return folders.filter((folder) => 
+    folder.published === true || folder.published === 1
+  );
+};
+
+/**
+ * Processes raw album data from API into filtered albums and folders
+ * Handles both old format (array of strings/objects) and new format (object with albums/folders)
+ */
+export const processAlbumData = (
+  albumsData: any,
+  isAuthenticated: boolean
+): { albums: Album[]; folders: Folder[] } => {
+  // Handle new API format: { albums: [...], folders: [...] }
+  if (albumsData && typeof albumsData === 'object' && 'albums' in albumsData) {
+    return {
+      albums: filterAlbums(albumsData.albums || [], isAuthenticated),
+      folders: filterFolders(albumsData.folders || [], isAuthenticated),
+    };
+  }
+  
+  // Handle old format (array of strings or objects)
+  const albums = Array.isArray(albumsData)
+    ? albumsData
+        .filter((album: string | Album) => {
+          if (typeof album === 'string') return album !== 'homepage';
+          if (album.name === 'homepage') return false;
+          // Include all albums if authenticated, only published if not
+          if (isAuthenticated) return true;
+          return album.published === true;
+        })
+        .map((album: string | Album): Album => {
+          if (typeof album === 'string') {
+            return { name: album, published: true, folder_id: null };
+          }
+          return album;
+        })
+    : [];
+
   return {
-    albums: visible.filter(album => album.folder_id == null || folderIds.has(album.folder_id)),
-    folders,
+    albums,
+    folders: [],
   };
-}
+};
+

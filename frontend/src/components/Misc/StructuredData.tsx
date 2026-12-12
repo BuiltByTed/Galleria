@@ -40,7 +40,10 @@ export function StructuredData({ siteName = "Galleria" }: StructuredDataProps) {
     document.head.appendChild(script);
 
     return () => {
-      script.remove();
+      const scriptToRemove = document.getElementById("structured-data-person");
+      if (scriptToRemove) {
+        scriptToRemove.remove();
+      }
     };
   }, [siteName]);
 

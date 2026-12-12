@@ -19,13 +19,39 @@ interface FolderHandlersProps {
   localFolders: AlbumFolder[];
   setMessage: (message: { type: 'success' | 'error'; text: string }) => void;
   loadAlbums: () => Promise<void>;
+  saveAlbumOrder: (albumsToSave?: Album[], silent?: boolean) => Promise<boolean>;
   setShowFolderDeleteModal: (show: boolean) => void;
   setFolderToDelete: (folder: { name: string; albumCount: number } | null) => void;
   t: TFunction;
 }
 
 export const createFolderHandlers = (props: FolderHandlersProps) => {
-  const { localAlbums, localFolders, setMessage, loadAlbums, setShowFolderDeleteModal, setFolderToDelete, t } = props;
+  const { localAlbums, localFolders, setMessage, loadAlbums, saveAlbumOrder, setShowFolderDeleteModal, setFolderToDelete, t } = props;
+
+  const handleDeleteEmptyFolder = async (folderName: string): Promise<boolean> => {
+    try {
+      const res = await fetchWithRateLimitCheck(
+        `${API_URL}/api/folders/${encodeURIComponent(folderName)}`,
+        {
+          method: 'DELETE',
+          credentials: 'include',
+        }
+      );
+
+      if (res.ok) {
+        setMessage({ type: 'success', text: t('albumsManager.folderDeleted', { folderName }) });
+        await loadAlbums();
+        return true;
+      } else {
+        const error = await res.json();
+        setMessage({ type: 'error', text: error.error || t('albumsManager.failedToDeleteFolder') });
+        return false;
+      }
+    } catch (err) {
+      setMessage({ type: 'error', text: t('albumsManager.networkErrorOccurred') });
+      return false;
+    }
+  };
 
   const handleDeleteFolder = async (folderName: string): Promise<void> => {
     const folder = localFolders.find(f => f.name === folderName);
@@ -33,8 +59,20 @@ export const createFolderHandlers = (props: FolderHandlersProps) => {
 
     const albumsInFolder = localAlbums.filter(a => a.folder_id === folder.id);
 
-    setFolderToDelete({ name: folderName, albumCount: albumsInFolder.length });
-    setShowFolderDeleteModal(true);
+    // Save any unsaved changes before deleting (silently, no success message)
+    const saveSuccess = await saveAlbumOrder(localAlbums, true);
+    if (!saveSuccess) {
+      setMessage({ type: 'error', text: t('albumsManager.failedToSaveChangesBeforeDeletingFolder') });
+      return;
+    }
+
+    if (albumsInFolder.length === 0) {
+      await handleDeleteEmptyFolder(folderName);
+    } else {
+      // Show custom modal with options to release or delete albums
+      setFolderToDelete({ name: folderName, albumCount: albumsInFolder.length });
+      setShowFolderDeleteModal(true);
+    }
   };
 
   const handleDeleteFolderWithAlbums = async (folderName: string, deleteAlbums: boolean): Promise<void> => {
@@ -51,16 +89,17 @@ export const createFolderHandlers = (props: FolderHandlersProps) => {
           return folder && a.folder_id === folder.id;
         }).length;
         trackFolderDeleted(folderName, deleteAlbums, albumsInFolder);
-        setMessage({ type: 'success', text: t('albumsManager.folderDeleted', { folderName }) });
+        const action = deleteAlbums ? 'deleted with all albums' : 'deleted (albums moved to Uncategorized)';
+        setMessage({ type: 'success', text: t('albumsManager.folderActionCompleted', { folderName, action }) });
         await loadAlbums();
         
         // Notify other components
-        window.dispatchEvent(new CustomEvent('albums-updated', { detail: { skipReload: true } }));
+        window.dispatchEvent(new Event('albums-updated'));
       } else {
         const error = await res.json();
         setMessage({ type: 'error', text: error.error || t('albumsManager.failedToDeleteFolder') });
       }
-    } catch {
+    } catch (err) {
       setMessage({ type: 'error', text: t('albumsManager.networkErrorOccurred') });
     }
   };
@@ -86,25 +125,26 @@ export const createFolderHandlers = (props: FolderHandlersProps) => {
         trackFolderPublishToggle(folderName, !currentPublished, albumsUpdated);
         setMessage({
           type: 'success',
-          text: `${folderName} · ${t(currentPublished ? 'albumsManager.unpublished' : 'albumsManager.published')}`,
+          text: `Folder "${folderName}" ${!currentPublished ? 'published' : 'unpublished'}`,
         });
         await loadAlbums();
         
         // Notify other components (like AdminPortal header dropdown)
-        window.dispatchEvent(new CustomEvent('albums-updated', { detail: { skipReload: true } }));
+        window.dispatchEvent(new Event('albums-updated'));
         
         info(`✓ Folder "${folderName}" published=${!currentPublished}, ${albumsUpdated} albums updated`);
       } else {
         const error = await res.json();
         setMessage({ type: 'error', text: error.error || t('albumsManager.failedToUpdateFolder') });
       }
-    } catch {
+    } catch (err) {
       setMessage({ type: 'error', text: t('albumsManager.networkErrorOccurred') });
     }
   };
 
   return {
     handleDeleteFolder,
+    handleDeleteEmptyFolder,
     handleDeleteFolderWithAlbums,
     handleToggleFolderPublished,
   };

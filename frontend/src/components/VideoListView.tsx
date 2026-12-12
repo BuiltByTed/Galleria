@@ -1,102 +1,119 @@
-import { useEffect, useState, lazy, Suspense } from 'react';
-import { Link } from 'react-router-dom';
+/**
+ * VideoListView component for displaying video-only albums
+ * Shows videos in a single-column list format with titles, descriptions, and share links
+ */
+
+import React, { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { SITE_URL } from '../config';
-import { useAuth } from '../contexts/AuthContext';
-import type { Photo } from '../types/photo';
+import { Photo } from '../types/photo';
 import VideoPlayer from './ContentModal/VideoPlayer';
 import { ShareIcon } from './icons';
 import LinkifiedText from './LinkifiedText';
+import VideoShareModal from './AdminPortal/VideoShareModal';
+import { error as logError } from '../utils/logger';
 import './VideoListView.css';
-
-const VideoShareModal = lazy(() => import('./AdminPortal/VideoShareModal'));
 
 interface VideoListViewProps {
   videos: Photo[];
-  secretKey?: string;
-  albumPublished: boolean;
-  backToAlbum?: string;
+  album: string;
+  secretKey?: string; // For share link access
+  albumPublished?: boolean; // Whether album is published or not
 }
 
-export default function VideoListView({ videos, secretKey, albumPublished, backToAlbum }: VideoListViewProps) {
+const VideoListView: React.FC<VideoListViewProps> = ({ videos, album, secretKey, albumPublished = true }) => {
   const { t } = useTranslation();
-  const { user } = useAuth();
-  const canShare = !secretKey && (albumPublished || user?.role === 'admin' || user?.role === 'manager');
+  const [shareModalVideo, setShareModalVideo] = useState<Photo | null>(null);
+  const [copiedVideoId, setCopiedVideoId] = useState<string | null>(null);
 
-  return (
-    <div className="video-list-view">
-      {backToAlbum && <Link className="video-back-link" to={backToAlbum}>{t('videoPage.backToAlbum')}</Link>}
-      {videos.map(video => {
-        const filename = video.id.split('/').pop() || video.id;
-        return (
-          <article key={video.id} className="video-list-item">
-            <div className="video-player-wrapper">
-              <VideoPlayer
-                album={video.album}
-                filename={filename}
-                videoTitle={video.title}
-                posterUrl={video.modal}
-                secretKey={secretKey}
-              />
-            </div>
-            <div className="video-header">
-              <h2 className="video-title">{video.title || filename}</h2>
-              {canShare && <ShareVideo video={video} filename={filename} published={albumPublished} />}
-            </div>
-            {video.description && (
-              <p className="video-description"><LinkifiedText text={video.description} /></p>
-            )}
-          </article>
-        );
-      })}
-    </div>
-  );
-}
-
-function ShareVideo({ video, filename, published }: { video: Photo; filename: string; published: boolean }) {
-  const { t } = useTranslation();
-  const [state, setState] = useState<'ready' | 'modal' | 'copied' | 'manual'>('ready');
-  // Homepage videos belong to their source albums, never to a pseudo-album.
-  const url = `${SITE_URL}/album/${encodeURIComponent(video.album)}?video=${encodeURIComponent(filename)}`;
-  useEffect(() => {
-    if (state !== 'copied') return;
-    const timer = setTimeout(() => setState('ready'), 2000);
-    return () => clearTimeout(timer);
-  }, [state]);
-
-  const share = async () => {
-    if (!published) return setState('modal');
-    try {
-      await navigator.clipboard.writeText(url);
-      setState('copied');
-    } catch {
-      setState('manual');
+  const handleShareClick = async (video: Photo) => {
+    const filename = video.id.split('/').pop() || video.id;
+    
+    // If album is published, just copy the public link directly
+    if (albumPublished) {
+      try {
+        const publicUrl = `${SITE_URL}/album/${encodeURIComponent(album)}?video=${encodeURIComponent(filename)}`;
+        await navigator.clipboard.writeText(publicUrl);
+        setCopiedVideoId(video.id);
+        setTimeout(() => setCopiedVideoId(null), 2000);
+      } catch (err) {
+        logError('Failed to copy video link:', err);
+      }
+    } else {
+      // If album is unpublished, open share modal to generate a share link
+      setShareModalVideo(video);
     }
   };
 
+
+  if (videos.length === 0) {
+    return (
+      <div className="empty-state">
+        <div className="empty-icon">📹</div>
+        <h2>{t('videoList.noVideosYet')}</h2>
+        <p>{t('videoList.albumEmpty')}</p>
+      </div>
+    );
+  }
+
   return (
-    <>
-      <button className="video-share-button" onClick={share} title={t('videoList.shareVideo')}>
-        <ShareIcon width={18} height={18} />
-        <span aria-live="polite">{state === 'copied' ? t('photo.copied') : t('videoList.share')}</span>
-      </button>
-      {state === 'manual' && published && (
-        <input
-          type="text" className="video-copy-link" readOnly value={url}
-          aria-label={t('videoList.copyShareLink')} autoFocus
-          onFocus={e => e.currentTarget.select()}
+    <div className="video-list-view">
+      {videos.map((video) => {
+        const filename = video.id.split('/').pop() || video.id;
+        
+        return (
+          <div key={video.id} className="video-list-item">
+            <div className="video-player-wrapper">
+              <div 
+                className="video-player-container"
+                data-video-id={video.id}
+              >
+                <VideoPlayer
+                  album={video.album}
+                  filename={filename}
+                  videoTitle={video.title}
+                  posterUrl={video.modal}
+                  secretKey={secretKey}
+                />
+              </div>
+            </div>
+            
+            <div className="video-info">
+              <div className="video-header">
+                <h2 className="video-title">{video.title}</h2>
+                <button
+                  className={`video-share-button ${copiedVideoId === video.id ? 'copied' : ''}`}
+                  onClick={() => handleShareClick(video)}
+                  title={copiedVideoId === video.id ? t('photo.copied') : t('videoList.shareVideo')}
+                >
+                  <ShareIcon width={20} height={20} />
+                  <span className="video-share-text">
+                    {copiedVideoId === video.id ? t('photo.copied') : t('videoList.share')}
+                  </span>
+                </button>
+              </div>
+              
+              {video.description && (
+                <p className="video-description">
+                  <LinkifiedText text={video.description} />
+                </p>
+              )}
+            </div>
+          </div>
+        );
+      })}
+
+      {shareModalVideo && (
+        <VideoShareModal
+          album={album}
+          filename={shareModalVideo.id.split('/').pop() || shareModalVideo.id}
+          videoTitle={shareModalVideo.title}
+          onClose={() => setShareModalVideo(null)}
         />
       )}
-      {state === 'modal' && !published && (
-        <Suspense fallback={<span role="status">{t('common.loading')}</span>}>
-          <VideoShareModal
-            album={video.album}
-            filename={filename}
-            videoTitle={video.title}
-            onClose={() => setState('ready')}
-          />
-        </Suspense>
-      )}
-    </>
+    </div>
   );
-}
+};
+
+export default VideoListView;
+

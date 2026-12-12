@@ -128,6 +128,12 @@ impl Page {
             || site_name.to_owned(),
             |p| format!("{} - {site_name}", p.title),
         );
+        let social_title = match ctx.preview {
+            Some(p) if !p.article => format!("{} - Album", p.title),
+            Some(p) => p.title.clone(),
+            None => format!("{site_name} - Galleria"),
+        };
+        let social_site = format!("{site_name} Photography");
         let description = ctx
             .preview
             .map(|p| p.description.as_str())
@@ -178,7 +184,20 @@ impl Page {
         });
         static CANONICAL: LazyLock<Regex> =
             LazyLock::new(|| Regex::new(r#"<link rel="canonical" href="[^"]*"\s*/?>"#).unwrap());
+        // The original template includes an inline title placeholder. The
+        // server already sets the title, so remove that exact no-op instead
+        // of granting arbitrary template scripts a CSP nonce.
+        static TITLE_PLACEHOLDER: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"<script>\s*// Set title immediately to avoid flash of placeholder text[^<]*</script>").unwrap()
+        });
+        static API_HINT: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r#"<link rel="(preconnect|dns-prefetch)" href="[^"]*"\s*/?>"#).unwrap()
+        });
 
+        let template = TITLE_PLACEHOLDER.replace(template, "");
+        let template = API_HINT.replace_all(&template, |caps: &Captures<'_>| {
+            format!(r#"<link rel="{}" href="{}" />"#, &caps[1], escape(ctx.api))
+        });
         let html = template
             .replacen(
                 "<html lang=\"en\"",
@@ -192,10 +211,12 @@ impl Page {
             );
         let html = META.replace_all(&html, |caps: &Captures<'_>| {
             let value = match &caps[2] {
-                "title" | "og:title" | "twitter:title" => title.as_str(),
+                "title" if ctx.preview.is_some_and(|p| !p.grid) => title.as_str(),
+                "title" | "og:title" | "twitter:title" => social_title.as_str(),
                 "description" | "og:description" | "twitter:description" => description,
                 "keywords" => keywords,
-                "author" | "apple-mobile-web-app-title" | "og:site_name" => site_name,
+                "author" | "apple-mobile-web-app-title" => site_name,
+                "og:site_name" => social_site.as_str(),
                 "robots" => robots,
                 "og:type" => {
                     if article {
@@ -223,9 +244,14 @@ impl Page {
             format!("href=\"{}?v={version}\"", &caps[1])
         });
 
+        let alt = if homepage {
+            format!("Photography by {site_name}")
+        } else {
+            title
+        };
         let mut extras = format!(
             "<meta property=\"og:image:alt\" content=\"{}\" />",
-            escape(&title)
+            escape(&alt)
         );
         if image.starts_with("https://") {
             extras.push_str(&format!(

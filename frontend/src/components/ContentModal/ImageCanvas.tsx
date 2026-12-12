@@ -1,66 +1,106 @@
-import { useState } from 'react';
-import { useTranslation } from 'react-i18next';
-import type { Photo } from './types';
-import { mediaUrl } from './mediaUrl';
+/**
+ * Image Canvas Component
+ * Displays the thumbnail instantly and fades in the optimized image once loaded
+ */
+
+import React, { useEffect, useRef } from 'react';
+import { Photo } from './types';
 
 interface ImageCanvasProps {
   photo: Photo;
-  secretKey?: string;
+  apiUrl: string;
+  imageQueryString: string;
+  modalImageLoaded: boolean;
+  showModalImage: boolean;
+  onThumbnailLoad: (img?: HTMLImageElement) => void;
+  onModalLoad?: (img?: HTMLImageElement) => void;
 }
 
-// The parent keys this component by photo. A late load from a previous image
-// cannot affect the new image or leave its controls hidden.
-export default function ImageCanvas({ photo, secretKey }: ImageCanvasProps) {
-  const { t } = useTranslation();
-  const [attempt, setAttempt] = useState(0);
-  const [preview, setPreview] = useState<'loading' | 'loaded' | 'error'>('loading');
-  const [full, setFull] = useState<'loading' | 'loaded' | 'error'>('loading');
-  const thumbnail = mediaUrl(photo.thumbnail, secretKey);
-  const image = mediaUrl(photo.modal, secretKey);
-  const failed = !image || full === 'error';
-  const alt = photo.title || photo.id.split('/').pop() || photo.album;
+const ImageCanvas: React.FC<ImageCanvasProps> = ({
+  photo,
+  apiUrl,
+  imageQueryString,
+  modalImageLoaded,
+  showModalImage,
+  onThumbnailLoad,
+  onModalLoad,
+}) => {
+  const thumbnailRef = useRef<HTMLImageElement>(null);
+  const modalRef = useRef<HTMLImageElement>(null);
+
+  // Check if thumbnail is already loaded (cached) and call handler immediately
+  useEffect(() => {
+    const img = thumbnailRef.current;
+    if (img && img.complete && img.naturalHeight !== 0) {
+      onThumbnailLoad(img);
+    }
+  }, [photo.id, onThumbnailLoad]);
+
+  // Check if modal image is already loaded (cached) and call handler immediately
+  useEffect(() => {
+    if (onModalLoad) {
+      const img = modalRef.current;
+      if (img && img.complete && img.naturalHeight !== 0) {
+        onModalLoad(img);
+      }
+    }
+  }, [photo.id, onModalLoad]);
+
+  const handleThumbnailLoad = (e: React.SyntheticEvent<HTMLImageElement>) => {
+    onThumbnailLoad(e.currentTarget);
+  };
+
+  const handleModalLoad = (e: React.SyntheticEvent<HTMLImageElement>) => {
+    if (onModalLoad) {
+      onModalLoad(e.currentTarget);
+    }
+  };
 
   return (
     <>
-      {full !== 'loaded' && thumbnail && preview !== 'error' && (
+      {/* Thumbnail - shows first */}
+      <img
+        ref={thumbnailRef}
+        onLoad={handleThumbnailLoad}
+        src={`${apiUrl}${photo.thumbnail}${imageQueryString}`}
+        alt={`${photo.album} - ${photo.title}`}
+        title={photo.title}
+        style={{
+          width: '100%',
+          height: '100%',
+          maxWidth: '100%',
+          maxHeight: '100%',
+          objectFit: 'contain',
+        }}
+      />
+
+      {/* Modal optimized image - overlays on top when loaded */}
+      {showModalImage && (
         <img
-          key={`preview-${attempt}`}
-          src={thumbnail}
-          referrerPolicy="no-referrer"
-          alt={failed ? alt : ''}
-          onLoad={() => setPreview('loaded')}
-          onError={() => setPreview('error')}
-          className="viewer-preview"
-        />
-      )}
-      {!failed && (
-        <img
-          key={`image-${attempt}`}
-          src={image}
-          referrerPolicy="no-referrer"
-          alt={alt}
-          onLoad={() => setFull('loaded')}
-          onError={() => setFull('error')}
-          className={full === 'loaded' ? 'viewer-image ready' : 'viewer-image'}
-        />
-      )}
-      {!failed && preview !== 'loaded' && full !== 'loaded' && (
-        <div role="status" aria-label={t('common.loading')} className="photo-loading-overlay">
-          <div className="photo-loading-spinner" />
-        </div>
-      )}
-      {failed && (
-        <button
-          className="viewer-retry"
-          onClick={() => {
-            setPreview('loading');
-            setFull('loading');
-            setAttempt(n => n + 1);
+          ref={modalRef}
+          onLoad={handleModalLoad}
+          src={`${apiUrl}${photo.modal}${imageQueryString}`}
+          alt={`${photo.album} - ${photo.title}`}
+          title={photo.title}
+          style={{
+            position: 'absolute',
+            top: '50%',
+            left: '50%',
+            transform: 'translate(-50%, -50%)',
+            width: '100%',
+            height: '100%',
+            maxWidth: '100%',
+            maxHeight: '100%',
+            objectFit: 'contain',
+            opacity: modalImageLoaded ? 1 : 0,
+            pointerEvents: modalImageLoaded ? 'auto' : 'none',
+            transition: 'opacity 0.3s ease',
           }}
-        >
-          {t('common.retry')}
-        </button>
+        />
       )}
     </>
   );
-}
+};
+
+export default ImageCanvas;
+

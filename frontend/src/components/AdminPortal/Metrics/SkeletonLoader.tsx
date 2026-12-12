@@ -29,7 +29,7 @@ export const SkeletonChart: React.FC = () => {
             <div 
               key={i} 
               className="skeleton-bar" 
-              style={{ height: `${40 + (i * 37) % 60}%` }}
+              style={{ height: `${Math.random() * 60 + 40}%` }}
             ></div>
           ))}
         </div>
@@ -83,7 +83,7 @@ export const SkeletonMap: React.FC = () => {
   return (
     <div className="skeleton-map">
       <div className="skeleton-map-overlay">
-        <span>{t('metrics.map.loadingMapData')}</span>
+        <span>{t('metrics.loadingLocations')}</span>
       </div>
     </div>
   );

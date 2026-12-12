@@ -1,77 +1,128 @@
-import { useState } from 'react';
+import React from "react";
 import { useTranslation } from 'react-i18next';
-import { PasswordInput } from '../../../PasswordInput';
-import { ModalDialog } from '../../../ModalDialog';
-import { userManagementAPI } from './utils';
-import './Account.css';
+import { PasswordInput } from "../../../PasswordInput";
+import type { PasswordChangeState } from "./types";
 
-export function PasswordChangeModal({ onClose, onComplete }: { onClose: () => void; onComplete: () => void }) {
+interface PasswordChangeModalProps {
+  passwordChange: PasswordChangeState;
+  loading: boolean;
+  onClose: () => void;
+  onPasswordChangeUpdate: (change: PasswordChangeState) => void;
+  onChangePassword: () => void;
+}
+
+export const PasswordChangeModal: React.FC<PasswordChangeModalProps> = ({
+  passwordChange,
+  loading,
+  onClose,
+  onPasswordChangeUpdate,
+  onChangePassword,
+}) => {
   const { t } = useTranslation();
-  const [current, setCurrent] = useState('');
-  const [next, setNext] = useState('');
-  const [confirm, setConfirm] = useState('');
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState('');
-
-  const changePassword = async (event: React.FormEvent) => {
-    event.preventDefault();
-    if (loading) return;
-    if (next !== confirm) return setError(t('userManagement.passwordsDoNotMatch'));
-    if (next.length < 8) return setError(t('userManagement.passwordMinLength'));
-    if (new TextEncoder().encode(next).length > 72) {
-      return setError(t('userManagement.passwordMaxBytes', 'Password must be at most 72 bytes.'));
-    }
-
-    setLoading(true);
-    setError('');
-    try {
-      const { requiresReauth } = await userManagementAPI.changePassword(current, next);
-      if (requiresReauth) {
-        // The server has revoked all sessions. Discard the in-memory admin state too.
-        window.location.replace('/admin/login/password?message=password-reset-complete');
-        return;
-      }
-      onComplete();
-    } catch (err) {
-      setError(err instanceof Error && err.message ? err.message : t('userManagement.failedToChangePassword'));
-    } finally {
-      setLoading(false);
-    }
-  };
-
   return (
-    <ModalDialog title={t('userManagement.changePassword')} onClose={onClose} maxWidth={500} busy={loading}>
-      <form onSubmit={changePassword} className="generic-modal-content account-form">
-        <p>{t('userManagement.changePasswordDescription')}</p>
-        <div>
-          <label htmlFor="account-current" className="branding-label">{t('userManagement.currentPassword')}</label>
-          <PasswordInput
-            id="account-current" autoComplete="current-password" value={current}
-            onChange={(e) => setCurrent(e.target.value)} disabled={loading} required
-          />
-        </div>
-        <div>
-          <label htmlFor="account-new" className="branding-label">{t('userManagement.newPassword')}</label>
-          <PasswordInput
-            id="account-new" autoComplete="new-password" value={next} placeholder={t('userManagement.enterNewPassword')}
-            onChange={(e) => setNext(e.target.value)} disabled={loading} required
-          />
-        </div>
-        <div>
-          <label htmlFor="account-repeat" className="branding-label">{t('userManagement.confirmNewPassword')}</label>
-          <PasswordInput
-            id="account-repeat" autoComplete="new-password" value={confirm}
-            onChange={(e) => setConfirm(e.target.value)} disabled={loading} required
-          />
-        </div>
-        {error && <p role="alert" className="account-error">{error}</p>}
-        <div className="account-submit">
-          <button type="button" onClick={onClose} className="btn-secondary" disabled={loading}>{t('common.cancel')}</button>
-          <button type="submit" className="btn-primary" disabled={loading || !current || !next || !confirm}>
-            {loading ? t('userManagement.changing') : t('userManagement.changePassword')}
+    <div className="modal-overlay" onClick={onClose}>
+      <div
+        className="generic-modal"
+        onClick={(e) => e.stopPropagation()}
+        style={{ maxWidth: "500px" }}
+      >
+        <div className="generic-modal-header">
+          <h2>🔑 {t('userManagement.changePassword')}</h2>
+          <button className="close-button" onClick={onClose} aria-label={t('common.close')}>
+            ×
           </button>
         </div>
-      </form>
-    </ModalDialog>
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            onChangePassword();
+            return false;
+          }}
+          className="generic-modal-content"
+        >
+          <p className="share-description" style={{ marginBottom: "1.5rem" }}>
+            {t('userManagement.changePasswordDescription')}
+          </p>
+
+          <div style={{ marginBottom: "1rem" }}>
+            <label className="branding-label">{t('userManagement.currentPassword')}</label>
+            <PasswordInput
+              value={passwordChange.currentPassword}
+              onChange={(e) =>
+                onPasswordChangeUpdate({
+                  ...passwordChange,
+                  currentPassword: e.target.value,
+                })
+              }
+              placeholder={t('userManagement.enterCurrentPassword')}
+              required
+            />
+          </div>
+
+          <div style={{ marginBottom: "1rem" }}>
+            <label className="branding-label">{t('userManagement.newPassword')}</label>
+            <PasswordInput
+              value={passwordChange.newPassword}
+              onChange={(e) =>
+                onPasswordChangeUpdate({
+                  ...passwordChange,
+                  newPassword: e.target.value,
+                })
+              }
+              placeholder={t('userManagement.enterNewPassword')}
+              required
+            />
+          </div>
+
+          <div style={{ marginBottom: "1.5rem" }}>
+            <label className="branding-label">{t('userManagement.confirmNewPassword')}</label>
+            <PasswordInput
+              value={passwordChange.confirmPassword}
+              onChange={(e) =>
+                onPasswordChangeUpdate({
+                  ...passwordChange,
+                  confirmPassword: e.target.value,
+                })
+              }
+              placeholder={t('userManagement.confirmNewPasswordPlaceholder')}
+              required
+            />
+          </div>
+
+          <div
+            style={{
+              display: "flex",
+              gap: "0.75rem",
+              justifyContent: "flex-end",
+              paddingTop: "1rem",
+              borderTop: "1px solid #3a3a3a",
+            }}
+          >
+            <button
+              type="button"
+              onClick={onClose}
+              className="btn-secondary"
+              disabled={loading}
+            >
+              {t('common.cancel')}
+            </button>
+            <button
+              type="button"
+              onClick={onChangePassword}
+              className="btn-primary"
+              disabled={
+                loading ||
+                !passwordChange.currentPassword ||
+                !passwordChange.newPassword ||
+                !passwordChange.confirmPassword
+              }
+            >
+              {loading ? t('userManagement.changing') : t('userManagement.changePassword')}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
   );
-}
+};

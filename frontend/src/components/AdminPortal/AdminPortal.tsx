@@ -1,381 +1,664 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
-import { Link, Navigate, useLocation, useNavigate } from 'react-router-dom';
-import { useTranslation } from 'react-i18next';
+/**
+ * Admin Portal Component
+ * Main orchestrator for admin functionality - delegates to sub-components
+ */
+
+import { useEffect, useState, useCallback } from 'react';
+import { useNavigate, useLocation } from 'react-router-dom';
 import { API_URL } from '../../config';
-import { useAuth } from '../../contexts/AuthContext';
-import { fetchWithRateLimitCheck } from '../../utils/fetchWrapper';
-import { trackLoginSucceeded, trackLogout, trackAdminTabChange } from '../../utils/analytics';
-import { getActiveTab } from '../../utils/adminHelpers';
-import { error as logError } from '../../utils/logger';
-import { LogoutIcon, ImageIcon, BarChartIcon, SettingsIcon, UserIcon } from '../icons/';
-import packageJson from '../../../../package.json';
-import './AdminPortal.css';
-import type { User, ExternalLink, BrandingConfig, Album, AlbumFolder } from './types';
+// CSS will be loaded dynamically to ensure proper loading in dev mode
+import { AuthStatus, ExternalLink, BrandingConfig, Album, AlbumFolder } from './types';
 import AlbumsManager from './AlbumsManager';
+import Metrics from './Metrics/Metrics';
 import ConfigManagerV2 from './ConfigManagerV2';
 import { ProfileSection } from './ConfigManager/sections/ProfileSection';
 import SecuritySetupPrompt from './SecuritySetupPrompt';
 import LoginForm from './LoginForm';
-
-const Metrics = lazy(() => import('./Metrics/Metrics'));
-
-interface Message {
-  type: 'success' | 'error';
-  text: string;
-}
-
-type SetMessage = (message: Message) => void;
-
-function shouldPrompt(user: User) {
-  if (user.mfa_enabled || user.passkey_enabled || !user.auth_methods?.includes('credentials')
-    || user.auth_methods.includes('google')) return false;
-  try {
-    return localStorage.getItem(`security-setup-dismissed:${user.id}`) !== 'true';
-  } catch {
-    return true;
-  }
-}
-
-async function readApi<T,>(path: string, signal: AbortSignal): Promise<T> {
-  const response = await fetchWithRateLimitCheck(`${API_URL}/api/${path}`, { signal, cache: 'no-store' });
-  if (!response.ok) throw new Error(`Failed to fetch ${path} (${response.status})`);
-  return response.json();
-}
-
-// A late response must never replace a newer edit or a subsequent reload.
-function useAdminData<T,>(load: (signal: AbortSignal) => Promise<T>) {
-  const [data, setData] = useState<T | null>(null);
-  const [failed, setFailed] = useState(false);
-  const pending = useRef<AbortController | null>(null);
-  const reload = useCallback(async () => {
-    pending.current?.abort();
-    const request = new AbortController();
-    pending.current = request;
-    setFailed(false);
-    try {
-      const value = await load(request.signal);
-      if (!request.signal.aborted) setData(value);
-    } catch (err) {
-      if (request.signal.aborted) return;
-      logError('Failed to load admin data:', err);
-      setFailed(true);
-    }
-  }, [load]);
-
-  useEffect(() => {
-    void reload();
-    return () => pending.current?.abort();
-  }, [reload]);
-
-  return { data, setData, failed, reload };
-}
-
-function Loading() {
-  const { t } = useTranslation();
-  return (
-    <div role="status" className="loading-container">
-      <div className="loading-spinner" />
-      <p>{t('adminPortal.loadingSettings')}</p>
-    </div>
-  );
-}
-
-function Retry({ retry, message }: { retry: () => void; message: string }) {
-  const { t } = useTranslation();
-  return (
-    <div role="alert" className="admin-retry">
-      <span>{message}</span>
-      <button type="button" onClick={retry} className="btn-secondary">{t('common.retry')}</button>
-    </div>
-  );
-}
-
-async function readAlbums(signal: AbortSignal) {
-  const data = await readApi<{ albums: Album[]; folders: AlbumFolder[] } | (Album | string)[]>('albums', signal);
-  // Existing gallery installations may serve the older flat list.
-  if (Array.isArray(data)) {
-    return {
-      albums: data.map(album => typeof album === 'string' ? { name: album, published: true } : album),
-      folders: [],
-    };
-  }
-  if (!Array.isArray(data.albums) || !Array.isArray(data.folders)) throw new Error('Invalid album response');
-  return data;
-}
-
-function AdminAlbums({ user, setMessage }: { user: User; setMessage: SetMessage }) {
-  const { t } = useTranslation();
-  const { data, reload, failed } = useAdminData(readAlbums);
-
-  useEffect(() => {
-    const onAlbumsUpdated = (event: Event) => {
-      if (!(event as CustomEvent).detail?.skipReload) void reload();
-    };
-    window.addEventListener('albums-updated', onAlbumsUpdated);
-    return () => window.removeEventListener('albums-updated', onAlbumsUpdated);
-  }, [reload]);
-
-  return (
-    <>
-      {failed && <Retry retry={reload} message={t('common.networkError')} />}
-      {!data && !failed && <Loading />}
-      {data && (
-        <AlbumsManager
-          albums={data.albums}
-          folders={data.folders}
-          loadAlbums={reload}
-          setMessage={setMessage}
-          userRole={user.role}
-        />
-      )}
-    </>
-  );
-}
-
-async function readLinks(signal: AbortSignal) {
-  const data = await readApi<{ links: ExternalLink[] }>('external-links', signal);
-  if (!Array.isArray(data.links)) throw new Error('Invalid links response');
-  return data.links;
-}
-
-async function readBranding(signal: AbortSignal) {
-  const data = await readApi<BrandingConfig>('branding', signal);
-  if (typeof data.siteName !== 'string') throw new Error('Invalid branding response');
-  return data;
-}
-
-function AdminSettings({ setMessage }: { setMessage: SetMessage }) {
-  const { t } = useTranslation();
-  const branding = useAdminData(readBranding);
-  const links = useAdminData(readLinks);
-  // Initialize each editable snapshot from the saved data, never an empty placeholder.
-  const retry = () => {
-    if (branding.failed) void branding.reload();
-    if (links.failed) void links.reload();
-  };
-
-  return (
-    <>
-      {(branding.failed || links.failed) && <Retry retry={retry} message={t('adminPortal.failedToLoadConfig')} />}
-      {branding.data && links.data ? (
-        <ConfigManagerV2
-          setMessage={setMessage}
-          branding={branding.data}
-          setBranding={branding.setData}
-          loadBranding={branding.reload}
-          externalLinks={links.data}
-          setExternalLinks={links.setData}
-        />
-      ) : !branding.failed && !links.failed && <Loading />}
-    </>
-  );
-}
-
-async function readMetricsEnabled(signal: AbortSignal) {
-  const config = await readApi<{ analytics?: { openobserve?: { enabled?: boolean } } }>('config', signal);
-  return config.analytics?.openobserve?.enabled === true;
-}
-
-async function noMetrics() {
-  return false;
-}
-
-function AdminWorkspace({ user, setMessage }: { user: User; setMessage: SetMessage }) {
-  const { t } = useTranslation();
-  const { logout } = useAuth();
-  const { pathname } = useLocation();
-  const [loggingOut, setLoggingOut] = useState(false);
-  const activeTab = getActiveTab(pathname);
-  const admin = user.role === 'admin';
-  const { data: metricsEnabled, failed, reload } = useAdminData(admin ? readMetricsEnabled : noMetrics);
-
-  useEffect(() => {
-    if (!admin) return;
-    window.addEventListener('config-updated', reload);
-    return () => window.removeEventListener('config-updated', reload);
-  }, [admin, reload]);
-
-  useEffect(() => {
-    trackAdminTabChange(activeTab);
-  }, [activeTab]);
-
-  const handleLogout = async () => {
-    setLoggingOut(true);
-    try {
-      await logout();
-    } catch (err) {
-      logError('Logout error:', err);
-      setMessage({ type: 'error', text: t('adminPortal.logoutFailed', 'Sign-out failed. Please try again.') });
-      setLoggingOut(false);
-      return;
-    }
-    trackLogout();
-    window.location.replace('/');
-  };
-
-  if (activeTab === 'profile' && admin) return <Navigate to="/admin/settings" replace />;
-  if (activeTab === 'config' && !admin) return <Navigate to="/admin/profile" replace />;
-  if (activeTab === 'metrics' && (!admin || metricsEnabled === false)) return <Navigate to="/admin/albums" replace />;
-
-  const tabs = [
-    { key: 'albums', path: '/admin/albums', label: t('adminPortal.albums'), Icon: ImageIcon },
-    ...(metricsEnabled || activeTab === 'metrics'
-      ? [{ key: 'metrics', path: '/admin/metrics', label: t('adminPortal.metrics'), Icon: BarChartIcon }]
-      : []),
-    admin
-      ? { key: 'config', path: '/admin/settings', label: t('adminPortal.settings'), Icon: SettingsIcon }
-      : { key: 'profile', path: '/admin/profile', label: t('adminPortal.profile'), Icon: UserIcon },
-  ];
-
-  return (
-    <>
-      <div className="admin-header">
-        <nav className="admin-tabs">
-          {tabs.map(({ key, path, label, Icon }) => (
-            <Link
-              key={key}
-              to={path}
-              className={`tab-button${activeTab === key ? ' active' : ''}`}
-              aria-current={activeTab === key ? 'page' : undefined}
-            >
-              <Icon width="19" height="19" />
-              {label}
-            </Link>
-          ))}
-        </nav>
-        <button
-          type="button"
-          className="btn-logout"
-          disabled={loggingOut}
-          onClick={handleLogout}
-          aria-label={t('adminPortal.logout')}
-          title={t('adminPortal.logout')}
-        >
-          <LogoutIcon width="18" height="18" />
-          <span>{t('adminPortal.logout')}</span>
-        </button>
-      </div>
-
-      {activeTab === 'metrics' && (
-        failed ? <Retry retry={reload} message={t('adminPortal.failedToLoadConfig')} /> :
-          <Suspense fallback={<Loading />}>{metricsEnabled ? <Metrics /> : <Loading />}</Suspense>
-      )}
-      {activeTab === 'albums' && <AdminAlbums user={user} setMessage={setMessage} />}
-      {activeTab === 'config' && <AdminSettings setMessage={setMessage} />}
-      {activeTab === 'profile' && (
-        <div className="admin-content">
-          <ProfileSection setMessage={setMessage} />
-        </div>
-      )}
-
-      <div className="galleria-footer">
-        <span className="footer-text">
-          <a href="https://galleria.website" target="_blank" rel="noopener noreferrer" className="footer-galleria-link">
-            Galleria
-          </a>
-          {' '}v{packageJson.version}
-        </span>
-      </div>
-    </>
-  );
-}
+import {
+  trackLoginSucceeded,
+  trackLogout,
+  trackAdminTabChange,
+} from '../../utils/analytics';
+import { useSSEToaster } from '../../contexts/SSEToasterContext';
+import { getActiveTab } from '../../utils/adminHelpers';
+import {
+  LogoutIcon,
+  ImageIcon,
+  BarChartIcon,
+  SettingsIcon,
+  UserIcon
+} from '../icons/';
+import packageJson from '../../../../package.json';
+import { error as logError, info } from '../../utils/logger';
+import { useTranslation } from 'react-i18next';
 
 export default function AdminPortal() {
   const { t } = useTranslation();
   const navigate = useNavigate();
   const location = useLocation();
-  const { user, isLoading, availableAuthMethods, checkAuth } = useAuth();
-  const [messages, setMessages] = useState<(Message & { id: number })[]>([]);
-  const [promptFor, setPromptFor] = useState<number | null>(null);
-  const messageTimers = useRef(new Set<number>());
-  const lastNotice = useRef<string | null>(null);
-  const loginPath = location.pathname.startsWith('/admin/login');
+  const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [cssLoaded, setCssLoaded] = useState(false);
+  const sseToaster = useSSEToaster();
 
-  const removeMessage = useCallback((id: number) => {
-    window.clearTimeout(id);
-    messageTimers.current.delete(id);
-    setMessages(prev => prev.filter(message => message.id !== id));
-  }, []);
-
-  const addMessage = useCallback((message: Message) => {
-    const id = window.setTimeout(() => removeMessage(id), 5000);
-    messageTimers.current.add(id);
-    setMessages(prev => [{ ...message, id }, ...prev]);
-  }, [removeMessage]);
-
+  // Helper to determine if animated background should be shown
+  const shouldShowAnimatedBg = () => {
+    return branding.enableAnimatedBackground !== false;
+  };
+  
+  // Redirect to /admin/albums after successful login
   useEffect(() => {
-    const timers = messageTimers.current;
-    return () => {
-      for (const id of timers) window.clearTimeout(id);
-      timers.clear();
-    };
-  }, []);
-
-  useEffect(() => {
-    if (isLoading) return;
-    if (user && loginPath) {
+    if (authStatus?.authenticated && location.pathname.startsWith('/admin/login')) {
       navigate('/admin/albums', { replace: true });
-    } else if (!user && !loginPath) {
-      navigate({ pathname: '/admin/login', search: location.search }, { replace: true });
     }
-  }, [user, loginPath, isLoading, location.search, navigate]);
+  }, [authStatus, location.pathname, navigate]);
 
+  // Redirect unauthenticated users to login
   useEffect(() => {
-    if (!loginPath || isLoading || lastNotice.current === location.key) return;
-    const params = new URLSearchParams(location.search);
-    const message = params.get('message');
-    if (message !== 'signup-complete' && message !== 'password-reset-complete') return;
-    lastNotice.current = location.key;
-    addMessage({
-      type: 'success',
-      text: message === 'signup-complete'
-        ? t('inviteSignup.success', 'Account created. You can now sign in.')
-        : t('passwordResetComplete.successMessage'),
-    });
-    params.delete('message');
-    navigate({ pathname: location.pathname, search: params.toString() }, { replace: true });
-  }, [addMessage, isLoading, location, loginPath, navigate, t]);
+    if (authStatus === null && !loading) {
+      const path = location.pathname;
+      if (!path.startsWith('/admin/login') && path.startsWith('/admin/')) {
+        navigate('/admin/login', { replace: true });
+      }
+    }
+  }, [location.pathname, authStatus, navigate, loading]);
+  
+  // Aggressively load CSS in dev mode
+  useEffect(() => {
+    const loadCSS = async () => {
+      try {
+        // Only import AdminPortal.css - other components import their own CSS
+        await import('./AdminPortal.css');
+        
+        // Wait for browser to process and apply styles
+        await new Promise(resolve => requestAnimationFrame(resolve));
+        
+        info('✅ Admin CSS loaded');
+      } catch (err) {
+        logError('Failed to load CSS:', err);
+      } finally {
+        setCssLoaded(true);
+      }
+    };
+    
+    loadCSS();
+  }, []);
+  
+  // Determine active tab from URL
+  const activeTab = getActiveTab(location.pathname);
+  
+  // Shared state
+  const [externalLinks, setExternalLinks] = useState<ExternalLink[]>([]);
+  const [branding, setBranding] = useState<BrandingConfig>({
+    siteName: '',
+    avatarPath: '',
+    headerAvatarPath: '/photos/avatar-header.webp',
+    avatarCacheBust: 0,
+    primaryColor: '#4ade80',
+    secondaryColor: '#22c55e',
+    metaDescription: '',
+    metaKeywords: '',
+    faviconPath: '',
+    shuffleHomepage: true,
+    photoLicense: 'cc-by',
+    language: 'en',
+    enableAnimatedBackground: true
+  });
+  const [albums, setAlbums] = useState<Album[]>([]);
+  const [folders, setFolders] = useState<AlbumFolder[]>([]);
+  const [messages, setMessages] = useState<Array<{ id: number; type: 'success' | 'error'; text: string }>>([]);
+  const [showSecurityPrompt, setShowSecurityPrompt] = useState(false);
+  const [metricsEnabled, setMetricsEnabled] = useState(false);
+  const [availableAuthMethods, setAvailableAuthMethods] = useState({
+    google: false,
+    passkey: false,
+    password: false,
+  });
 
-  const handleLoginSuccess = async () => {
-    const next = await checkAuth();
-    if (!next.authenticated || !next.user) throw new Error('Unable to verify sign-in');
-    if (shouldPrompt(next.user)) setPromptFor(next.user.id);
-    trackLoginSucceeded();
+  // Helper to add a new message
+  const addMessage = (message: { type: 'success' | 'error'; text: string }) => {
+    const newMessage = { ...message, id: Date.now() + Math.random() };
+    setMessages(prev => [newMessage, ...prev]); // Add to beginning (newest on top)
+    
+    // Auto-dismiss after 5 seconds
+    setTimeout(() => {
+      setMessages(prev => prev.filter(m => m.id !== newMessage.id));
+    }, 5000);
   };
 
-  return (
-    <div className="admin-portal">
-      <div className="admin-container">
-        {isLoading ? <Loading /> : user ? (
-          <AdminWorkspace key={`${user.id}:${user.role}`} user={user} setMessage={addMessage} />
-        ) : (
+  // Helper to remove a specific message
+  const removeMessage = (id: number) => {
+    setMessages(prev => prev.filter(m => m.id !== id));
+  };
+
+  // Check for running jobs on mount to ensure SSE toaster appears if jobs are running
+  useEffect(() => {
+    const checkForRunningJobs = async () => {
+      try {
+        // Check AI titles job
+        const titlesRes = await fetch(`${API_URL}/api/ai-titles/status`, {
+          credentials: "include",
+        });
+        if (titlesRes.ok) {
+          const titlesStatus = await titlesRes.json();
+          if (titlesStatus.running && !titlesStatus.isComplete) {
+            info("[AdminPortal] Found running titles job, ensuring toaster visibility");
+            sseToaster.setGeneratingTitles(true);
+          }
+        }
+
+        // Check optimization job
+        const optRes = await fetch(`${API_URL}/api/image-optimization/status`, {
+          credentials: "include",
+        });
+        if (optRes.ok) {
+          const optStatus = await optRes.json();
+          if (optStatus.running && !optStatus.isComplete) {
+            info("[AdminPortal] Found running optimization job, ensuring toaster visibility");
+            sseToaster.setIsOptimizationRunning(true);
+          }
+        }
+      } catch (err) {
+        logError("[AdminPortal] Failed to check for running jobs:", err);
+      }
+    };
+
+    // Only check if no jobs are currently showing (to avoid interfering with active jobs)
+    if (!sseToaster.generatingTitles && !sseToaster.isOptimizationRunning) {
+      checkForRunningJobs();
+    }
+  }, []);
+
+  // Check authentication on mount
+  useEffect(() => {
+    fetch(`${API_URL}/api/auth/status`, {
+      credentials: 'include',
+    })
+      .then((res) => {
+        // Check for rate limiting
+        if (res.status === 429) {
+          if ((window as any).handleRateLimit) {
+            (window as any).handleRateLimit();
+          }
+          throw new Error('Rate limited');
+        }
+        return res.json();
+      })
+      .then((data) => {
+        setAuthStatus(data);
+        if (data.authenticated) {
+          // Track admin portal access
+          trackLoginSucceeded(data.user?.email, data.user?.name);
+          loadExternalLinks();
+          loadBranding();
+          loadAlbums();
+          checkMetricsEnabled();
+        } else {
+          // Set available auth methods from auth status
+          setAvailableAuthMethods(data.availableAuthMethods || {
+            google: false,
+            passkey: false,
+            password: false,
+          });
+        }
+        setLoading(false);
+      })
+      .catch((err) => {
+        logError('Failed to check auth status:', err);
+        setLoading(false);
+      });
+  }, []);
+  
+  // Check for success messages in URL params and show toast
+  useEffect(() => {
+    const params = new URLSearchParams(location.search);
+    const message = params.get('message');
+    
+    if (message === 'signup-complete') {
+      addMessage({ type: 'success', text: '✓ Account created successfully! You can now sign in.' });
+      // Clean up URL
+      const newUrl = window.location.pathname;
+      window.history.replaceState({}, '', newUrl);
+    } else if (message === 'password-reset-complete') {
+      addMessage({ type: 'success', text: '✓ Password reset successfully! You can now sign in with your new password.' });
+      // Clean up URL
+      const newUrl = window.location.pathname;
+      window.history.replaceState({}, '', newUrl);
+    }
+  }, [location.search]);
+
+  // Check if OpenObserve analytics is enabled
+  const checkMetricsEnabled = useCallback(async () => {
+    try {
+      const res = await fetch(`${API_URL}/api/config`, {
+        credentials: 'include',
+      });
+      if (res.ok) {
+        const config = await res.json();
+        const isEnabled = config?.analytics?.openobserve?.enabled === true;
+        info('[AdminPortal] Metrics enabled check:', isEnabled);
+        setMetricsEnabled(isEnabled);
+      }
+    } catch (err) {
+      logError('Failed to check metrics config:', err);
+    }
+  }, []);
+
+
+  // Listen for config updates (triggered after restart)
+  useEffect(() => {
+    const handleConfigUpdate = () => {
+      info('[AdminPortal] Config update detected, reloading metrics status...');
+      checkMetricsEnabled();
+    };
+
+    window.addEventListener('config-updated', handleConfigUpdate);
+    return () => window.removeEventListener('config-updated', handleConfigUpdate);
+  }, [checkMetricsEnabled]);
+
+  // Track tab changes
+  useEffect(() => {
+    if (authStatus?.authenticated) {
+      trackAdminTabChange(activeTab);
+    }
+  }, [activeTab, authStatus]);
+
+  // Redirect admins from profile to settings
+  useEffect(() => {
+    if (activeTab === 'profile' && authStatus?.user?.role === 'admin') {
+      navigate('/admin/settings');
+    }
+  }, [activeTab, authStatus, navigate]);
+
+  // Load branding and links when switching to Settings tab
+  useEffect(() => {
+    if (activeTab === 'config' && authStatus?.authenticated) {
+      info('[AdminPortal] Settings tab active, loading branding and links');
+      loadBranding();
+      loadExternalLinks();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeTab, authStatus]);
+
+  // Redirect from metrics if it's disabled
+  useEffect(() => {
+    if (activeTab === 'metrics' && !metricsEnabled && authStatus?.authenticated) {
+      navigate('/admin');
+    }
+  }, [activeTab, metricsEnabled, authStatus, navigate]);
+
+  // Check if user needs security setup after fresh login
+  useEffect(() => {
+    const freshLogin = location.state?.freshLogin;
+    const dismissed = localStorage.getItem('security-setup-dismissed') === 'true';
+    
+    info('[Security Prompt] Check:', {
+      freshLogin,
+      dismissed,
+      authenticated: authStatus?.authenticated,
+      hasUser: !!authStatus?.user,
+      user: authStatus?.user,
+      locationState: location.state,
+    });
+    
+    if (freshLogin && authStatus?.authenticated && authStatus?.user && !dismissed) {
+      // Check if user has MFA or passkey set up
+      const user = authStatus.user;
+      const hasMFA = user.mfa_enabled === true;
+      const hasPasskey = user.passkey_enabled === true;
+      
+      // Only show prompt if user signed in with credentials (not Google OAuth) and has no MFA/passkey
+      const authMethods = user.auth_methods || [];
+      const isCredentialUser = authMethods.includes('credentials');
+      const isGoogleUser = authMethods.includes('google');
+      
+      info('[Security Prompt] User security status:', {
+        hasMFA,
+        hasPasskey,
+        authMethods,
+        isCredentialUser,
+        isGoogleUser,
+        shouldShow: isCredentialUser && !isGoogleUser && !hasMFA && !hasPasskey,
+      });
+      
+      if (isCredentialUser && !isGoogleUser && !hasMFA && !hasPasskey) {
+        info('[Security Prompt] Showing prompt!');
+        setShowSecurityPrompt(true);
+      }
+      
+      // Clear the freshLogin state so prompt doesn't show again on navigation
+      navigate(location.pathname, { replace: true, state: {} });
+    }
+  }, [authStatus, location.state, navigate, location.pathname]);
+
+  // Define loadAlbums early so it can be used in other hooks
+  const loadAlbums = useCallback(async () => {
+    try {
+      const res = await fetch(`${API_URL}/api/albums`, {
+        credentials: 'include',
+      });
+      const data = await res.json();
+      
+      // New API format: { albums: [...], folders: [...] }
+      // Handle backward compatibility with old array format
+      if (Array.isArray(data)) {
+        // Old format (array of albums)
+        const albumsList: Album[] = data.map((album: string | { name: string; published: boolean }) => {
+          if (typeof album === 'string') {
+            return { name: album, published: true };
+          }
+          return album;
+        });
+        setAlbums(albumsList);
+        setFolders([]);
+      } else {
+        // New format (object with albums and folders)
+        setAlbums(data.albums || []);
+        setFolders(data.folders || []);
+      }
+    } catch (err) {
+      logError('Failed to load albums:', err);
+    }
+  }, []); // Empty deps - only depends on setState functions which are stable
+
+  // Listen for albums-updated events from AlbumsManager
+  useEffect(() => {
+    const handleAlbumsUpdated = (event: Event) => {
+      const customEvent = event as CustomEvent;
+      // Don't reload if the event came from AlbumsManager drag operations
+      // AlbumsManager already has the optimistic state
+      if (customEvent.detail?.skipReload) {
+        info('📢 AdminPortal: albums-updated event received, skipping reload (optimistic update)');
+        return;
+      }
+      info('📢 AdminPortal: albums-updated event received, reloading albums...');
+      loadAlbums();
+    };
+
+    window.addEventListener('albums-updated', handleAlbumsUpdated);
+    
+    return () => {
+      window.removeEventListener('albums-updated', handleAlbumsUpdated);
+    };
+  }, [loadAlbums]); // Added loadAlbums to dependencies to fix stale closure
+
+  const loadExternalLinks = async () => {
+    try {
+      const res = await fetch(`${API_URL}/api/external-links`, {
+        credentials: 'include',
+      });
+      const data = await res.json();
+      info('[AdminPortal] Loaded external links from API:', data);
+      const linksData = data.links || [];
+      info('[AdminPortal] Setting externalLinks state to:', linksData);
+      setExternalLinks(linksData);
+    } catch (err) {
+      logError('Failed to load external links:', err);
+    }
+  };
+
+  const loadBranding = async () => {
+    try {
+      const res = await fetch(`${API_URL}/api/branding`, {
+        credentials: 'include',
+      });
+      const data = await res.json();
+      info('[AdminPortal] Loaded branding data from API:', data);
+      // Ensure all values are set (not undefined)
+      const brandingData = {
+        siteName: data.siteName || '',
+        avatarPath: data.avatarPath || '',
+        headerAvatarPath: data.headerAvatarPath || '/photos/avatar-header.webp',
+        avatarCacheBust: data.avatarCacheBust || 0,
+        primaryColor: data.primaryColor || '#4ade80',
+        secondaryColor: data.secondaryColor || '#22c55e',
+        metaDescription: data.metaDescription || '',
+        metaKeywords: data.metaKeywords || '',
+        faviconPath: data.faviconPath || '',
+        shuffleHomepage: data.shuffleHomepage ?? true,
+        photoLicense: data.photoLicense || 'cc-by',
+        language: data.language || 'en',
+        enableAnimatedBackground: data.enableAnimatedBackground ?? true,
+        headerTheme: data.headerTheme || 'light',
+        headerBackgroundColor: data.headerBackgroundColor || '#e7e7e7',
+        headerTextColor: data.headerTextColor || '#1e1e1e',
+        headerOpacity: data.headerOpacity ?? 1,
+        headerBlur: data.headerBlur ?? 0,
+        headerBorderColor: data.headerBorderColor || '#1e1e1e',
+        headerBorderOpacity: data.headerBorderOpacity ?? 0.2,
+        headerDropdownTheme: data.headerDropdownTheme || 'light',
+        photoGridTheme: data.photoGridTheme || 'dark',
+        customCSS: data.customCSS || '',
+        gridColumns0: data.gridColumns0,
+        gridColumns600: data.gridColumns600,
+        gridColumns900: data.gridColumns900,
+        gridColumns1200: data.gridColumns1200,
+        gridColumns1600: data.gridColumns1600
+      };
+      info('[AdminPortal] Setting branding state to:', brandingData);
+      setBranding(brandingData);
+    } catch (err) {
+      logError('Failed to load branding config:', err);
+    }
+  };
+
+
+  // Handle successful login
+  const handleLoginSuccess = async () => {
+    // Refresh auth status
+    const authRes = await fetch(`${API_URL}/api/auth/status`, {
+      credentials: 'include',
+    });
+    
+    if (authRes.ok) {
+      const authData = await authRes.json();
+      setAuthStatus(authData);
+      
+      // Load albums after successful login
+      loadAlbums();
+      
+      // Check if user needs security setup
+      const dismissed = localStorage.getItem('security-setup-dismissed') === 'true';
+      const user = authData.user;
+      
+      if (user && !dismissed) {
+        const hasMFA = user.mfa_enabled === true;
+        const hasPasskey = user.passkey_enabled === true;
+        const authMethods = user.auth_methods || [];
+        const isCredentialUser = authMethods.includes('credentials');
+        const isGoogleUser = authMethods.includes('google');
+        
+        if (isCredentialUser && !isGoogleUser && !hasMFA && !hasPasskey) {
+          setShowSecurityPrompt(true);
+        }
+      }
+    } else {
+      window.location.reload();
+    }
+  };
+
+  if (loading || !cssLoaded) {
+    return (
+      <div className={`admin-portal ${shouldShowAnimatedBg() ? 'animated-bg' : ''}`}>
+        <div className="admin-container">
+          <div className="loading-container loading-container-full">
+            <div className="loading-spinner"></div>
+            <p>{!cssLoaded ? t('adminPortal.loadingStyles') : t('adminPortal.loadingSettings')}</p>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (!authStatus?.authenticated) {
+    return (
+      <div className={`admin-portal ${shouldShowAnimatedBg() ? 'animated-bg' : ''}`}>
+        <div className="admin-container">
           <LoginForm
-            availableAuthMethods={availableAuthMethods ?? { google: false, passkey: false, password: false }}
+            availableAuthMethods={availableAuthMethods}
             onLoginSuccess={handleLoginSuccess}
           />
-        )}
-        {user && promptFor === user.id && (
-          <SecuritySetupPrompt
-            userId={user.id}
-            onComplete={async () => {
-              setPromptFor(null);
-              await checkAuth();
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className={`admin-portal ${shouldShowAnimatedBg() ? 'animated-bg' : ''}`}>
+      <div className="admin-container">
+        <div className="admin-header">
+          <button
+            className="btn-logout"
+            style={{ display: 'inline-flex', alignItems: 'center' }}
+            onClick={async (e) => {
+              e.preventDefault();
+              try {
+                trackLogout(authStatus?.user?.email);
+              } catch (err) {
+                logError('Analytics error:', err);
+              }
+              
+              // Call logout endpoint and wait for it to complete
+              try {
+                await fetch(`${API_URL}/api/auth/logout`, {
+                  method: 'POST',
+                  credentials: 'include',
+                });
+              } catch (err) {
+                logError('Logout error:', err);
+              }
+              
+              // Navigate to homepage after logout completes
+              window.location.href = '/';
             }}
-            onDismiss={() => setPromptFor(null)}
-          />
-        )}
+          >
+            <LogoutIcon width="18" height="18" style={{ marginRight: '8px' }} />
+            {t('adminPortal.logout')}
+          </button>
+          <div className="admin-tabs">
+            <button
+              className={`tab-button ${activeTab === 'albums' ? 'active' : ''}`}
+              onClick={() => navigate('/admin/albums')}
+            >
+              <ImageIcon width="20" height="20" style={{ marginRight: '8px' }} />
+              {t('adminPortal.albums')}
+            </button>
+            {metricsEnabled && (
+              <button
+                className={`tab-button ${activeTab === 'metrics' ? 'active' : ''}`}
+                onClick={() => navigate('/admin/metrics')}
+              >
+                <BarChartIcon width="20" height="20" style={{ marginRight: '8px' }} />
+                {t('adminPortal.metrics')}
+              </button>
+            )}
+            {/* Show Settings tab only for admins, Profile tab for viewers/managers */}
+            {authStatus?.user?.role === 'admin' ? (
+              <button
+                className={`tab-button ${activeTab === 'config' ? 'active' : ''}`}
+                onClick={() => navigate('/admin/settings')}
+              >
+                <SettingsIcon width="20" height="20" style={{ marginRight: '8px' }} />
+                {t('adminPortal.settings')}
+              </button>
+            ) : (
+              <button
+                className={`tab-button ${activeTab === 'profile' ? 'active' : ''}`}
+                onClick={() => navigate('/admin/profile')}
+              >
+                <UserIcon width="20" height="20" style={{ marginRight: '8px' }} />
+                {t('adminPortal.profile')}
+              </button>
+            )}
+          </div>
+        </div>
+
         <div className="toast-container">
-          {messages.map(message => (
-            <div key={message.id} role={message.type === 'error' ? 'alert' : 'status'} className={`toast toast-${message.type}`}>
+          {messages.map((message) => (
+            <div 
+              key={message.id} 
+              className={`toast toast-${message.type}`}
+            >
               <div className="toast-content">
-                <span className="toast-icon" aria-hidden="true">{message.type === 'success' ? '✓' : '⚠'}</span>
+                <span className="toast-icon">
+                  {message.type === 'success' ? '✓' : '⚠'}
+                </span>
                 <span className="toast-text">{message.text}</span>
-                <button type="button" className="toast-close" onClick={() => removeMessage(message.id)} aria-label={t('common.dismiss')}>
+                <button 
+                  className="toast-close"
+                  onClick={() => removeMessage(message.id)}
+                  aria-label="Close notification"
+                >
                   ×
                 </button>
               </div>
             </div>
           ))}
+        </div>
+
+        {activeTab === 'metrics' && metricsEnabled && (
+          <Metrics />
+        )}
+
+        {activeTab === 'albums' && (
+          <AlbumsManager
+            albums={albums}
+            folders={folders}
+            loadAlbums={loadAlbums}
+            setMessage={addMessage}
+            userRole={(authStatus?.user?.role as 'admin' | 'manager' | 'viewer') || 'viewer'}
+          />
+        )}
+
+        {activeTab === 'config' && authStatus?.user?.role === 'admin' && (
+          <ConfigManagerV2
+            setMessage={addMessage}
+            branding={branding}
+            setBranding={setBranding}
+            loadBranding={loadBranding}
+            externalLinks={externalLinks}
+            setExternalLinks={setExternalLinks}
+          />
+        )}
+
+        {activeTab === 'profile' && authStatus?.user?.role !== 'admin' && (
+          <div className="admin-content">
+            <ProfileSection setMessage={addMessage} />
+          </div>
+        )}
+
+        {/* Security Setup Prompt Modal */}
+        {showSecurityPrompt && (
+          <SecuritySetupPrompt
+            onComplete={async () => {
+              // Refresh auth status to get updated MFA status
+              const authRes = await fetch(`${API_URL}/api/auth/status`, {
+                credentials: 'include',
+              });
+              
+              if (authRes.ok) {
+                const authData = await authRes.json();
+                setAuthStatus(authData);
+              }
+              
+              setShowSecurityPrompt(false);
+            }}
+            onDismiss={() => setShowSecurityPrompt(false)}
+          />
+        )}
+
+        {/* Powered by Galleria Footer */}
+        <div className="galleria-footer">
+          <span className="footer-text">
+            <a 
+              href="https://galleria.website" 
+              target="_blank" 
+              className="footer-galleria-link"
+            >
+              Galleria
+            </a>
+            {' '}v{packageJson.version}
+          </span>
         </div>
       </div>
     </div>

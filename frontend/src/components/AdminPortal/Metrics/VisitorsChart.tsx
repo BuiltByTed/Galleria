@@ -43,7 +43,7 @@ const VisitorsChart: React.FC<VisitorsChartProps> = ({ data, loading, secondaryC
             const localDate = new Date(parseInt(year), parseInt(month) - 1, parseInt(day));
             return {
               ...point,
-              formattedDate: localDate.toLocaleDateString(undefined, {
+              formattedDate: localDate.toLocaleDateString('en-US', { 
                 month: 'short', 
                 day: 'numeric' 
               })
@@ -81,7 +81,7 @@ const VisitorsChart: React.FC<VisitorsChartProps> = ({ data, loading, secondaryC
             }}
             labelStyle={{ color: '#f9fafb', fontWeight: 600 }}
             itemStyle={{ color: secondaryColor }}
-            formatter={(value) => [value ?? 0, t('metrics.charts.visitors')]}
+            formatter={(value: number) => [value, t('metrics.charts.visitors')]}
           />
           <Area 
             type="linear" 
@@ -90,7 +90,7 @@ const VisitorsChart: React.FC<VisitorsChartProps> = ({ data, loading, secondaryC
             strokeWidth={3}
             fillOpacity={1}
             fill="url(#colorVisitors)"
-            isAnimationActive={false}
+            animationDuration={1000}
           />
         </AreaChart>
       </ResponsiveContainer>

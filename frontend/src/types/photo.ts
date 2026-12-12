@@ -21,7 +21,7 @@ export interface Photo {
     modified: string;
     size: number;
   };
-  exif?: Record<string, unknown>;
+  exif?: any;
   // Error states for post-upload processing
   optimizationError?: string;
   aiError?: string;

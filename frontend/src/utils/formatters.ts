@@ -1,35 +1,45 @@
-/** Render invalid or unavailable values consistently in the gallery and metrics panel. */
-export function formatFileSize(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes < 0) return '—';
-  if (bytes < 1024) return `${bytes} B`;
-  const units = ['KB', 'MB', 'GB', 'TB'];
-  let size = bytes / 1024;
-  let index = 0;
-  while (size >= 1024 && index < units.length - 1) {
-    size /= 1024;
-    index++;
-  }
-  return `${size.toFixed(1)} ${units[index]}`;
-}
+/**
+ * Utility functions for formatting values
+ */
 
-export const formatNumber = (num: number): string => Number.isFinite(num) ? num.toLocaleString() : '—';
+/**
+ * Format file size in bytes to human-readable string
+ */
+export const formatFileSize = (bytes: number): string => {
+  if (bytes < 1024) return bytes + ' B';
+  if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB';
+  return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
+};
 
-/** Metrics durations are measured in milliseconds. */
-export function formatDuration(ms: number): string {
-  if (!Number.isFinite(ms) || ms < 0) return '—';
+/**
+ * Format number with locale-specific thousands separators
+ */
+export const formatNumber = (num: number): string => {
+  return num.toLocaleString();
+};
+
+/**
+ * Format duration in milliseconds to human-readable string
+ */
+export const formatDuration = (ms: number): string => {
   const totalSeconds = Math.floor(ms / 1000);
   const hours = Math.floor(totalSeconds / 3600);
   const minutes = Math.floor((totalSeconds % 3600) / 60);
   const seconds = totalSeconds % 60;
-  if (hours > 0) return `${hours}h ${minutes}m`;
-  if (minutes > 0) return `${minutes}m ${seconds}s`;
-  return `${seconds}s`;
-}
 
-export function formatDate(dateString: string): string {
-  // SQLite CURRENT_TIMESTAMP is UTC but lacks the ISO timezone suffix.
-  const serialized = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(dateString)
-    ? dateString.replace(' ', 'T') + 'Z' : dateString;
-  const date = new Date(serialized);
-  return Number.isNaN(date.getTime()) ? '—' : date.toLocaleString();
-}
+  if (hours > 0) {
+    return `${hours}h ${minutes}m`;
+  } else if (minutes > 0) {
+    return `${minutes}m ${seconds}s`;
+  } else {
+    return `${seconds}s`;
+  }
+};
+
+/**
+ * Format date to locale-specific string
+ */
+export const formatDate = (dateString: string): string => {
+  return new Date(dateString).toLocaleString();
+};
+

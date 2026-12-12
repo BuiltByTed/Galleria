@@ -1,113 +1,128 @@
-import { useState } from 'react';
+/**
+ * Push Notifications Settings Page
+ */
+
+import { useState, useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
-import { useNavigate } from 'react-router-dom';
-import { ModalDialog } from '../../ModalDialog';
-import { ConfigLoading, SettingsForm } from '../components/SettingsForm';
+import { API_URL } from '../../../../config';
+import Breadcrumbs from '../components/Breadcrumbs';
 import PushNotificationsSettings from '../components/PushNotificationsSettings';
-import PushNotificationStatus from '../components/PushNotificationStatus';
-import { maskSecret, useConfig, useConfigSave } from '../utils/configHelpers';
-import { notificationsRequest } from '../utils/pushSubscription';
-import type { PushConfig, SectionProps } from '../types';
+import { ConfigData } from '../types';
+import { error } from '../../../../utils/logger';
 
-const emptyPush: PushConfig = { enabled: false, vapidPublicKey: '', vapidPrivateKey: '', vapidSubject: '' };
+interface PushNotificationsPageProps {
+  setMessage: (message: { type: 'success' | 'error'; text: string }) => void;
+}
 
-export default function PushNotificationsPage({ setMessage }: SectionProps) {
+const PushNotificationsPage: React.FC<PushNotificationsPageProps> = ({ setMessage }) => {
   const { t } = useTranslation();
-  const navigate = useNavigate();
-  const { config, setConfig, originalConfig, setOriginalConfig, loadFailed, retry } = useConfig();
-  const { save, saving } = useConfigSave(setMessage);
-  const [generating, setGenerating] = useState(false);
-  const [confirming, setConfirming] = useState(false);
-  if (!config || !originalConfig) return <ConfigLoading loadFailed={loadFailed} retry={retry} />;
+  const [config, setConfig] = useState<ConfigData | null>(null);
+  const [originalConfig, setOriginalConfig] = useState<ConfigData | null>(null);
+  const [savingSection, setSavingSection] = useState<string | null>(null);
+  const [actionButtons, setActionButtons] = useState<React.ReactNode>(null);
 
-  const push = config.pushNotifications ?? emptyPush;
-  const original = originalConfig.pushNotifications ?? emptyPush;
-  const dirty = JSON.stringify(push) !== JSON.stringify(original);
-  const busy = saving || generating;
+  useEffect(() => {
+    loadConfig();
+  }, []);
 
-  const commit = (value: PushConfig) => {
-    const saved = { ...config, pushNotifications: { ...value, vapidPrivateKey: maskSecret(value.vapidPrivateKey) } };
-    setConfig(saved);
-    setOriginalConfig(saved);
-  };
-
-  const generate = async () => {
-    if (busy) return;
-    setGenerating(true);
+  const loadConfig = async () => {
     try {
-      const data = await notificationsRequest('generate-keys', { expectedPublicKey: original.vapidPublicKey || '' });
-      if (!data.publicKey || !data.privateKey || !data.vapidSubject) throw new Error();
-      // The server saves the keys and enables notifications in the same operation.
-      commit({
-        enabled: true,
-        vapidPublicKey: data.publicKey,
-        vapidPrivateKey: data.privateKey,
-        vapidSubject: data.vapidSubject,
+      const res = await fetch(`${API_URL}/api/config`, {
+        credentials: 'include',
       });
-      setMessage({ type: 'success', text: t('settings.saved', { section: t('settings.pushNotifications.title') }) });
-    } catch {
-      setMessage({ type: 'error', text: t('notifications.settings.errorGenerateKeys') });
-    } finally {
-      setGenerating(false);
-      setConfirming(false);
+
+      if (res.ok) {
+        const data = await res.json();
+        setConfig(data);
+        setOriginalConfig(structuredClone(data));
+      } else {
+        setMessage({ type: 'error', text: 'Failed to load configuration' });
+      }
+    } catch (err) {
+      error('Failed to load config:', err);
+      setMessage({ type: 'error', text: 'Failed to load configuration' });
     }
   };
 
-  const persist = async (next: PushConfig) => {
-    // A subject or enabled change must never overwrite a concurrent key rotation.
-    const patch: Partial<PushConfig> = {};
-    if (next.enabled !== original.enabled) patch.enabled = next.enabled;
-    if (next.vapidSubject !== original.vapidSubject) patch.vapidSubject = next.vapidSubject;
-    if (next.vapidPrivateKey !== original.vapidPrivateKey) patch.vapidPrivateKey = next.vapidPrivateKey;
-    if (await save({ pushNotifications: patch }, t('settings.pushNotifications.title'))) commit(next);
+  const updateConfig = (path: string[], value: any) => {
+    if (!config) return;
+    const newConfig = structuredClone(config);
+    let current: any = newConfig;
+    for (let i = 0; i < path.length - 1; i++) {
+      if (!current[path[i]]) {
+        current[path[i]] = {};
+      }
+      current = current[path[i]];
+    }
+    current[path[path.length - 1]] = value;
+    setConfig(newConfig);
   };
 
+  const handleSaveSection = async (sectionName: string) => {
+    if (!config) return;
+    setSavingSection(sectionName);
+
+    try {
+      const res = await fetch(`${API_URL}/api/config`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify(config),
+      });
+
+      if (res.ok) {
+        setMessage({ type: 'success', text: `${sectionName} settings saved successfully` });
+        setOriginalConfig(structuredClone(config));
+      } else {
+        const errorData = await res.json().catch(() => ({ error: 'Unknown error' }));
+        setMessage({ type: 'error', text: errorData.error || 'Failed to save settings' });
+      }
+    } catch (err) {
+      const errorMessage = err instanceof Error ? err.message : 'Error saving settings';
+      setMessage({ type: 'error', text: errorMessage });
+      error('Failed to save config:', err);
+    } finally {
+      setSavingSection(null);
+    }
+  };
+
+  if (!config) {
+    return (
+      <div className="settings-page">
+        <div className="loading-container">
+          <div className="loading-spinner"></div>
+          <p>Loading settings...</p>
+        </div>
+      </div>
+    );
+  }
+
   return (
-    <>
-      <SettingsForm section="pushNotifications" dirty={dirty} saving={busy}
-        onCancel={() => setConfig(originalConfig)} onSave={() => persist(push)}
-        actions={original.enabled && (
-          <button type="button" className="btn-secondary" disabled={busy || dirty}
-            onClick={() => navigate('/admin/settings/push-notifications/events')}>
-            {t('notifications.settings.configureEvents')}
-          </button>
-        )}
-      >
-        {original.enabled && original.vapidPublicKey && (
-          <PushNotificationStatus key={original.vapidPublicKey + original.vapidSubject} setMessage={setMessage} />
-        )}
-        <PushNotificationsSettings
-          push={push}
-          generating={generating}
-          dirty={dirty}
-          onChange={next => setConfig({ ...config, pushNotifications: next })}
-          onToggle={() => {
-            if (!push.enabled && (!push.vapidPublicKey || !push.vapidPrivateKey)) {
-              if (push.vapidPublicKey || push.vapidPrivateKey) setConfirming(true);
-              else generate();
-            } else {
-              persist({ ...push, enabled: !push.enabled });
-            }
-          }}
-          onRegenerate={() => setConfirming(true)}
-        />
-      </SettingsForm>
-      {confirming && (
-        <ModalDialog title={t('notifications.settings.confirmTitle')} onClose={() => setConfirming(false)}
-          busy={busy} maxWidth={500}>
-          <div className="generic-modal-content">
-            <p>{t('notifications.settings.generateKeysWarning')}</p>
-            <div className="section-button-group">
-              <button type="button" disabled={busy} className="btn-secondary" onClick={() => setConfirming(false)}>
-                {t('common.cancel')}
-              </button>
-              <button type="button" disabled={busy} className="btn-primary" onClick={generate}>
-                {t('notifications.settings.confirmGenerate')}
-              </button>
-            </div>
-          </div>
-        </ModalDialog>
-      )}
-    </>
+    <div className="settings-page">
+      <div className="settings-page-header">
+        <h2 className="settings-page-title">{t('settings.pushNotifications.title')}</h2>
+        <p className="settings-page-description">
+          {t('settings.pushNotifications.pageDescription')}
+        </p>
+      </div>
+
+      <Breadcrumbs 
+        section={t('settings.pushNotifications.title')}
+        actions={actionButtons}
+      />
+
+      <PushNotificationsSettings
+        config={config}
+        originalConfig={originalConfig!}
+        updateConfig={updateConfig}
+        savingSection={savingSection}
+        onSave={handleSaveSection}
+        setMessage={setMessage}
+        setActionButtons={setActionButtons}
+      />
+    </div>
   );
-}
+};
+
+export default PushNotificationsPage;
+

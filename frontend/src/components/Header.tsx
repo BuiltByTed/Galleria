@@ -1,17 +1,31 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+/**
+ * Header component that contains the site branding and navigation.
+ * Includes:
+ * - Avatar and site name (branding)
+ * - Albums dropdown
+ * - Links dropdown
+ * - Current album title display
+ */
+
+import { useState, useEffect, useMemo, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { Link, useLocation, useNavigate } from "react-router-dom";
-import { API_URL } from "../config";
-import { useAuth } from "../contexts/AuthContext";
-import {
-  trackAlbumNavigation, trackExternalLinkClick, trackDropdownOpen,
-  trackDropdownClose, trackLogout,
-} from "../utils/analytics";
-import { error } from "../utils/logger";
-import {
-  ChevronRightIcon, DropdownArrowIcon, EditIcon, ImageIcon, LinkIcon, LockIcon, LogoutIcon,
-} from "./icons";
 import "./Header.css";
+import { API_URL } from "../config";
+import {
+  trackAlbumNavigation,
+  trackExternalLinkClick,
+  trackDropdownOpen,
+  trackDropdownClose
+} from "../utils/analytics";
+import {
+  EditIcon,
+  DropdownArrowIcon,
+  LockIcon,
+  ChevronRightIcon,
+  LogoutIcon
+} from "./icons/";
+import { error } from '../utils/logger';
 
 export interface ExternalLink {
   title: string;
@@ -21,16 +35,16 @@ export interface ExternalLink {
 export interface AlbumFolder {
   id: number;
   name: string;
-  published: boolean | number;
+  published: boolean | number; // SQLite returns 0/1 for booleans
 }
 
 export interface AlbumWithFolder {
   name: string;
   folder_id?: number | null;
-  published?: boolean | number;
+  published?: boolean | number; // SQLite returns 0/1 for booleans
 }
 
-export interface HeaderProps {
+interface HeaderProps {
   albums: string[] | AlbumWithFolder[];
   folders?: AlbumFolder[];
   externalLinks: ExternalLink[];
@@ -41,311 +55,579 @@ export interface HeaderProps {
   avatarCacheBust: number;
 }
 
-type Menu = "albums" | "links";
-
-function validLink(link: ExternalLink) {
-  if (typeof link?.title !== "string" || typeof link.url !== "string") return false;
-  try {
-    const url = new URL(link.url, window.location.origin);
-    return ["https:", "http:"].includes(url.protocol) &&
-      (link.url.startsWith("/") ? url.origin === window.location.origin : /^https?:\/\//i.test(link.url));
-  } catch {
-    return false;
-  }
-}
-
+/**
+ * Navigation component handles the dropdown menus for albums and links
+ */
 function Navigation({
-  albums, folders = [], externalLinks, currentAlbum,
-}: Pick<HeaderProps, "albums" | "folders" | "externalLinks" | "currentAlbum">) {
+  albums,
+  folders,
+  externalLinks,
+  currentAlbum,
+}: {
+  albums: string[] | AlbumWithFolder[];
+  folders?: AlbumFolder[];
+  externalLinks: ExternalLink[];
+  currentAlbum?: string;
+}) {
   const { t } = useTranslation();
-  const { user } = useAuth();
-  const canEdit = user?.role === "admin" || user?.role === "manager";
-  const [menu, setMenu] = useState<Menu | null>(null);
-  const [expandedFolder, setExpandedFolder] = useState<number | null>(null);
-  const [query, setQuery] = useState("");
-  const nav = useRef<HTMLElement>(null);
-  const links = Array.isArray(externalLinks) ? externalLinks.filter(validLink) : [];
-  const albumList = useMemo(() => albums.map((album) =>
-    typeof album === "string" ? { name: album, published: true } : album
-  ), [albums]);
-  const search = query.trim().toLocaleLowerCase();
-  const { grouped, loose } = useMemo(() => {
-    const grouped = new Map<number, AlbumWithFolder[]>();
-    const loose: AlbumWithFolder[] = [];
-    const matchingFolders = new Set(folders.filter(folder =>
-      folder.name.toLocaleLowerCase().includes(search)
-    ).map(folder => folder.id));
-    for (const album of albumList) {
-      if (!album.name.toLocaleLowerCase().includes(search) &&
-          !(album.folder_id != null && matchingFolders.has(album.folder_id))) continue;
-      if (album.folder_id == null) {
-        loose.push(album);
-      } else {
-        const group = grouped.get(album.folder_id) ?? [];
-        group.push(album);
-        grouped.set(album.folder_id, group);
-      }
-    }
-    return { grouped, loose };
-  }, [albumList, folders, search]);
-
+  // State for managing dropdown visibility
+  const [isDropdownOpen, setIsDropdownOpen] = useState(false);
+  const [isExternalOpen, setIsExternalOpen] = useState(false);
+  const [isAuthenticated, setIsAuthenticated] = useState(false);
+  const [userRole, setUserRole] = useState<string | null>(null);
+  const [openFolderId, setOpenFolderId] = useState<number | null>(null);
+  const location = useLocation();
+  const navigate = useNavigate();
+  const navigationAttemptRef = useRef<string | null>(null);
+  
+  // Close dropdown when location changes (after navigation completes)
   useEffect(() => {
-    if (!menu) return;
-    const outside = (event: Event) => {
-      if (nav.current?.contains(event.target as Node)) return;
-      trackDropdownClose(menu, "outside_click");
-      setMenu(null);
+    // Check if we were trying to navigate somewhere
+    if (navigationAttemptRef.current && location.pathname === navigationAttemptRef.current) {
+      console.log('[Header] Navigation completed successfully to:', location.pathname);
+      navigationAttemptRef.current = null;
+    }
+    setIsDropdownOpen(false);
+    setOpenFolderId(null);
+  }, [location.pathname]);
+  
+  // Check if user is authenticated and get their role
+  useEffect(() => {
+    const checkAuth = async () => {
+      try {
+        const res = await fetch(`${API_URL}/api/auth/status`, {
+          credentials: 'include',
+        });
+        if (res.ok) {
+          const data = await res.json();
+          setIsAuthenticated(data.authenticated === true);
+          setUserRole(data.user?.role || null);
+        } else {
+          setIsAuthenticated(false);
+          setUserRole(null);
+        }
+      } catch {
+        setIsAuthenticated(false);
+        setUserRole(null);
+      }
     };
-    document.addEventListener("pointerdown", outside, true);
-    document.addEventListener("focusin", outside);
+    checkAuth();
+    
+    // Listen for logout events to immediately update auth state
+    const handleLogoutEvent = () => {
+      setIsAuthenticated(false);
+      setUserRole(null);
+    };
+    window.addEventListener('user-logged-out', handleLogoutEvent);
+    
     return () => {
-      document.removeEventListener("pointerdown", outside, true);
-      document.removeEventListener("focusin", outside);
+      window.removeEventListener('user-logged-out', handleLogoutEvent);
     };
-  }, [menu]);
+  }, [location.pathname]); // Re-check when route changes
 
-  function toggle(next: Menu) {
-    if (menu) trackDropdownClose(menu, "click");
-    if (menu === next) {
-      setMenu(null);
-      return;
+  // Close dropdowns when page is scrolled
+  useEffect(() => {
+    const handleScroll = () => {
+      if (isDropdownOpen) {
+        trackDropdownClose('albums', 'scroll');
+      }
+      if (isExternalOpen) {
+        trackDropdownClose('links', 'scroll');
+      }
+      setIsDropdownOpen(false);
+      setIsExternalOpen(false);
+    };
+
+    window.addEventListener("scroll", handleScroll);
+    return () => {
+      window.removeEventListener("scroll", handleScroll);
+    };
+  }, [isDropdownOpen, isExternalOpen]);
+
+  // Handle hover events for Albums dropdown
+  const handleAlbumsHover = () => {
+    if (isExternalOpen) {
+      setIsExternalOpen(false);
+      setIsDropdownOpen(true);
     }
-    setMenu(next);
-    setQuery("");
-    setExpandedFolder(albumList.find(a => a.name === currentAlbum)?.folder_id ?? null);
-    trackDropdownOpen(next);
-  }
+  };
 
-  function onKeyDown(event: KeyboardEvent<HTMLElement>) {
-    if (!menu) return;
-    const trigger = nav.current?.querySelector<HTMLButtonElement>('[aria-expanded="true"].nav-trigger');
-    if (event.key === "Escape") {
-      event.preventDefault();
-      trigger?.focus();
-      setMenu(null);
-      return;
+  // Handle hover events for Links dropdown
+  const handleLinksHover = () => {
+    if (isDropdownOpen) {
+      setIsDropdownOpen(false);
+      setIsExternalOpen(true);
     }
-    if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
-    const items = nav.current?.querySelectorAll<HTMLElement>(
-      ".dropdown-menu :is(a, button, input)"
-    );
-    if (!items?.length) return;
-    event.preventDefault();
-    const index = Array.from(items).indexOf(event.target as HTMLElement);
-    const nextIndex = event.key === "ArrowDown" ? index + 1 : index <= 0 ? items.length - 1 : index - 1;
-    items[nextIndex % items.length].focus();
-  }
+  };
 
-  function trigger(name: Menu) {
-    const title = t(name === "albums" ? "header.albums" : "header.links");
-    return (
-      <button
-        type="button"
-        className="nav-link nav-trigger"
-        aria-label={title}
-        aria-expanded={menu === name}
-        aria-controls={menu === name ? `header-${name}` : undefined}
-        onClick={() => toggle(name)}
-      >
-        <span className="nav-label">{title}</span>
-        <span aria-hidden="true" className="nav-icon">{name === "albums" ? <ImageIcon /> : <LinkIcon />}</span>
-        <DropdownArrowIcon />
-      </button>
-    );
-  }
+  // Handle clicks outside the dropdowns to close them
+  useEffect(() => {
+    const handleClickOutside = (event: MouseEvent) => {
+      const target = event.target as Node;
+      const dropdownContainers = document.querySelectorAll('.dropdown-container');
+      let clickedInside = false;
+      
+      dropdownContainers.forEach((container) => {
+        // Check if click is inside the container OR inside any dropdown menu
+        if (container.contains(target)) {
+          clickedInside = true;
+        }
+        // Also check dropdown menus specifically
+        const dropdownMenu = container.querySelector('.dropdown-menu');
+        if (dropdownMenu && dropdownMenu.contains(target)) {
+          clickedInside = true;
+        }
+      });
+      
+      if (!clickedInside) {
+        if (isDropdownOpen) {
+          trackDropdownClose('albums', 'outside_click');
+          setIsDropdownOpen(false);
+        }
+        if (isExternalOpen) {
+          trackDropdownClose('links', 'outside_click');
+          setIsExternalOpen(false);
+        }
+      }
+    };
 
-  function privateIndicator(published?: boolean | number) {
-    if (published !== false && published !== 0) return null;
-    return (
-      <span className="nav-lock" role="img" aria-label={t("albumsManager.unpublished")}>
-        <LockIcon />
-      </span>
-    );
-  }
+    // Use mousedown on document (capture phase) to catch clicks before they reach buttons
+    if (isDropdownOpen || isExternalOpen) {
+      // Use capture phase to check before the click reaches the button
+      document.addEventListener('mousedown', handleClickOutside, true);
 
-  function albumLink(album: AlbumWithFolder) {
-    return (
-      <Link
-        key={album.name}
-        to={`/album/${encodeURIComponent(album.name)}`}
-        className="nav-link"
-        aria-current={album.name === currentAlbum ? "page" : undefined}
-        onClick={() => {
-          setMenu(null);
-          trackAlbumNavigation(album.name, "header");
-          trackDropdownClose("albums", "navigation");
-        }}
-      >
-        {privateIndicator(album.published)}
-        {album.name}
-      </Link>
-    );
-  }
+      return () => {
+        document.removeEventListener('mousedown', handleClickOutside, true);
+      };
+    }
+  }, [isDropdownOpen, isExternalOpen]);
+
+  // Handle click events for Albums dropdown
+  const handleAlbumsClick = () => {
+    setIsExternalOpen(false);
+    const willOpen = !isDropdownOpen;
+    setIsDropdownOpen(willOpen);
+    if (willOpen) {
+      trackDropdownOpen('albums');
+    } else {
+      trackDropdownClose('albums', 'click');
+    }
+  };
+
+  // Handle click events for Links dropdown
+  const handleLinksClick = () => {
+    setIsDropdownOpen(false);
+    const willOpen = !isExternalOpen;
+    setIsExternalOpen(willOpen);
+    if (willOpen) {
+      trackDropdownOpen('links');
+    } else {
+      trackDropdownClose('links', 'click');
+    }
+  };
+
+  // Calculate if there are any albums/folders to show
+  const hasAlbumsToShow = useMemo(() => {
+    if (folders && folders.length > 0) {
+      // Check if any folder has albums (after filtering for published if not authenticated)
+      const hasFolderAlbums = folders.some(folder => {
+        const folderAlbums = albums.filter(album => {
+          const albumObj = typeof album === 'string' ? { name: album, folder_id: null } : album;
+          if (albumObj.folder_id !== folder.id) return false;
+          if (!isAuthenticated) {
+            const isPublished = typeof album === 'string' ? true : (album.published === true || album.published === 1);
+            return isPublished;
+          }
+          return true;
+        });
+        return folderAlbums.length > 0;
+      });
+      
+      // Also check if there are uncategorized albums
+      const hasUncategorizedAlbums = albums.some(album => {
+        const albumObj = typeof album === 'string' ? { name: album, folder_id: null } : album;
+        if (albumObj.folder_id) return false; // Skip albums in folders
+        if (!isAuthenticated) {
+          const isPublished = typeof album === 'string' ? true : (album.published === true || album.published === 1);
+          return isPublished;
+        }
+        return true;
+      });
+      
+      return hasFolderAlbums || hasUncategorizedAlbums;
+    }
+    // No folders, check if there are any albums
+    return albums.length > 0;
+  }, [albums, folders, isAuthenticated]);
+
+  // Calculate if there are any links to show
+  const hasLinksToShow = externalLinks && externalLinks.length > 0;
 
   return (
     <>
-      {currentAlbum && (
+      {/* Album title display in the center of the navigation */}
+      {currentAlbum && currentAlbum.length > 0 && (
         <div className="nav-center">
-          <h1 className="album-title" title={currentAlbum}>{currentAlbum}</h1>
-          {canEdit && currentAlbum !== "homepage" && (
-            <Link
-              to={`/admin/albums?album=${encodeURIComponent(currentAlbum)}`}
-              className="edit-album-btn"
-              title={t("header.editAlbum")}
-              aria-label={t("header.editAlbum")}
+          <h1 className="album-title">
+            {currentAlbum}
+          </h1>
+          {/* Edit Album button - only shown for admins and managers */}
+          {isAuthenticated && (userRole === 'admin' || userRole === 'manager') && currentAlbum !== 'homepage' && (
+            <button
+              onClick={() => {
+                navigate(`/admin/albums?album=${encodeURIComponent(currentAlbum)}`);
+              }}
+                              className="edit-album-btn"
+              title={t('header.editAlbum')}
             >
-              <EditIcon />
-            </Link>
+              <EditIcon width="16" height="16" />
+            </button>
           )}
         </div>
       )}
-      <nav className="album-nav" ref={nav} onKeyDown={onKeyDown}>
-        {albumList.length > 0 && (
-          <div className="dropdown-container">
-            {trigger("albums")}
-            {menu === "albums" && (
-              <div className="dropdown-menu" id="header-albums">
-                {albumList.length > 8 && (
-                  <input
-                    aria-label={t("common.search")}
-                    type="search"
-                    placeholder={t("common.search")}
-                    value={query}
-                    onChange={event => setQuery(event.target.value)}
-                  />
-                )}
-                {folders.map(folder => {
-                  const entries = grouped.get(folder.id);
-                  if (!entries?.length) return null;
-                  const expanded = expandedFolder === folder.id || !!search;
-                  return (
-                    <div key={folder.id} className="folder-item">
-                      <button
-                        type="button"
-                        className="nav-link folder-link"
-                        aria-expanded={expanded}
-                        disabled={!!search}
-                        onClick={() => setExpandedFolder(expanded ? null : folder.id)}
-                      >
-                        <ChevronRightIcon />
-                        {privateIndicator(folder.published)}
-                        {folder.name}
-                        <span className="folder-count">{entries.length}</span>
-                      </button>
-                      {expanded && <div className="folder-submenu">{entries.map(albumLink)}</div>}
-                    </div>
-                  );
-                })}
-                {loose.map(albumLink)}
-                {!loose.length && !grouped.size && (
-                  <p role="status" className="nav-no-results">{t("album.albumNotFound")}</p>
-                )}
-              </div>
-            )}
-          </div>
-        )}
-        {links.length > 0 && (
-          <div className="dropdown-container">
-            {trigger("links")}
-            {menu === "links" && (
-              <div className="dropdown-menu" id="header-links">
-                {links.map((link, index) => (
-                  <a
-                    key={`${index}-${link.url}`}
-                    href={link.url}
-                    referrerPolicy="no-referrer"
-                    className="nav-link"
-                    onClick={() => {
-                      setMenu(null);
-                      trackDropdownClose("links", "navigation");
-                      trackExternalLinkClick(link.title, link.url, "header");
-                    }}
-                  >
-                    {link.title}
-                  </a>
-                ))}
-              </div>
-            )}
-          </div>
-        )}
-        {user?.role === "admin" && (
-          <Link
-            to="/admin/settings/links"
-            className="edit-album-btn"
-            title={t("header.editLinks")}
-            aria-label={t("header.editLinks")}
+      <nav className="album-nav">
+        {/* Left side navigation - Albums dropdown */}
+        {hasAlbumsToShow && (
+        <div className="nav-left">
+          <div
+            className="dropdown-container"
+            onMouseEnter={handleAlbumsHover}
           >
-            <EditIcon />
-          </Link>
+            <button className="nav-link" onClick={handleAlbumsClick}>
+              {t('header.albums')}
+              <DropdownArrowIcon 
+                className={`dropdown-arrow ${isDropdownOpen ? "open" : ""}`}
+                width="16"
+                height="16"
+              />
+            </button>
+            <div className={`dropdown-menu ${isDropdownOpen ? "open" : ""}`}>
+              {folders && folders.length > 0 ? (
+                <>
+                  {/* Folders with nested albums */}
+                  {folders.map(folder => {
+                    const folderAlbums = albums.filter(album => {
+                      const albumObj = typeof album === 'string' ? { name: album, folder_id: null } : album;
+                      // Filter by folder ID
+                      if (albumObj.folder_id !== folder.id) return false;
+                      // For unauthenticated users, only show published albums
+                      if (!isAuthenticated) {
+                        const isPublished = typeof album === 'string' ? true : (album.published === true || album.published === 1);
+                        return isPublished;
+                      }
+                      return true;
+                    });
+                    
+                    // Don't show empty folders in the dropdown
+                    if (folderAlbums.length === 0) {
+                      return null;
+                    }
+                    
+                    const isFolderPublished = folder.published === true || folder.published === 1;
+                    
+                    // Show only non-empty folders
+                    return (
+                      <div key={folder.id} className="folder-item">
+                        <button
+                          className={`nav-link folder-link ${openFolderId === folder.id ? 'open' : ''}`}
+                          onClick={() => setOpenFolderId(openFolderId === folder.id ? null : folder.id)}
+                        >
+                          {!isFolderPublished && isAuthenticated ? (
+                            // Lock icon for unpublished folders
+                            <LockIcon 
+                              width="14"
+                              height="14"
+                              style={{ opacity: 0.6 }}
+                            />
+                          ) : (
+                            // Chevron for published folders
+                            <ChevronRightIcon 
+                              className={`folder-chevron ${openFolderId === folder.id ? "open" : ""}`}
+                              width="14"
+                              height="14"
+                            />
+                          )}
+                          <span>{folder.name}</span>
+                        </button>
+                        {openFolderId === folder.id && (
+                          <div className="folder-submenu">
+                            {folderAlbums.length > 0 ? (
+                              folderAlbums.map(album => {
+                                const albumName = typeof album === 'string' ? album : album.name;
+                                const isPublished = typeof album === 'string' ? true : (album.published === true || album.published === 1);
+                                return (
+                                  <button
+                                    key={albumName}
+                                    type="button"
+                                    className="nav-link submenu-link"
+                                    onClick={(e) => {
+                                      e.preventDefault();
+                                      e.stopPropagation();
+                                      const path = `/album/${encodeURIComponent(albumName)}`;
+                                      trackAlbumNavigation(albumName, 'header');
+                                      trackDropdownClose('albums', 'navigation');
+                                      setIsDropdownOpen(false);
+                                      setOpenFolderId(null);
+                                      navigate(path, { replace: false });
+                                    }}
+                                  >
+                                    {!isPublished && (
+                                      <LockIcon 
+                                        width="14"
+                                        height="14"
+                                        style={{ marginRight: '6px', opacity: 0.6, flexShrink: 0 }}
+                                      />
+                                    )}
+                                    <span>{albumName}</span>
+                                  </button>
+                                );
+                              })
+                            ) : (
+                              <div className="nav-link submenu-link" style={{ opacity: 0.5, fontStyle: 'italic' }}>
+                                {t('header.noAlbumsInFolder')}
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                  
+                  {/* Uncategorized albums (after folders) */}
+                  {albums.filter(album => {
+                    const albumObj = typeof album === 'string' ? { name: album, folder_id: null } : album;
+                    return !albumObj.folder_id;
+                  }).map(album => {
+                    const albumName = typeof album === 'string' ? album : album.name;
+                    const isPublished = typeof album === 'string' ? true : (album.published === true || album.published === 1);
+                    return (
+                      <button
+                        key={albumName}
+                        type="button"
+                        className="nav-link"
+                        onMouseDown={(e) => {
+                          // Use onMouseDown to fire before click-outside handler
+                          e.preventDefault();
+                          e.stopPropagation();
+                          console.log('[Header] Button mousedown:', albumName);
+                        }}
+                        onClick={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          console.log('[Header] Button clicked:', albumName);
+                          const path = `/album/${encodeURIComponent(albumName)}`;
+                          trackAlbumNavigation(albumName, 'header');
+                          trackDropdownClose('albums', 'navigation');
+                          // Close dropdown first, then navigate
+                          setIsDropdownOpen(false);
+                          // Force navigation with multiple strategies
+                          console.log('[Header] Navigating to:', path);
+                          console.log('[Header] Current location.pathname:', location.pathname);
+                          navigate(path, { replace: false });
+                          console.log('[Header] navigate() called');
+                          // Double-check: if URL didn't update after 50ms, force it via history API
+                          setTimeout(() => {
+                            const currentUrl = window.location.pathname;
+                            console.log('[Header] After 50ms, URL is:', currentUrl);
+                            console.log('[Header] React Router location.pathname:', location.pathname);
+                            if (currentUrl !== path) {
+                              console.log('[Header] URL mismatch - forcing via history API');
+                              // Update URL directly and dispatch popstate to trigger React Router
+                              window.history.pushState({}, '', path);
+                              window.dispatchEvent(new PopStateEvent('popstate', { state: {} }));
+                            } else if (currentUrl === path && location.pathname !== path) {
+                              console.log('[Header] URL updated but React Router location didn\'t - forcing sync');
+                              // URL updated but React Router didn't - force it
+                              window.dispatchEvent(new PopStateEvent('popstate', { state: {} }));
+                            }
+                          }, 50);
+                        }}
+                      >
+                        {!isPublished && (
+                          <LockIcon 
+                            width="14"
+                            height="14"
+                            style={{ marginRight: '6px', opacity: 0.6, flexShrink: 0 }}
+                          />
+                        )}
+                        <span>{albumName}</span>
+                      </button>
+                    );
+                  })}
+                </>
+              ) : (
+                // No folders - show flat list
+                albums.map(album => {
+                  const albumName = typeof album === 'string' ? album : album.name;
+                  const isPublished = typeof album === 'string' ? true : (album.published === true || album.published === 1);
+                  return (
+                    <button
+                      key={albumName}
+                      type="button"
+                      className="nav-link"
+                        onClick={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          const path = `/album/${encodeURIComponent(albumName)}`;
+                          trackAlbumNavigation(albumName, 'header');
+                          trackDropdownClose('albums', 'navigation');
+                          setIsDropdownOpen(false);
+                          navigate(path, { replace: false });
+                        }}
+                    >
+                      {!isPublished && (
+                        <LockIcon 
+                          width="14"
+                          height="14"
+                          style={{ marginRight: '6px', opacity: 0.6, flexShrink: 0 }}
+                        />
+                      )}
+                      <span>{albumName}</span>
+                    </button>
+                  );
+                })
+              )}
+            </div>
+          </div>
+        </div>
+        )}
+
+        {/* Right side navigation - External links dropdown and edit button */}
+        {(hasLinksToShow || (isAuthenticated && userRole === 'admin')) && (
+        <div className="nav-right">
+          {hasLinksToShow && (
+          <div
+            className="dropdown-container"
+            onMouseEnter={handleLinksHover}
+          >
+            <button className="nav-link" onClick={handleLinksClick}>
+              {t('header.links')}
+              <DropdownArrowIcon 
+                className={`dropdown-arrow ${isExternalOpen ? "open" : ""}`}
+                width="16"
+                height="16"
+              />
+            </button>
+            <div className={`dropdown-menu ${isExternalOpen ? "open" : ""}`}>
+              {externalLinks.map((link) => (
+                <a
+                  key={link.url}
+                  href={link.url}
+                  className="nav-link"
+                  onClick={() => {
+                    trackDropdownClose('links', 'navigation');
+                    trackExternalLinkClick(link.title, link.url, 'header');
+                  }}
+                >
+                  {link.title}
+                </a>
+              ))}
+            </div>
+          </div>
+          )}
+          
+          {/* Edit Links button - only shown for admins and managers */}
+          {isAuthenticated && (userRole === 'admin' || userRole === 'manager') && (
+            <Link
+              to="/admin/settings/links"
+              className="edit-album-btn"
+              title={t('header.editLinks')}
+            >
+              <EditIcon width="16" height="16" />
+            </Link>
+          )}
+        </div>
         )}
       </nav>
     </>
   );
 }
 
+/**
+ * Header component that displays branding and navigation
+ */
 export default function Header({
-  albums, folders, externalLinks, currentAlbum, siteName,
-  headerAvatarPath, headerAvatarBase64, avatarCacheBust,
+  albums,
+  folders,
+  externalLinks,
+  currentAlbum,
+  siteName,
+  headerAvatarPath,
+  headerAvatarBase64,
+  avatarCacheBust,
 }: HeaderProps) {
   const { t } = useTranslation();
   const location = useLocation();
   const navigate = useNavigate();
-  const { isAuthenticated, logout } = useAuth();
-  const [loggingOut, setLoggingOut] = useState(false);
-  const [logoutFailed, setLogoutFailed] = useState(false);
-  const [failedAvatar, setFailedAvatar] = useState<string>();
+  const [isAuthenticated, setIsAuthenticated] = useState(false);
+
+  // Use base64 inline avatar if available, otherwise fall back to URL
   const avatarSrc = headerAvatarBase64 || `${API_URL}${headerAvatarPath}?v=${avatarCacheBust}`;
 
-  async function handleLogout() {
-    setLoggingOut(true);
-    setLogoutFailed(false);
+  // Check if user is authenticated
+  useEffect(() => {
+    const checkAuth = async () => {
+      try {
+        const res = await fetch(`${API_URL}/api/auth/status`, {
+          credentials: 'include',
+        });
+        if (res.ok) {
+          const data = await res.json();
+          setIsAuthenticated(data.authenticated === true);
+        } else {
+          setIsAuthenticated(false);
+        }
+      } catch {
+        setIsAuthenticated(false);
+      }
+    };
+    checkAuth();
+  }, [location.pathname]); // Re-check on route change
+
+  // Check if we're in the admin panel
+  const isInAdminPanel = location.pathname.startsWith('/admin');
+
+  // Handle logout
+  const handleLogout = async () => {
     try {
-      await logout();
-      navigate("/", { replace: true });
+      // Immediately update auth state (synchronous)
+      setIsAuthenticated(false);
+      window.dispatchEvent(new Event('user-logged-out'));
+      // Make logout API call
+      await fetch(`${API_URL}/api/auth/logout`, {
+        method: 'POST',
+        credentials: 'include',
+      });
+      // Navigate home
+      navigate('/');
     } catch (err) {
-      setLogoutFailed(true);
-      error("Logout failed:", err);
-      return;
-    } finally {
-      setLoggingOut(false);
+      error('Logout failed:', err);
     }
-    trackLogout();
-  }
+  };
 
   return (
     <header className="header">
       <div className="header-left">
-        {isAuthenticated && !location.pathname.startsWith("/admin") && (
+        {/* Logout button - only shown when authenticated and NOT in admin panel */}
+        {isAuthenticated && !isInAdminPanel && (
           <button
-            type="button"
             onClick={handleLogout}
-            disabled={loggingOut}
             className="logout-btn"
-            title={t("header.logout")}
-            aria-label={t("header.logout")}
+            title={t('header.logout')}
           >
             <LogoutIcon width="20" height="20" />
           </button>
         )}
-        {logoutFailed && (
-          <div className="logout-failed" role="alert">
-            {t("adminPortal.logoutFailed", "Sign-out failed. Please try again.")}
-            <button type="button" onClick={handleLogout} disabled={loggingOut}>
-              {t("common.retry")}
-            </button>
-          </div>
-        )}
-        <Link to="/" aria-label={siteName}>
-          {failedAvatar === avatarSrc ? (
-            <span aria-hidden="true" className="avatar avatar-initial">{Array.from(siteName)[0]}</span>
-          ) : (
-            <img src={avatarSrc} alt="" className="avatar" onError={() => setFailedAvatar(avatarSrc)} />
-          )}
-          <span className="header-title">{siteName}</span>
+        <Link to="/">
+          <img
+            src={avatarSrc}
+            alt={siteName}
+            className="avatar"
+          />
+          <h1 className="header-title">{siteName}</h1>
         </Link>
       </div>
       <Navigation
-        key={location.pathname}
         albums={albums}
         folders={folders}
         externalLinks={externalLinks}
@@ -354,3 +636,4 @@ export default function Header({
     </header>
   );
 }
+

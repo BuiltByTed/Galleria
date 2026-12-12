@@ -69,7 +69,6 @@ export interface AnalyticsConfig {
     stream: string;
     username: string;
     password: string;
-    serviceToken?: string;
   };
 }
 
@@ -77,27 +76,7 @@ export interface AIConfig {
   autoGenerateTitlesOnUpload: boolean;
 }
 
-export interface EmailConfig {
-  enabled: boolean;
-  smtp: {
-    host: string;
-    port: number;
-    secure: boolean;
-    auth: { user: string; pass: string };
-  };
-  from: { name: string; address: string };
-}
-
-export interface PushConfig {
-  enabled: boolean;
-  vapidPublicKey: string;
-  vapidPrivateKey: string;
-  vapidSubject: string;
-}
-
 export interface ConfigData {
-  email?: EmailConfig;
-  pushNotifications?: PushConfig;
   environment: EnvironmentConfig;
   openai: OpenAIConfig;
   analytics: AnalyticsConfig;

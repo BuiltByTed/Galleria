@@ -1,103 +1,169 @@
-import { useState } from 'react';
+import React, { useEffect } from "react";
 import { useTranslation } from 'react-i18next';
-import { ModalDialog } from '../../../ModalDialog';
-import type { MFASetupData } from './types';
-import { userManagementAPI } from './utils';
-import './Account.css';
-
-export function BackupCodesModal({ codes, onClose }: { codes: string[]; onClose: () => void }) {
-  const { t } = useTranslation();
-  const [copied, setCopied] = useState(false);
-  const [failed, setFailed] = useState(false);
-  const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(codes.join('\n'));
-      setCopied(true);
-      setFailed(false);
-    } catch {
-      setFailed(true);
-      setCopied(false);
-    }
-  };
-  return (
-    <ModalDialog title={t('login.backupCodes', 'Backup codes')} onClose={onClose} maxWidth={500}>
-      <div className="generic-modal-content account-form">
-        <p>{t('login.saveBackupCodes', 'Save these single-use backup codes somewhere safe. You won’t see them again.')}</p>
-        <div className="account-secret account-codes" dir="ltr">
-          {codes.map(code => <code key={code}>{code}</code>)}
-        </div>
-        {failed && <p className="account-error" role="alert">{t('login.copyFailed', 'Copy failed. Select the text and copy it manually.')}</p>}
-        <div className="account-submit">
-          <button className="btn-secondary" type="button" onClick={copy} aria-live="polite">
-            {copied ? t('userManagement.copiedToClipboard') : t('userManagement.copy')}
-          </button>
-          <button className="btn-primary" type="button" onClick={onClose}>{t('common.close')}</button>
-        </div>
-      </div>
-    </ModalDialog>
-  );
-}
 
 interface MFASetupModalProps {
-  mfaSetup: MFASetupData;
+  mfaSetup: {
+    qrCode: string;
+    secret: string;
+  };
+  mfaToken: string;
+  loading: boolean;
   onClose: () => void;
+  onTokenChange: (token: string) => void;
   onComplete: () => void;
 }
 
-export function MFASetupModal({ mfaSetup, onClose, onComplete }: MFASetupModalProps) {
+export const MFASetupModal: React.FC<MFASetupModalProps> = ({
+  mfaSetup,
+  mfaToken,
+  loading,
+  onClose,
+  onTokenChange,
+  onComplete,
+}) => {
   const { t } = useTranslation();
-  const [token, setToken] = useState('');
-  const [loading, setLoading] = useState(false);
-  const [verified, setVerified] = useState(false);
-  const [error, setError] = useState('');
-
-  const verify = async (event: React.FormEvent) => {
-    event.preventDefault();
-    if (loading || token.length !== 6) return;
-    setLoading(true);
-    setError('');
-    try {
-      await userManagementAPI.completeMFASetup(mfaSetup.setupToken, token);
-      setVerified(true);
-    } catch (err) {
-      setError(err instanceof Error && err.message ? err.message : t('userManagement.invalidVerificationCode'));
-      setToken('');
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  if (verified) return <BackupCodesModal codes={mfaSetup.backupCodes} onClose={onComplete} />;
+  // Disable body scroll when modal is open (iOS-compatible)
+  useEffect(() => {
+    const scrollY = window.scrollY;
+    document.body.style.position = 'fixed';
+    document.body.style.top = `-${scrollY}px`;
+    document.body.style.width = '100%';
+    document.body.style.overflow = 'hidden';
+    
+    return () => {
+      document.body.style.position = '';
+      document.body.style.top = '';
+      document.body.style.width = '';
+      document.body.style.overflow = '';
+      window.scrollTo(0, scrollY);
+    };
+  }, []);
 
   return (
-    <ModalDialog title={t('userManagement.enableTwoFactorAuthentication')} onClose={onClose} busy={loading}>
-      <form onSubmit={verify} className="generic-modal-content account-form">
-        <p>{t('userManagement.scanQrCodeDescription')}</p>
-        <img src={mfaSetup.qrCode} alt={t('userManagement.mfaQrCode')} className="account-qr" />
-        <code className="account-secret" dir="ltr">{mfaSetup.secret}</code>
-        <div>
-          <label className="branding-label" htmlFor="setup-code">{t('userManagement.enterVerificationCode')}</label>
-          <input
-            id="setup-code"
-            type="text"
-            inputMode="numeric"
-            value={token}
-            onChange={(e) => setToken(e.target.value.replace(/\D/g, '').slice(0, 6))}
-            placeholder="000000"
-            className="branding-input account-token"
-            autoComplete="one-time-code"
-            required
-            disabled={loading}
-          />
-        </div>
-        {error && <p className="account-error" role="alert">{error}</p>}
-        <div className="account-submit">
-          <button type="button" onClick={onClose} className="btn-secondary" disabled={loading}>{t('common.cancel')}</button>
-          <button type="submit" className="btn-primary" disabled={loading || token.length !== 6}>
-            {loading ? t('userManagement.verifying') : t('userManagement.enableMfa')}
+    <div className="modal-overlay" onClick={onClose}>
+      <div
+        className="generic-modal"
+        onClick={(e) => e.stopPropagation()}
+        style={{ maxWidth: "600px" }}
+      >
+        <div className="generic-modal-header">
+          <h2>{t('userManagement.enableTwoFactorAuthentication')}</h2>
+          <button className="close-button" onClick={onClose} aria-label={t('common.close')}>
+            ×
           </button>
         </div>
-      </form>
-    </ModalDialog>
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            return false;
+          }}
+          className="generic-modal-content"
+        >
+          <div style={{ marginBottom: "1rem" }}>
+            <p className="share-description">
+              {t('userManagement.scanQrCodeDescription')}
+            </p>
+            <div style={{ textAlign: "center", marginBottom: "0.75rem" }}>
+              <img
+                src={mfaSetup.qrCode}
+                alt={t('userManagement.mfaQrCode')}
+                style={{
+                  maxWidth: "250px",
+                  width: "100%",
+                  border: "1px solid #3a3a3a",
+                  borderRadius: "8px",
+                  background: "white",
+                  padding: "0.5rem",
+                }}
+              />
+            </div>
+            <div
+              style={{
+                background: "#1e1e1e",
+                border: "1px solid #3a3a3a",
+                padding: "0.5rem",
+                borderRadius: "6px",
+                fontSize: "0.8rem",
+                textAlign: "center",
+                fontFamily: "monospace",
+                color: "#e5e7eb",
+                letterSpacing: "0.05em",
+                wordBreak: "break-all",
+              }}
+            >
+              {mfaSetup.secret}
+            </div>
+          </div>
+
+          <div style={{ marginBottom: "1rem" }}>
+            <label className="branding-label">
+              {t('userManagement.enterVerificationCode')}
+            </label>
+            <div style={{ display: "flex", justifyContent: "center" }}>
+              <input
+                type="text"
+                value={mfaToken}
+                onChange={(e) =>
+                  onTokenChange(e.target.value.replace(/\D/g, "").slice(0, 6))
+                }
+                onInput={(e) =>
+                  onTokenChange(
+                    (e.target as HTMLInputElement).value
+                      .replace(/\D/g, "")
+                      .slice(0, 6)
+                  )
+                }
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    if (mfaToken.length === 6) {
+                      onComplete();
+                    }
+                  }
+                }}
+                placeholder="000000"
+                className="branding-input"
+                maxLength={6}
+                style={{
+                  textAlign: "center",
+                  fontSize: "1.5rem",
+                  letterSpacing: "0.5em",
+                  width: "200px",
+                }}
+                autoComplete="one-time-code"
+              />
+            </div>
+          </div>
+
+          <div
+            style={{
+              display: "flex",
+              gap: "0.75rem",
+              justifyContent: "flex-end",
+              paddingTop: "1rem",
+              borderTop: "1px solid #3a3a3a",
+            }}
+          >
+            <button
+              type="button"
+              onClick={onClose}
+              className="btn-secondary"
+              disabled={loading}
+            >
+              {t('common.cancel')}
+            </button>
+            <button
+              type="button"
+              onClick={onComplete}
+              className="btn-primary"
+              disabled={loading || mfaToken.length !== 6}
+            >
+              {loading ? t('userManagement.verifying') : t('userManagement.enableMfa')}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
   );
-}
+};

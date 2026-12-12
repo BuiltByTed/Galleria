@@ -1,5 +1,5 @@
 import { useTranslation } from 'react-i18next';
-import { Link } from 'react-router-dom';
+import { useNavigate } from 'react-router-dom';
 
 interface BreadcrumbsProps {
   section?: string;
@@ -9,27 +9,43 @@ interface BreadcrumbsProps {
 
 const Breadcrumbs: React.FC<BreadcrumbsProps> = ({ section, parentSection, actions }) => {
   const { t } = useTranslation();
+  const navigate = useNavigate();
 
   return (
     <div className="breadcrumbs-container">
-      <nav className="breadcrumbs" aria-label={t('adminPortal.settings')}>
-        <Link className="breadcrumb-link" to="/admin/settings">{t('adminPortal.settings')}</Link>
+      <div className="breadcrumbs">
+        <button 
+          className="breadcrumb-link"
+          onClick={() => navigate('/admin/settings')}
+        >
+          {t('adminPortal.settings')}
+        </button>
         {parentSection && (
           <>
-            <span className="breadcrumb-separator" aria-hidden="true">›</span>
-            <Link className="breadcrumb-link" to={parentSection.path}>{parentSection.title}</Link>
+            <span className="breadcrumb-separator">›</span>
+            <button 
+              className="breadcrumb-link"
+              onClick={() => navigate(parentSection.path)}
+            >
+              {parentSection.title}
+            </button>
           </>
         )}
         {section && (
           <>
-            <span className="breadcrumb-separator" aria-hidden="true">›</span>
-            <span className="breadcrumb-current" aria-current="page">{section}</span>
+            <span className="breadcrumb-separator">›</span>
+            <span className="breadcrumb-current">{section}</span>
           </>
         )}
-      </nav>
-      {actions && <div className="breadcrumbs-actions">{actions}</div>}
+      </div>
+      {actions && (
+        <div className="breadcrumbs-actions">
+          {actions}
+        </div>
+      )}
     </div>
   );
 };
 
 export default Breadcrumbs;
+

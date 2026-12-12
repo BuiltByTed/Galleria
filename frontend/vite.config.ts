@@ -111,6 +111,7 @@ export default defineConfig(({ command }) => {
     ],
     define: {
       'import.meta.env.VITE_API_URL': JSON.stringify(apiUrl),
+      'import.meta.env.VITE_API_URL_FULL': JSON.stringify(apiUrl),
       'import.meta.env.VITE_SITE_URL': JSON.stringify(siteUrl),
       'import.meta.env.VITE_SITE_NAME': JSON.stringify(siteName),
       'import.meta.env.VITE_ANALYTICS_ENABLED': JSON.stringify(String(config.analytics?.openobserve?.enabled || false)),

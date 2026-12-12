@@ -6,7 +6,7 @@ import React from 'react';
 import { useTranslation } from 'react-i18next';
 import { API_URL } from '../../../config';
 import { formatNumber } from '../../../utils/formatters';
-import { formatDurationDetailed, normalizeAlbumName } from '../../../utils/metricsHelpers';
+import { normalizeAlbumName, formatDurationDetailed } from '../../../utils/metricsHelpers';
 import { SkeletonTable } from './SkeletonLoader';
 
 interface Picture {
@@ -34,7 +34,6 @@ const PicturesTable: React.FC<PicturesTableProps> = ({
   onToggleTable,
 }) => {
   const { t } = useTranslation();
-  const [legacyIds, setLegacyIds] = React.useState<Set<string>>(() => new Set());
   
   if (loading) {
     return <SkeletonTable rows={5} />;
@@ -58,21 +57,13 @@ const PicturesTable: React.FC<PicturesTableProps> = ({
               </tr>
             </thead>
             <tbody>
-              {(isExpanded ? pictures : pictures.slice(0, 5)).map((picture, index) => {
-                // Analytics IDs are untrusted and album paths are case-sensitive.
-                const parts = typeof picture.photo_id === 'string' ? picture.photo_id.split('/') : [];
-                const [originalAlbum, photoName] = parts;
-                // Old analytics lowercase some album IDs. Only use the old map
-                // if the exact, case-sensitive thumbnail actually failed.
-                const legacyAlbum = originalAlbum && normalizeAlbumName(originalAlbum);
-                const albumName = legacyIds.has(picture.photo_id) ? legacyAlbum : originalAlbum;
-                const valid = parts.length === 2 && parts.every(part =>
-                  part && part !== '.' && part !== '..' && !/[\\\p{Cc}\p{Cs}]/u.test(part)
-                );
-                const photoUrl = valid ? `/album/${encodeURIComponent(albumName)}?photo=${encodeURIComponent(photoName)}` : null;
-                const thumbnailUrl = valid
-                  ? `${API_URL}/optimized/thumbnail/${encodeURIComponent(albumName)}/${encodeURIComponent(photoName)}`
-                  : null;
+              {pictures.map((picture, index) => {
+                // Extract album and photo name from photo_id (e.g., "people/08053-00001.jpg")
+                const [rawAlbumName, photoName] = picture.photo_id.split('/');
+                // Normalize album name to handle old lowercase data
+                const albumName = normalizeAlbumName(rawAlbumName);
+                const photoUrl = `/album/${albumName}?photo=${encodeURIComponent(photoName)}`;
+                const thumbnailUrl = `${API_URL}/optimized/thumbnail/${albumName}/${photoName}`;
                 const expanded = expandedRows.has(index);
                 
                 return (
@@ -83,26 +74,12 @@ const PicturesTable: React.FC<PicturesTableProps> = ({
                       style={{ cursor: 'pointer' }}
                     >
                       <td className="photo-thumbnail-cell">
-                        <button type="button" className="metric-row-toggle" aria-expanded={expanded}>
-                          {thumbnailUrl ? (
-                            <span className="photo-thumbnail-wrapper">
-                              <img
-                                loading="lazy"
-                                src={thumbnailUrl}
-                                alt={photoName}
-                                className="photo-thumbnail-small"
-                                onError={() => {
-                                  if (legacyAlbum !== albumName) {
-                                    setLegacyIds(previous => new Set(previous).add(picture.photo_id));
-                                  }
-                                }}
-                              />
-                              <span className="photo-thumbnail-preview">
-                                <img loading="lazy" src={thumbnailUrl} alt="" />
-                              </span>
-                            </span>
-                          ) : t('common.unknown')}
-                        </button>
+                        <div className="photo-thumbnail-wrapper">
+                          <img src={thumbnailUrl} alt={photoName} className="photo-thumbnail-small" />
+                          <div className="photo-thumbnail-preview">
+                            <img src={thumbnailUrl} alt={photoName} />
+                          </div>
+                        </div>
                       </td>
                       <td className="text-right">{formatDurationDetailed(picture.total_duration)}</td>
                       <td className="text-right">{formatDurationDetailed(picture.avg_duration)}</td>
@@ -121,15 +98,15 @@ const PicturesTable: React.FC<PicturesTableProps> = ({
                             <div className="expanded-detail">
                               <strong>{t('metrics.picturesTable.fileName')}:</strong> {photoName}
                             </div>
-                            {photoUrl && <div className="expanded-actions">
+                            <div className="expanded-actions">
                               <a 
                                 href={photoUrl} 
                                 className="view-photo-btn"
                                 onClick={(e) => e.stopPropagation()}
                               >
-                                {t('metrics.picturesTable.viewPhoto')}
+                                {t('metrics.picturesTable.viewPhoto')} →
                               </a>
-                            </div>}
+                            </div>
                           </div>
                         </td>
                       </tr>
@@ -141,14 +118,12 @@ const PicturesTable: React.FC<PicturesTableProps> = ({
           </table>
         </div>
       </div>
-      {pictures.length > 5 && <button
-        type="button"
-        aria-expanded={isExpanded}
-        className="view-more-btn"
+      <button 
+        className="view-more-btn" 
         onClick={onToggleTable}
       >
         {isExpanded ? t('metrics.viewLess') : t('metrics.viewMore')}
-      </button>}
+      </button>
     </>
   );
 };

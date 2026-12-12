@@ -1,384 +1,759 @@
-import { useEffect, useRef, useState } from 'react';
+/**
+ * Setup Wizard Component
+ * Guides users through initial configuration of the photography website
+ */
+
+import { useState, useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
 import { API_URL } from '../../config';
-import { PasswordInput } from '../AdminPortal/PasswordInput';
-import { SUPPORTED_LANGUAGES } from '../LanguageSwitcher.languages';
-import { CheckmarkIcon, UploadIcon } from '../icons';
-import type { SetupStatus } from './types';
+import RestartModal from '../RestartModal';
+import CustomDropdown from '../AdminPortal/ConfigManager/components/CustomDropdown';
 import './SetupWizard.css';
+import type { SetupStatus } from './types';
+import { error as logError, warn } from '../../utils/logger';
 
 export default function SetupWizard() {
   const { t, i18n, ready } = useTranslation();
   const [loading, setLoading] = useState(true);
   const [setupStatus, setSetupStatus] = useState<SetupStatus | null>(null);
-  const [retry, setRetry] = useState(0);
-  const [step, setStep] = useState(1);
-  const [error, setError] = useState('');
+  const [currentStep, setCurrentStep] = useState(1);
+  const [error, setError] = useState<string | null>(null);
+  const [success, setSuccess] = useState<string | null>(null);
+  const [currentLanguage, setCurrentLanguage] = useState(i18n.language);
+  
+  // Form data
   const [siteName, setSiteName] = useState('');
+  const [authorizedEmail, setAuthorizedEmail] = useState('');
+  const [adminUsername, setAdminUsername] = useState('');
+  const [googleClientId, setGoogleClientId] = useState('');
+  const [googleClientSecret, setGoogleClientSecret] = useState('');
   const [metaDescription, setMetaDescription] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [avatarFile, setAvatarFile] = useState<File | null>(null);
-  const [avatarPreview, setAvatarPreview] = useState('');
-  const [showLogo, setShowLogo] = useState(true);
-  const [primaryColor, setPrimaryColor] = useState('#4ade80');
-  const [secondaryColor, setSecondaryColor] = useState('#22c55e');
+  const [avatarPreview, setAvatarPreview] = useState<string | null>(null);
+  
+  // Account registration data
   const [authMethod, setAuthMethod] = useState<'google' | 'password'>('password');
-  const [authorizedEmail, setAuthorizedEmail] = useState('');
-  const [adminUsername, setAdminUsername] = useState('');
   const [adminName, setAdminName] = useState('');
   const [adminPassword, setAdminPassword] = useState('');
   const [adminPasswordConfirm, setAdminPasswordConfirm] = useState('');
-  const [googleClientId, setGoogleClientId] = useState('');
-  const [googleClientSecret, setGoogleClientSecret] = useState('');
-  const heading = useRef<HTMLHeadingElement>(null);
-  const google = authMethod === 'google';
-  const destination = google ? `${API_URL}/api/auth/google` : '/admin';
-  const language = i18n.resolvedLanguage || i18n.language?.split('-')[0] || 'en';
-
+  const [showRestartModal, setShowRestartModal] = useState(false);
+  const [animationBoost, setAnimationBoost] = useState(false);
+  
+  // Trigger animation boost when step changes
   useEffect(() => {
-    const controller = new AbortController();
-    async function checkStatus() {
-      setLoading(true);
-      try {
-        const response = await fetch(`${API_URL}/api/setup/status`, {
-          signal: controller.signal, cache: 'no-store',
-        });
-        if (!response.ok) return;
-        const data = await response.json();
-        if (controller.signal.aborted) return;
-        if (data?.setupComplete === true) {
-          if (window.location.pathname !== '/') window.location.replace('/');
-          else window.location.reload();
-        } else if (data?.setupComplete === false) {
-          setSetupStatus(data);
-        }
-      } catch {
-        // Keep the form locked until the API confirms this is an unconfigured site.
-      } finally {
-        if (!controller.signal.aborted) setLoading(false);
-      }
+    if (currentStep >= 2) {
+      setAnimationBoost(true);
+      const timer = setTimeout(() => {
+        setAnimationBoost(false);
+      }, 2000); // Boost for 2 seconds
+      return () => clearTimeout(timer);
     }
-    void checkStatus();
-    return () => controller.abort();
-  }, [retry]);
+  }, [currentStep]);
+  
+  // Handle restart modal close - redirect to appropriate auth flow
+  const handleRestartComplete = () => {
+    if (authMethod === 'google') {
+      // For Google auth, redirect to Google OAuth flow
+      window.location.href = `${API_URL}/api/auth/google`;
+    } else {
+      // For password auth, redirect to admin portal (will show login)
+      window.location.href = '/admin';
+    }
+  };
 
+  // Check setup status on mount
   useEffect(() => {
-    if (step > 1) heading.current?.focus();
-    if (step !== 4) return;
-    const timer = window.setTimeout(() => window.location.replace(destination), 2000);
-    return () => window.clearTimeout(timer);
-  }, [step, destination]);
+    checkSetupStatus();
+  }, []);
 
+  // Sync currentLanguage with i18n language changes and force re-render
   useEffect(() => {
-    if (!avatarFile) return;
-    const reader = new FileReader();
-    reader.onload = () => setAvatarPreview(String(reader.result));
-    reader.readAsDataURL(avatarFile);
-    return () => reader.abort();
-  }, [avatarFile]);
+    console.log(`[OOBE] i18n language changed to: ${i18n.language}, ready: ${ready}`);
+    console.log(`[OOBE] Translation test after change: oobe.title = "${t('oobe.title')}"`);
+    console.log(`[OOBE] Translation test after change: oobe.subtitle = "${t('oobe.subtitle')}"`);
+    if (i18n.language !== currentLanguage) {
+      setCurrentLanguage(i18n.language);
+    }
+  }, [i18n.language, ready, currentLanguage, t]);
 
-  function handleAvatarChange(e: React.ChangeEvent<HTMLInputElement>) {
+  // Debug: Log when component mounts
+  useEffect(() => {
+    console.log(`[OOBE] Component mounted. i18n ready: ${ready}, language: ${i18n.language}`);
+    console.log(`[OOBE] Sample translation test:`, t('oobe.title'));
+  }, []);
+
+  const handleAvatarChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (!file) return;
-    // The selected file is held in state. Reset so it can be selected again after removal.
-    e.target.value = '';
-    setAvatarPreview('');
-    if (!file.type.startsWith('image/') || !file.size || file.size > 5 * 1024 * 1024) {
-      setAvatarFile(null);
-      setError(t('oobe.errorInvalidAvatar', 'Choose an image up to 5 MB.'));
+    if (file) {
+      // Validate file type
+      if (!file.type.startsWith('image/')) {
+        setError('Please select an image file');
+        return;
+      }
+      // Validate file size (max 5MB)
+      if (file.size > 5 * 1024 * 1024) {
+        setError('Avatar image must be less than 5MB');
+        return;
+      }
+      
+      setAvatarFile(file);
+      
+      // Create preview
+      const reader = new FileReader();
+      reader.onloadend = () => {
+        setAvatarPreview(reader.result as string);
+      };
+      reader.readAsDataURL(file);
+      setError(null);
+    }
+  };
+
+  const checkSetupStatus = async () => {
+    try {
+      setLoading(true);
+      const response = await fetch(`${API_URL}/api/setup/status`);
+      const data = await response.json();
+      setSetupStatus(data);
+      
+      if (data.setupComplete) {
+        // Setup is complete, redirect to home
+        window.location.href = '/';
+      }
+    } catch (err) {
+      setError('Failed to check setup status. Please try again.');
+      logError('Setup status check failed:', err);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setSuccess(null);
+    
+    // Only allow form submission on step 3 (final step)
+    if (currentStep !== 3) {
       return;
     }
-    setAvatarFile(file);
-    setError('');
-  }
-
-  function accountError() {
-    if (google) {
-      if (!/^[^\s@,;<>]+@[^\s@,;<>]+\.[^\s@,;<>]+$/.test(authorizedEmail.trim())) return t('oobe.errorInvalidEmail');
-      if (!googleClientId.trim() || !googleClientSecret.trim()) return t('oobe.errorRequiredField');
-    } else {
-      if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{2,63}$/.test(adminUsername.trim())) {
-        return t('oobe.errorInvalidUsername', 'Use 3–64 letters, numbers, dots, underscores or hyphens. Start with a letter or number.');
-      }
-      if (!adminName.trim()) return t('oobe.errorRequiredField');
-      if (adminPassword.length < 8) return t('oobe.errorPasswordTooShort');
-      if (new TextEncoder().encode(adminPassword).length > 72) {
-        return t('oobe.errorPasswordTooLong', 'Password must be at most 72 bytes.');
-      }
-      if (adminPassword !== adminPasswordConfirm) return t('oobe.errorPasswordMismatch');
+    
+    // Validation
+    if (!siteName.trim()) {
+      setError('Site name is required');
+      return;
     }
-    return '';
-  }
+    
+    if (authMethod === 'google' && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(authorizedEmail.trim())) {
+      setError('Please enter a valid email address');
+      return;
+    }
+    if (authMethod === 'password' && !/^[A-Za-z0-9][A-Za-z0-9_.-]{2,63}$/.test(adminUsername.trim())) {
+      setError('Username must be 3–64 characters: letters, numbers, dots, underscores or hyphens');
+      return;
+    }
 
-  async function handleSubmit(e: React.FormEvent) {
-    e.preventDefault();
-    if (submitting || step === 4) return;
-    setError('');
-    const name = siteName.trim();
-    if (!name) return setError(t('oobe.errorRequiredField'));
-    if (step === 1) return setStep(2);
-    const validationError = accountError();
-    if (validationError) return setError(validationError);
-    if (step === 2) return setStep(3);
+    // Validate based on auth method
+    if (authMethod === 'password') {
+      if (!adminName.trim()) {
+        setError('Name is required');
+        return;
+      }
+      if (adminPassword.length < 8) {
+        setError('Password must be at least 8 characters');
+        return;
+      }
+      if (adminPassword !== adminPasswordConfirm) {
+        setError('Passwords do not match');
+        return;
+      }
+    } else {
+      if (!googleClientId.trim() || !googleClientSecret.trim()) {
+        setError('Both Google Client ID and Secret are required');
+        return;
+      }
+    }
 
-    setSubmitting(true);
     try {
-      // Setup routes lock after initialization. Give users the option to retry
-      // a failed upload or remove the file and proceed without one.
+      setSubmitting(true);
+
+      // Upload the optional avatar before initialization; setup mutation routes
+      // are locked once the backend reports setup complete.
       if (avatarFile) {
-        const formData = new FormData();
-        formData.append('avatar', avatarFile);
-        const upload = await fetch(`${API_URL}/api/setup/upload-avatar`, {
-          method: 'POST', body: formData, redirect: 'error',
-        });
-        if (!upload.ok || !(await upload.json()).success) {
-          setError(t('albumsManager.uploadFailed'));
-          return;
+        try {
+          const formData = new FormData();
+          formData.append('avatar', avatarFile);
+
+          const avatarResponse = await fetch(`${API_URL}/api/setup/upload-avatar`, {
+            method: 'POST',
+            body: formData,
+          });
+
+          if (!avatarResponse.ok) {
+            warn('Avatar upload failed, but continuing with setup');
+          }
+        } catch (err) {
+          warn('Avatar upload failed:', err);
+          // Don't fail the entire setup if avatar upload fails
         }
       }
-
+      
+      // Initialize the configuration with user account data
       const response = await fetch(`${API_URL}/api/setup/initialize`, {
-        method: 'POST', redirect: 'error',
-        headers: { 'Content-Type': 'application/json' },
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+        },
         body: JSON.stringify({
-          siteName: name, authMethod, primaryColor, secondaryColor, language,
-          metaDescription: metaDescription.trim() || t('oobe.siteDescriptionPlaceholder', { siteName: name }),
-          ...(google ? {
-            authorizedEmail: authorizedEmail.trim(),
-            googleClientId: googleClientId.trim(),
-            googleClientSecret: googleClientSecret.trim(),
-          } : {
-            adminUsername: adminUsername.trim(),
-            adminName: adminName.trim(),
-            adminPassword,
-          }),
+          siteName,
+          authorizedEmail: authMethod === 'google' ? authorizedEmail.trim() : undefined,
+          adminUsername: authMethod === 'password' ? adminUsername.trim() : undefined,
+          authMethod,
+          adminName: authMethod === 'password' ? adminName : undefined,
+          adminPassword: authMethod === 'password' ? adminPassword : undefined,
+          googleClientId: authMethod === 'google' ? googleClientId : undefined,
+          googleClientSecret: authMethod === 'google' ? googleClientSecret : undefined,
+          metaDescription: metaDescription || t('oobe.siteDescriptionPlaceholder', { siteName }),
+          language: currentLanguage,
         }),
       });
 
       const data = await response.json();
-      if (!response.ok || data?.success !== true) {
-        setError(typeof data?.error === 'string' ? data.error : t('oobe.setupError'));
-        return;
+
+      if (!response.ok) {
+        throw new Error(data.error || 'Setup failed');
       }
-      setAdminPassword('');
-      setAdminPasswordConfirm('');
-      setGoogleClientSecret('');
-      setStep(4);
-    } catch {
-      setError(t('common.networkError'));
+
+      setSuccess(t('oobe.completeHeading'));
+      setCurrentStep(4);
+
+      // Only show restart modal for Google OAuth (needs server restart)
+      // Password auth works immediately without restart
+      if (data.requiresRestart) {
+        setShowRestartModal(true);
+      } else {
+        // For password auth, redirect directly to admin portal
+        setTimeout(() => {
+          window.location.href = '/admin';
+        }, 2000); // Give user time to see success message
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Setup failed. Please try again.');
+      logError('Setup initialization failed:', err);
     } finally {
       setSubmitting(false);
     }
-  }
+  };
 
-  if (loading || !ready || !setupStatus) {
+  if (loading || !ready) {
     return (
-      <main className="setup-wizard">
-        {loading || !ready ? (
-          <p role="status">{ready ? t('common.checkingSetupStatus') : t('common.loading')}</p>
-        ) : (
-          <div className="setup-status" role="alert">
-            <h1>{t('oobe.setupError')}</h1>
-            <p>{t('app.unableToConnect')}</p>
-            <button type="button" onClick={() => setRetry(retry + 1)}>{t('oobe.tryAgain')}</button>
+      <div className="setup-wizard">
+        <div className="setup-container">
+          <div className="setup-loading">
+            <div className="loading-spinner"></div>
+            <p>{ready ? t('common.checkingSetupStatus') : t('common.loading')}</p>
           </div>
-        )}
-      </main>
+        </div>
+      </div>
     );
   }
 
-  const steps = [t('oobe.step1Title'), t('oobe.step2Title'), t('oobe.step3Title'), t('oobe.step4Title')];
-  const titles = [t('oobe.basicInfoHeading'), t('oobe.accountHeading'), t('oobe.customizeHeading'), t('oobe.completeHeading')];
-  const descriptions = [t('oobe.basicInfoDescription'), t('oobe.accountDescription'), t('oobe.customizeDescription'), t('oobe.completeDescription')];
+  if (!setupStatus) {
+    return (
+      <div className="setup-wizard">
+        <div className="setup-container">
+          <div className="setup-error">
+            <h2>⚠️ {t('oobe.setupError')}</h2>
+            <p>{error || 'Failed to load setup status'}</p>
+            <button onClick={checkSetupStatus} className="retry-button">
+              {t('oobe.tryAgain')}
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  const languages = [
+    { value: 'en', label: 'English', emoji: '🇺🇸' },
+    { value: 'es', label: 'Español', emoji: '🇪🇸' },
+    { value: 'fr', label: 'Français', emoji: '🇫🇷' },
+    { value: 'de', label: 'Deutsch', emoji: '🇩🇪' },
+    { value: 'ja', label: '日本語', emoji: '🇯🇵' },
+    { value: 'zh', label: '中文', emoji: '🇨🇳' },
+    { value: 'ko', label: '한국어', emoji: '🇰🇷' },
+    { value: 'it', label: 'Italiano', emoji: '🇮🇹' },
+    { value: 'pt', label: 'Português', emoji: '🇵🇹' },
+    { value: 'ru', label: 'Русский', emoji: '🇷🇺' },
+    { value: 'nl', label: 'Nederlands', emoji: '🇳🇱' },
+    { value: 'pl', label: 'Polski', emoji: '🇵🇱' },
+    { value: 'tr', label: 'Türkçe', emoji: '🇹🇷' },
+    { value: 'sv', label: 'Svenska', emoji: '🇸🇪' },
+    { value: 'no', label: 'Norsk', emoji: '🇳🇴' },
+    { value: 'ro', label: 'Română', emoji: '🇷🇴' },
+    { value: 'tl', label: 'Filipino', emoji: '🇵🇭' },
+    { value: 'vi', label: 'Tiếng Việt', emoji: '🇻🇳' },
+    { value: 'id', label: 'Bahasa Indonesia', emoji: '🇮🇩' },
+  ];
+
+  const handleLanguageChange = (languageCode: string) => {
+    console.log(`[OOBE] Changing language to: ${languageCode}`);
+    // Change the language - this will trigger i18n to load translations
+    // The useEffect will sync currentLanguage state, and useTranslation will trigger re-render
+    i18n.changeLanguage(languageCode).then(() => {
+      console.log(`[OOBE] Language changed successfully to: ${languageCode}`);
+    }).catch((error) => {
+      console.error(`[OOBE] Failed to change language:`, error);
+    });
+  };
 
   return (
-    <main className="setup-wizard" lang={language}>
+    <div className={`setup-wizard ${animationBoost ? 'animation-boost' : ''}`}>
       <div className="setup-container">
-        <div className="setup-sidebar">
-          <div className="setup-brand">
-            {showLogo && <img src="/icon-192.png" alt="" width="38" height="38" onError={() => setShowLogo(false)} />}
-            <h1>Galleria</h1>
+        <div className="setup-header">
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '0.75rem', marginBottom: '0.5rem' }}>
+            <img src="/icon-192.png" alt="Galleria" style={{ width: '48px', height: '48px' }} />
+            <h1 style={{ margin: 0 }}>{t('oobe.title')}</h1>
           </div>
           <p>{t('oobe.subtitle')}</p>
-          <ol className="setup-progress">
-            {steps.map((title, index) => (
-              <li key={index} aria-current={step === index + 1 ? 'step' : undefined}
-                className={step > index + 1 ? 'is-complete' : undefined}>
-                <span className="setup-step-number" aria-hidden="true">{step > index + 1 ? <CheckmarkIcon width={16} height={16} /> : index + 1}</span>
-                <span className="setup-step-label">{title}</span>
-              </li>
-            ))}
-          </ol>
-          <div className="setup-language">
-            <label htmlFor="setup-language">{t('oobe.language')}</label>
-            <select id="setup-language" aria-label={t('oobe.language')} value={language} disabled={submitting || step === 4}
-              onChange={e => void i18n.changeLanguage(e.target.value).catch(() => setError(t('common.networkError')))}>
-              {SUPPORTED_LANGUAGES.map(({ code, name }) => <option key={code} lang={code} value={code}>{name}</option>)}
-            </select>
+          
+          {/* Language Selector */}
+          <div style={{ 
+            marginTop: '1rem',
+            display: 'flex',
+            flexDirection: 'row',
+            alignItems: 'center',
+            justifyContent: 'center',
+            gap: '0.75rem',
+            position: 'relative',
+            zIndex: 1000
+          }}>
+            <label style={{ 
+              color: '#9ca3af',
+              fontSize: '0.875rem',
+              whiteSpace: 'nowrap'
+            }}>
+              🌐 {t('oobe.language')}:
+            </label>
+            <div style={{ width: '200px' }}>
+              <CustomDropdown
+                value={currentLanguage}
+                options={languages}
+                onChange={handleLanguageChange}
+                placeholder={t('oobe.selectLanguage')}
+              />
+            </div>
           </div>
         </div>
 
-        <form onSubmit={handleSubmit} className="setup-form" aria-busy={submitting}>
-          <h2 ref={heading} tabIndex={-1}>{titles[step - 1]}</h2>
-          <p>{descriptions[step - 1]}</p>
+        <div className="setup-progress">
+          <div className={`progress-step ${currentStep >= 1 ? 'active' : ''} ${currentStep > 1 ? 'complete' : ''}`}>
+            <div className="step-number">1</div>
+            <div className="step-label">{t('oobe.step1Title')}</div>
+          </div>
+          <div className="progress-line"></div>
+          <div className={`progress-step ${currentStep >= 2 ? 'active' : ''} ${currentStep > 2 ? 'complete' : ''}`}>
+            <div className="step-number">2</div>
+            <div className="step-label">{t('oobe.step2Title')}</div>
+          </div>
+          <div className="progress-line"></div>
+          <div className={`progress-step ${currentStep >= 3 ? 'active' : ''} ${currentStep > 3 ? 'complete' : ''}`}>
+            <div className="step-number">3</div>
+            <div className="step-label">{t('oobe.step3Title')}</div>
+          </div>
+          <div className="progress-line"></div>
+          <div className={`progress-step ${currentStep >= 4 ? 'active' : ''}`}>
+            <div className="step-number">4</div>
+            <div className="step-label">{t('oobe.step4Title')}</div>
+          </div>
+        </div>
 
-          {step === 1 && (
-            <>
-              <div>
-                <label htmlFor="siteName">{t('oobe.siteNameLabel')} *</label>
-                <input id="siteName" type="text" value={siteName} onChange={e => setSiteName(e.target.value)}
-                  placeholder={t('oobe.siteNamePlaceholder')} required maxLength={200} aria-describedby="siteNameHint" autoFocus />
-                <small id="siteNameHint">{t('oobe.siteNameHint')}</small>
+        {error && (
+          <div className="setup-message error">
+            <span className="message-icon">❌</span>
+            {error}
+          </div>
+        )}
+
+        {success && (
+          <div className="setup-message success">
+            <span className="message-icon">✅</span>
+            {success}
+          </div>
+        )}
+
+        <form onSubmit={handleSubmit} className="setup-form">
+          {currentStep === 1 && (
+            <div className="setup-step">
+              <h2>{t('oobe.basicInfoHeading')}</h2>
+              <p className="step-description">
+                {t('oobe.basicInfoDescription')}
+              </p>
+
+              <div className="form-group">
+                <label htmlFor="siteName">
+                  {t('oobe.siteNameLabel')} *
+                  <span className="field-hint">{t('oobe.siteNameHint')}</span>
+                </label>
+                <input
+                  type="text"
+                  id="siteName"
+                  value={siteName}
+                  onChange={(e) => setSiteName(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && siteName.trim()) {
+                      e.preventDefault();
+                      setCurrentStep(2);
+                    }
+                  }}
+                  placeholder={t('oobe.siteNamePlaceholder')}
+                  required
+                  autoFocus
+                />
               </div>
-              <div>
-                <label htmlFor="metaDescription">{t('oobe.siteDescriptionLabel')}</label>
-                <textarea id="metaDescription" value={metaDescription} onChange={e => setMetaDescription(e.target.value)}
+
+              <div className="form-group">
+                <label htmlFor="metaDescription">
+                  {t('oobe.siteDescriptionLabel')}
+                  <span className="field-hint">{t('oobe.siteDescriptionHint')}</span>
+                </label>
+                <textarea
+                  id="metaDescription"
+                  value={metaDescription}
+                  onChange={(e) => setMetaDescription(e.target.value)}
                   placeholder={siteName ? t('oobe.siteDescriptionPlaceholder', { siteName }) : t('oobe.siteDescriptionDefaultPlaceholder')}
-                  rows={3} maxLength={500} aria-describedby="descriptionHint" />
-                <small id="descriptionHint">{t('oobe.siteDescriptionHint')}</small>
+                  rows={3}
+                />
               </div>
-            </>
+
+              <div className="form-actions">
+                <button 
+                  type="button" 
+                  onClick={() => setCurrentStep(2)}
+                  className="button button-primary"
+                  disabled={!siteName.trim()}
+                >
+                  {t('oobe.nextCreateAccount')}
+                </button>
+              </div>
+            </div>
           )}
 
-          {step === 2 && (
-            <>
-              <fieldset>
-                <legend>{t('oobe.authMethodHint')}</legend>
-                <div className="setup-row">
-                  <label className="setup-choice">
-                    <input type="radio" name="authMethod" value="password" checked={!google}
-                      onChange={() => { setAuthMethod('password'); setError(''); }} />
-                    <span>{t('oobe.authMethodPassword')}
-                      <small>{t('oobe.authMethodUsernameDescription', 'Sign in with a username and password')}</small>
-                    </span>
-                  </label>
-                  <label className="setup-choice">
-                    <input type="radio" name="authMethod" value="google" checked={google}
-                      onChange={() => { setAuthMethod('google'); setError(''); }} />
-                    <span>{t('oobe.authMethodGoogle')}<small>{t('oobe.authMethodGoogleDescription')}</small></span>
-                  </label>
-                </div>
-              </fieldset>
+          {currentStep === 2 && (
+            <div className="setup-step">
+              <h2>{t('oobe.accountHeading')}</h2>
+              <p className="step-description">
+                {t('oobe.accountDescription')}
+              </p>
 
-              <div className={google ? undefined : 'setup-row'}>
-                <div>
-                  <label htmlFor="loginIdentifier">{google ? t('oobe.emailLabel') : t('oobe.usernameLabel', 'Username')} *</label>
-                  <input id="loginIdentifier" type={google ? 'email' : 'text'} name={google ? 'email' : 'username'}
-                    autoComplete="username" autoCapitalize="none" spellCheck={false} required maxLength={google ? 254 : 64}
-                    value={google ? authorizedEmail : adminUsername} aria-describedby="loginHint"
-                    onChange={e => google ? setAuthorizedEmail(e.target.value) : setAdminUsername(e.target.value)}
-                    placeholder={google ? 'john@example.com' : 'photographer'} />
-                  <small id="loginHint">{google ? t('oobe.emailHint') : t('oobe.usernameHint', 'Choose a local username. No email address is needed.')}</small>
-                </div>
-                {!google && (
-                  <div>
-                    <label htmlFor="adminName">{t('oobe.fullNameLabel')} *</label>
-                    <input type="text" id="adminName" value={adminName} onChange={e => setAdminName(e.target.value)}
-                      placeholder="John Doe" autoComplete="name" required maxLength={200} aria-describedby="adminNameHint" />
-                    <small id="adminNameHint">{t('oobe.fullNameHint')}</small>
-                  </div>
-                )}
+              <div className="form-group">
+                <label htmlFor="loginIdentifier">
+                  {authMethod === 'google' ? t('oobe.emailLabel') : t('oobe.usernameLabel', 'Username')} *
+                  <span className="field-hint">{authMethod === 'google' ? t('oobe.emailHint') : t('oobe.usernameHint', 'Choose a local username. No email address is needed.')}</span>
+                </label>
+                <input
+                  type={authMethod === 'google' ? 'email' : 'text'}
+                  id="loginIdentifier"
+                  name={authMethod === 'google' ? 'email' : 'username'}
+                  autoComplete="username"
+                  value={authMethod === 'google' ? authorizedEmail : adminUsername}
+                  onChange={(e) => authMethod === 'google' ? setAuthorizedEmail(e.target.value) : setAdminUsername(e.target.value)}
+                  placeholder={authMethod === 'google' ? 'john@example.com' : 'photographer'}
+                  maxLength={authMethod === 'google' ? 254 : 64}
+                  required
+                  autoFocus
+                />
               </div>
-              {!google ? (
-                <div className="setup-row">
-                  <div>
-                    <label htmlFor="adminPassword">{t('oobe.passwordLabel')} *</label>
-                    <PasswordInput id="adminPassword" autoComplete="new-password" value={adminPassword}
-                      onChange={e => setAdminPassword(e.target.value)} required />
-                    <small>{t('oobe.passwordHint')}</small>
-                  </div>
-                  <div>
-                    <label htmlFor="adminPasswordConfirm">{t('oobe.confirmPasswordLabel')} *</label>
-                    <PasswordInput id="adminPasswordConfirm" autoComplete="new-password" value={adminPasswordConfirm}
-                      onChange={e => setAdminPasswordConfirm(e.target.value)} required />
-                  </div>
+
+              <div className="form-group">
+                <label>
+                  {t('oobe.authMethodLabel')} *
+                  <span className="field-hint">{t('oobe.authMethodHint')}</span>
+                </label>
+                <div className="auth-method-choice">
+                  <label className="auth-method-option">
+                    <input
+                      type="radio"
+                      name="authMethod"
+                      value="password"
+                      checked={authMethod === 'password'}
+                      onChange={(e) => setAuthMethod(e.target.value as 'password' | 'google')}
+                    />
+                    <div className="auth-method-label">
+                      <strong>🔑 {t('oobe.authMethodPassword')}</strong>
+                      <span>{t('oobe.authMethodUsernameDescription', 'Sign in with a username and password')}</span>
+                    </div>
+                  </label>
+                  <label className="auth-method-option">
+                    <input
+                      type="radio"
+                      name="authMethod"
+                      value="google"
+                      checked={authMethod === 'google'}
+                      onChange={(e) => setAuthMethod(e.target.value as 'password' | 'google')}
+                    />
+                    <div className="auth-method-label">
+                      <strong>🔐 {t('oobe.authMethodGoogle')}</strong>
+                      <span>{t('oobe.authMethodGoogleDescription')}</span>
+                    </div>
+                  </label>
                 </div>
-              ) : (
+              </div>
+
+              {authMethod === 'password' && (
                 <>
-                  <div className="setup-instructions">
-                    <strong>{t('oobe.googleInstructions')}</strong>
-                    <ol>
-                      <li>{t('oobe.googleStep1')} <a href="https://console.cloud.google.com" target="_blank" rel="noopener noreferrer">{t('oobe.googleCloudConsole')}</a></li>
-                      <li>{t('oobe.googleStep2')}</li>
-                      <li>{t('oobe.googleStep4')}</li>
-                      <li>{t('oobe.googleStep5')} <code>{API_URL || window.location.origin}/api/auth/google/callback</code></li>
-                      <li>{t('oobe.googleStep6')}</li>
-                    </ol>
+                  <div className="form-group">
+                    <label htmlFor="adminName">
+                      {t('oobe.fullNameLabel')} *
+                      <span className="field-hint">{t('oobe.fullNameHint')}</span>
+                    </label>
+                    <input
+                      type="text"
+                      id="adminName"
+                      value={adminName}
+                      onChange={(e) => setAdminName(e.target.value)}
+                      placeholder="John Doe"
+                      required
+                    />
                   </div>
-                  <div>
-                    <label htmlFor="googleClientId">{t('oobe.googleClientIdLabel')} *</label>
-                    <input type="text" id="googleClientId" value={googleClientId} onChange={e => setGoogleClientId(e.target.value)}
-                      placeholder="xxxxx.apps.googleusercontent.com" required autoComplete="off" spellCheck={false} />
+
+                  <div className="form-group">
+                    <label htmlFor="adminPassword">
+                      {t('oobe.passwordLabel')} *
+                      <span className="field-hint">{t('oobe.passwordHint')}</span>
+                    </label>
+                    <input
+                      type="password"
+                      id="adminPassword"
+                      value={adminPassword}
+                      onChange={(e) => setAdminPassword(e.target.value)}
+                      placeholder="••••••••"
+                      minLength={8}
+                      required
+                    />
                   </div>
-                  <div>
-                    <label htmlFor="googleClientSecret">{t('oobe.googleClientSecretLabel')} *</label>
-                    <input type="password" id="googleClientSecret" value={googleClientSecret} onChange={e => setGoogleClientSecret(e.target.value)}
-                      placeholder="GOCSPX-xxxxx" autoComplete="off" required />
+
+                  <div className="form-group">
+                    <label htmlFor="adminPasswordConfirm">
+                      {t('oobe.confirmPasswordLabel')} *
+                    </label>
+                    <input
+                      type="password"
+                      id="adminPasswordConfirm"
+                      value={adminPasswordConfirm}
+                      onChange={(e) => setAdminPasswordConfirm(e.target.value)}
+                      placeholder="••••••••"
+                      minLength={8}
+                      required
+                    />
                   </div>
                 </>
               )}
-            </>
+
+              {authMethod === 'google' && (
+                <>
+                  <div className="info-box">
+                    <p>
+                      <strong>{t('oobe.googleInstructions')}</strong>
+                    </p>
+                    <ol>
+                      <li>{t('oobe.googleStep1')} <a href="https://console.cloud.google.com" target="_blank" rel="noopener noreferrer">{t('oobe.googleCloudConsole')}</a></li>
+                      <li>{t('oobe.googleStep2')}</li>
+                      <li>{t('oobe.googleStep3')}</li>
+                      <li>{t('oobe.googleStep4')}</li>
+                      <li>{t('oobe.googleStep5')} <code>{(API_URL || window.location.origin)}/api/auth/google/callback</code></li>
+                      <li>{t('oobe.googleStep6')}</li>
+                    </ol>
+                  </div>
+
+                  <div className="form-group">
+                    <label htmlFor="googleClientId">
+                      {t('oobe.googleClientIdLabel')} *
+                    </label>
+                    <input
+                      type="text"
+                      id="googleClientId"
+                      value={googleClientId}
+                      onChange={(e) => setGoogleClientId(e.target.value)}
+                      placeholder="xxxxx.apps.googleusercontent.com"
+                      required
+                    />
+                  </div>
+
+                  <div className="form-group">
+                    <label htmlFor="googleClientSecret">
+                      {t('oobe.googleClientSecretLabel')} *
+                    </label>
+                    <input
+                      type="password"
+                      id="googleClientSecret"
+                      value={googleClientSecret}
+                      onChange={(e) => setGoogleClientSecret(e.target.value)}
+                      placeholder="GOCSPX-xxxxx"
+                      required
+                    />
+                  </div>
+                </>
+              )}
+
+              <div className="form-actions">
+                <button 
+                  type="button" 
+                  onClick={() => setCurrentStep(1)}
+                  className="button button-secondary"
+                >
+                  {t('oobe.backToBasicInfo')}
+                </button>
+                <button 
+                  type="button" 
+                  onClick={() => {
+                    // Validation
+                    if (authMethod === 'google' && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(authorizedEmail.trim())) {
+                      setError(t('oobe.errorInvalidEmail'));
+                      return;
+                    }
+                    if (authMethod === 'password' && !/^[A-Za-z0-9][A-Za-z0-9_.-]{2,63}$/.test(adminUsername.trim())) {
+                      setError(t('oobe.errorInvalidUsername', 'Username must be 3–64 characters: letters, numbers, dots, underscores or hyphens'));
+                      return;
+                    }
+
+                    if (authMethod === 'password') {
+                      if (!adminName.trim()) {
+                        setError(t('oobe.errorRequiredField'));
+                        return;
+                      }
+                      if (adminPassword.length < 8) {
+                        setError(t('oobe.errorPasswordTooShort'));
+                        return;
+                      }
+                      if (adminPassword !== adminPasswordConfirm) {
+                        setError(t('oobe.errorPasswordMismatch'));
+                        return;
+                      }
+                    } else {
+                      if (!googleClientId.trim() || !googleClientSecret.trim()) {
+                        setError(t('oobe.errorRequiredField'));
+                        return;
+                      }
+                    }
+                    
+                    setError(null);
+                    setCurrentStep(3);
+                  }}
+                  className="button button-primary"
+                >
+                  {t('oobe.nextCustomize')}
+                </button>
+              </div>
+            </div>
           )}
 
-          {step === 3 && (
-            <>
-              <fieldset disabled={submitting}>
-                <legend>{t('oobe.colorsLabel')}</legend>
-                <div className="setup-row">
-                  <label className="setup-choice">
-                    <input type="color" value={primaryColor} onChange={e => setPrimaryColor(e.target.value)} />
-                    <span>{t('oobe.primaryColorLabel')}<small>{primaryColor.toUpperCase()}</small></span>
+          {currentStep === 3 && (
+            <div className="setup-step">
+              <h2>{t('oobe.customizeHeading')}</h2>
+              <p className="step-description">
+                {t('oobe.customizeDescription')}
+              </p>
+
+              <div className="form-group">
+                <label htmlFor="avatar">
+                  {t('oobe.avatarOptional')}
+                  <span className="field-hint">{t('oobe.avatarHint')}</span>
+                </label>
+                <div className="avatar-upload">
+                  {avatarPreview && (
+                    <div className="avatar-preview">
+                      <img src={avatarPreview} alt="Avatar preview" />
+                    </div>
+                  )}
+                  <input
+                    type="file"
+                    id="avatar"
+                    accept="image/*"
+                    onChange={handleAvatarChange}
+                    className="file-input"
+                  />
+                  <label htmlFor="avatar" className="file-label">
+                    {avatarFile ? t('oobe.imageSelected') : t('oobe.chooseImage')}
                   </label>
-                  <label className="setup-choice">
-                    <input type="color" value={secondaryColor} onChange={e => setSecondaryColor(e.target.value)} />
-                    <span>{t('oobe.secondaryColorLabel')}<small>{secondaryColor.toUpperCase()}</small></span>
-                  </label>
-                </div>
-                <small>{t('oobe.colorsHint')}</small>
-              </fieldset>
-              <fieldset disabled={submitting}>
-                <legend>{t('oobe.avatarOptional')}</legend>
-                <div className="setup-avatar">
-                  {avatarPreview && <img src={avatarPreview} alt="" width="60" height="60" />}
-                  <input type="file" id="avatar" accept="image/*" onChange={handleAvatarChange} aria-describedby="avatarHint" />
-                  <label htmlFor="avatar"><UploadIcon />{avatarFile ? t('oobe.imageSelected') : t('oobe.chooseImage')}</label>
                   {avatarFile && (
-                    <button type="button" onClick={() => { setAvatarFile(null); setAvatarPreview(''); setError(''); }}>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAvatarFile(null);
+                        setAvatarPreview(null);
+                      }}
+                      className="button-text"
+                    >
                       {t('oobe.remove')}
                     </button>
                   )}
                 </div>
-                <small id="avatarHint">{t('oobe.avatarHint')}</small>
-              </fieldset>
-            </>
+              </div>
+
+              <div className="form-actions">
+                <button 
+                  type="button" 
+                  onClick={() => setCurrentStep(2)}
+                  className="button button-secondary"
+                >
+                  {t('oobe.backToAccount')}
+                </button>
+                <button 
+                  type="submit"
+                  className="button button-primary"
+                  disabled={submitting}
+                >
+                  {submitting ? t('oobe.settingUp') : t('oobe.completeSetup')}
+                </button>
+              </div>
+            </div>
           )}
 
-          {error && <div className="setup-message" role="alert">{error}</div>}
-
-          {step === 4 ? (
-            <div className="setup-success" role="status">
-              <CheckmarkIcon width={48} height={48} />
-              <p>{t('oobe.completeSubtext')}</p>
-              <a href={destination}>{t('passwordReset.signIn')}</a>
-            </div>
-          ) : (
-            <div className="setup-actions">
-              {step > 1 && <button type="button" disabled={submitting} onClick={() => { setError(''); setStep(step - 1); }}>
-                {step === 2 ? t('oobe.backToBasicInfo') : t('oobe.backToAccount')}
-              </button>}
-              <button type="submit" disabled={submitting || !siteName.trim()}>
-                {step === 1 ? t('oobe.nextCreateAccount') : step === 2 ? t('oobe.nextCustomize') :
-                  submitting ? t('oobe.settingUp') : t('oobe.completeSetup')}
-              </button>
+          {currentStep === 4 && (
+            <div className="setup-step setup-complete">
+              <div className="complete-icon">✓</div>
+              <h2>{t('oobe.completeHeading')}</h2>
+              <p>{t('oobe.completeDescription')}</p>
+              <p className="complete-subtext">{t('oobe.completeSubtext')}</p>
+              
+              <div className="next-steps">
+                <h3>{t('oobe.whatWeSetUp')}</h3>
+                <ul>
+                  <li>✅ {t('oobe.siteConfigSaved')}</li>
+                  <li>✅ {t('oobe.adminAccountCreated')}</li>
+                  <li>✅ {t('oobe.databaseInitialized')}</li>
+                  <li>✅ {t('oobe.directoriesCreated')}</li>
+                  <li>✅ {t('oobe.authenticationConfigured')}</li>
+                  <li>🔐 {t('oobe.redirectToSignIn')}</li>
+                  <li>📸 {t('oobe.uploadFirstAlbum')}</li>
+                </ul>
+              </div>
             </div>
           )}
         </form>
-        <div className="setup-help">
-          <a href={`https://galleria.website/${language === 'tl' ? 'fil' : language}/docs/`} target="_blank" rel="noopener noreferrer">
-            {t('oobe.documentation', 'Documentation')}
-          </a>
+
+        <div className="setup-footer">
+          <p>
+            Need help? Check the{' '}
+            <a
+              href={`https://galleria.website/${i18n.language}/docs/`}
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              documentation
+            </a>
+          </p>
         </div>
       </div>
-    </main>
+      
+      {/* Restart Modal */}
+      {showRestartModal && (
+        <RestartModal
+          onClose={handleRestartComplete}
+          message={t('oobe.setupCompleteWaitingRestart')}
+        />
+      )}
+    </div>
   );
 }

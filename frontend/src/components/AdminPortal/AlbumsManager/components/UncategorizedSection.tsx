@@ -9,7 +9,7 @@ import { SortableContext, rectSortingStrategy } from '@dnd-kit/sortable';
 import { useDroppable } from '@dnd-kit/core';
 import SortableAlbumCard from './SortableAlbumCard';
 import { Album, UploadingImage } from '../types';
-import { UploadIcon } from '../../../icons';
+import { PlusCircleIcon, UploadIcon } from '../../../icons';
 
 // Ghost tile wrapper that makes it droppable
 const GhostTileDroppable: React.FC<{
@@ -27,33 +27,25 @@ const GhostTileDroppable: React.FC<{
   const { setNodeRef, isOver } = useDroppable({ id });
   
   return (
-    <>
-      <button
-        type="button"
-        ref={setNodeRef}
-        disabled={uploadingImages.length > 0}
-        title={t('albumsManager.dragDropPhotos')}
-        className={`album-card ghost-album-tile ${isGhostAlbumDragOver ? 'drag-over-ghost' : ''} ${isOver ? 'drag-over-album' : ''} ${uploadingImages.length > 0 ? 'ghost-tile-disabled' : ''}`}
-        onClick={uploadingImages.length > 0 ? undefined : onGhostTileClick}
-        onDragOver={uploadingImages.length > 0 ? undefined : onGhostTileDragOver}
-        onDragLeave={uploadingImages.length > 0 ? undefined : onGhostTileDragLeave}
-        onDrop={uploadingImages.length > 0 ? undefined : onGhostTileDrop}
-      >
-        <span className="ghost-tile-content">
-          {uploadingImages.length > 0 ? (
-            <span style={{ fontSize: '0.875rem', color: '#94a3b8', textAlign: 'center' }}>
-              {t('sse.uploadInProgress')}
-            </span>
-          ) : isGhostAlbumDragOver ? (
-            <UploadIcon width="24" height="24" />
-          ) : (
-            <>
-              <UploadIcon width="24" height="24" />
-              {t('albumsManager.upload')}
-            </>
-          )}
-        </span>
-      </button>
+    <div 
+      ref={setNodeRef}
+      className={`album-card ghost-album-tile ${isGhostAlbumDragOver ? 'drag-over-ghost' : ''} ${isOver ? 'drag-over-album' : ''} ${uploadingImages.length > 0 ? 'ghost-tile-disabled' : ''}`}
+      onClick={uploadingImages.length > 0 ? undefined : onGhostTileClick}
+      onDragOver={uploadingImages.length > 0 ? undefined : onGhostTileDragOver}
+      onDragLeave={uploadingImages.length > 0 ? undefined : onGhostTileDragLeave}
+      onDrop={uploadingImages.length > 0 ? undefined : onGhostTileDrop}
+    >
+      <div className="ghost-tile-content">
+        {uploadingImages.length > 0 ? (
+          <span style={{ fontSize: '0.875rem', color: '#94a3b8', textAlign: 'center' }}>
+            {t('sse.uploadInProgress')}
+          </span>
+        ) : isGhostAlbumDragOver ? (
+          <UploadIcon width="48" height="48" />
+        ) : (
+          <PlusCircleIcon width="48" height="48" />
+        )}
+      </div>
       <input
         ref={ghostTileFileInputRef}
         type="file"
@@ -63,7 +55,7 @@ const GhostTileDroppable: React.FC<{
         disabled={uploadingImages.length > 0}
         style={{ display: 'none' }}
       />
-    </>
+    </div>
   );
 };
 
@@ -136,14 +128,16 @@ const UncategorizedSection: React.FC<UncategorizedSectionProps> = ({
           ref={uncategorizedSectionRef}
           className={`uncategorized-section ${dragOverUncategorized || isOver ? 'drag-over-uncategorized' : ''}`}
         >
-          <div className="uncategorized-header">
-            <h3>{t('albumsManager.uncategorized')}</h3>
-            <span className="folder-count">
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem' }}>
+            <h3 style={{ margin: 0, fontSize: '1.2rem', fontWeight: 600, color: '#fff' }}>
+              {t('albumsManager.uncategorized')}
+            </h3>
+            <span style={{ fontSize: '0.9rem', color: '#888' }}>
               {uncategorizedAlbums.length} {uncategorizedAlbums.length === 1 ? t('common.album') : t('common.albums')}
             </span>
           </div>
           <SortableContext 
-            items={uncategorizedAlbums.map(a => `album:${a.name}`)}
+            items={uncategorizedAlbums.map(a => a.name)} 
             strategy={rectSortingStrategy}
           >
             <div ref={setDroppableRef} className="album-grid">

@@ -7,7 +7,6 @@
  */
 
 import React, { useRef, useLayoutEffect } from 'react';
-import type { DragStartEvent, DragEndEvent } from '@dnd-kit/core';
 import { useTranslation } from 'react-i18next';
 import { API_URL } from '../../../../config';
 import { DndContext, DragOverlay, closestCenter, PointerSensor, KeyboardSensor, useSensor, useSensors } from '@dnd-kit/core';
@@ -25,23 +24,19 @@ interface AlbumContentPanelGridProps {
   uploadingImages: UploadingImage[];
   loadingPhotos: boolean;
   activeId: string | null;
-  activeOverlayId: string | null;
-  setActiveOverlayId: (id: string | null) => void;
   viewMode: ViewMode;
   deletingPhotoId: string | null;
   selectedAlbum: string;
-  onPhotoDragStart: (event: DragStartEvent, setActiveId?: (id: string | null) => void) => void;
-  onPhotoDragEnd: (event: DragEndEvent, setActiveId?: (id: string | null) => void) => void;
+  onPhotoDragStart: (event: any, setActiveId?: (id: string | null) => void) => void;
+  onPhotoDragEnd: (event: any, setActiveId?: (id: string | null) => void) => void;
   onOpenEditModal: (photo: Photo) => void;
   onDeletePhoto: (album: string, filename: string, photoTitle?: string, thumbnail?: string, mediaType?: 'photo' | 'video') => void;
   onMovePhoto?: (album: string, filename: string, photoTitle?: string, thumbnail?: string, mediaType?: 'photo' | 'video') => void;
   onRetryOptimization?: (album: string, filename: string) => void;
   onRetryAI?: (album: string, filename: string) => void;
-  onRetryUpload?: (filename: string, albumName: string, uploadIndex?: number) => void;
+  onRetryUpload?: (filename: string, albumName: string) => void;
   setActiveId: (id: string | null) => void;
   canEdit: boolean;
-  uploadBlocked?: boolean;
-  onSelectFiles: () => void;
 }
 
 const AlbumContentPanelGrid: React.FC<AlbumContentPanelGridProps> = ({
@@ -49,13 +44,9 @@ const AlbumContentPanelGrid: React.FC<AlbumContentPanelGridProps> = ({
   uploadingImages,
   loadingPhotos,
   canEdit,
-  uploadBlocked,
-  onSelectFiles,
   deletingPhotoId,
   selectedAlbum,
   activeId,
-  activeOverlayId,
-  setActiveOverlayId,
   viewMode,
   onPhotoDragStart,
   onPhotoDragEnd,
@@ -70,6 +61,32 @@ const AlbumContentPanelGrid: React.FC<AlbumContentPanelGridProps> = ({
   const { t } = useTranslation();
   // Detect if device supports touch
   const isTouchDevice = window.matchMedia('(hover: none) and (pointer: coarse)').matches;
+  
+  // Track which photo has its overlay visible (only one at a time)
+  const [activeOverlayId, setActiveOverlayId] = React.useState<string | null>(null);
+  
+  // Clear overlay when shuffle starts
+  React.useEffect(() => {
+    const handleShuffleStart = () => {
+      setActiveOverlayId(null);
+    };
+    
+    // Watch for shuffle button clicks
+    const shuffleButton = document.querySelector('.btn-shuffle-order');
+    if (shuffleButton) {
+      shuffleButton.addEventListener('click', handleShuffleStart);
+      shuffleButton.addEventListener('mousedown', handleShuffleStart);
+      shuffleButton.addEventListener('touchstart', handleShuffleStart);
+    }
+    
+    return () => {
+      if (shuffleButton) {
+        shuffleButton.removeEventListener('click', handleShuffleStart);
+        shuffleButton.removeEventListener('mousedown', handleShuffleStart);
+        shuffleButton.removeEventListener('touchstart', handleShuffleStart);
+      }
+    };
+  }, []);
   
   // Lock/unlock scrolling based on drag state
   React.useEffect(() => {
@@ -97,7 +114,7 @@ const AlbumContentPanelGrid: React.FC<AlbumContentPanelGridProps> = ({
   
   // Single useLayoutEffect - captures First positions, then applies FLIP
   useLayoutEffect(() => {
-    if (!gridRef.current || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    if (!gridRef.current) return;
     
     const currentLength = albumPhotos.length;
     const prevLength = prevAlbumPhotosLengthRef.current;
@@ -124,11 +141,24 @@ const AlbumContentPanelGrid: React.FC<AlbumContentPanelGridProps> = ({
         if (Math.abs(deltaX) > 0.5 || Math.abs(deltaY) > 0.5) {
           const element = item as HTMLElement;
           
-          // Keep the transition separate from drag-and-drop's inline transforms.
-          element.animate?.([
-            { translate: `${deltaX}px ${deltaY}px` },
-            { translate: '0 0' },
-          ], { duration: 200, easing: 'ease' });
+          // Invert: instantly move back to old position
+          element.style.transform = `translate(${deltaX}px, ${deltaY}px)`;
+          element.style.transition = 'none';
+          
+          // Force reflow
+          element.offsetHeight;
+          
+          // Play: animate to new position
+          requestAnimationFrame(() => {
+            element.style.transform = '';
+            element.style.transition = 'transform 200ms ease';
+            
+            // Cleanup
+            setTimeout(() => {
+              element.style.transform = '';
+              element.style.transition = '';
+            }, 210);
+          });
         }
       });
       
@@ -146,7 +176,6 @@ const AlbumContentPanelGrid: React.FC<AlbumContentPanelGridProps> = ({
       });
     }
     
-    if (!deletingPhotoId) firstPositionsRef.current.clear();
     prevAlbumPhotosLengthRef.current = currentLength;
   }, [albumPhotos, deletingPhotoId]);
   
@@ -170,7 +199,7 @@ const AlbumContentPanelGrid: React.FC<AlbumContentPanelGridProps> = ({
 
   if (loadingPhotos) {
     return (
-      <div className="loading-container" role="status">
+      <div className="loading-container">
         <div className="loading-spinner"></div>
         <p>{t('albumsManager.loadingPhotos')}</p>
       </div>
@@ -188,7 +217,7 @@ const AlbumContentPanelGrid: React.FC<AlbumContentPanelGridProps> = ({
   
   // Combine item IDs for sortable context
   const allItemIds = [
-    ...uploadingImages.map((img, index) => img.photo?.id || `uploading-${index}`),
+    ...uploadingImages.map((img) => img.photo?.id || `uploading-${uploadingImages.indexOf(img)}`),
     ...(Array.isArray(albumPhotos) ? albumPhotos.filter(p => p && p.id).map(p => p.id) : [])
   ];
 
@@ -197,22 +226,10 @@ const AlbumContentPanelGrid: React.FC<AlbumContentPanelGridProps> = ({
       className={`photos-modal-content ${activeId ? 'is-dragging' : ''}`} 
       id="photos-scroll-container"
     >
-      {allItemIds.length === 0 && (
-        <div className="album-empty" role="status">
-          <strong>{t('albumsManager.noPhotosInAlbum')}</strong>
-          {canEdit && !uploadBlocked && (
-            <button type="button" className="photos-btn photos-btn-primary" onClick={onSelectFiles}>{t('albumsManager.selectPhotos')}</button>
-          )}
-        </div>
-      )}
       <DndContext
         sensors={photoSensors}
         collisionDetection={closestCenter}
-        onDragStart={(event) => {
-          setActiveOverlayId(null);
-          onPhotoDragStart(event, setActiveId);
-        }}
-        onDragCancel={() => setActiveId(null)}
+        onDragStart={(event) => onPhotoDragStart(event, setActiveId)}
         onDragEnd={(event) => onPhotoDragEnd(event, setActiveId)}
         autoScroll={{
           enabled: true,
@@ -276,10 +293,8 @@ const AlbumContentPanelGrid: React.FC<AlbumContentPanelGridProps> = ({
                   onEdit={onOpenEditModal}
                   onDelete={onDeletePhoto}
                   onMove={onMovePhoto}
-                  onRetryUpload={onRetryUpload}
-                  selectedAlbum={selectedAlbum}
                   deletingPhotoId={deletingPhotoId}
-                  canEdit={canEdit && (img.state === 'error' || !hasActiveUploads)}
+                  canEdit={canEdit && !hasActiveUploads}
                 />
               ))}
               
@@ -291,8 +306,6 @@ const AlbumContentPanelGrid: React.FC<AlbumContentPanelGridProps> = ({
                   onEdit={onOpenEditModal}
                   onDelete={onDeletePhoto}
                   onMove={onMovePhoto}
-                  onRetryOptimization={onRetryOptimization}
-                  onRetryAI={onRetryAI}
                   deletingPhotoId={deletingPhotoId}
                   canEdit={canEdit && !hasActiveUploads}
                 />

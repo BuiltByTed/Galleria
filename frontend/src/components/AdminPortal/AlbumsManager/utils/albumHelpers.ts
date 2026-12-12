@@ -46,11 +46,69 @@ export const sanitizeAndTitleCase = (str: string): string => {
     .join(' ');
 };
 
-/** Match the server's allowed characters before creating or renaming. */
+/**
+ * Validates if an album name is acceptable
+ * - Must not be empty
+ * - Must not be 'homepage' (reserved)
+ * - Must contain at least one alphanumeric character
+ */
 export const isValidAlbumName = (name: string): boolean => {
-  const trimmed = name.trim();
-  return trimmed.length >= 2 && !['homepage', 'albums-list', '_metadata'].includes(trimmed.toLowerCase()) &&
-    /^[a-zA-Z0-9 _-]+$/.test(trimmed) && /[a-zA-Z0-9]/.test(trimmed);
+  if (!name || name.trim() === '') return false;
+  if (name.toLowerCase() === 'homepage') return false;
+  // Must contain at least one alphanumeric character
+  return /[a-zA-Z0-9]/.test(name);
+};
+
+/**
+ * Validates if a folder name is acceptable
+ * - Must not be empty
+ * - Must contain at least one alphanumeric character
+ */
+export const isValidFolderName = (name: string): boolean => {
+  if (!name || name.trim() === '') return false;
+  // Must contain at least one alphanumeric character
+  return /[a-zA-Z0-9]/.test(name);
+};
+
+/**
+ * Generates a unique album name by appending a number if needed
+ * @param desiredName - The desired album name
+ * @param existingNames - Array of existing album names
+ * @returns A unique album name
+ */
+export const generateUniqueAlbumName = (
+  desiredName: string,
+  existingNames: string[]
+): string => {
+  let name = desiredName;
+  let counter = 1;
+  
+  while (existingNames.includes(name)) {
+    name = `${desiredName} ${counter}`;
+    counter++;
+  }
+  
+  return name;
+};
+
+/**
+ * Extracts the album name from a file path
+ * Useful for drag-and-drop operations with file paths
+ */
+export const extractAlbumFromPath = (path: string): string | null => {
+  const match = path.match(/\/album\/([^/]+)/);
+  return match ? decodeURIComponent(match[1]) : null;
+};
+
+/**
+ * Formats file size in human-readable format
+ */
+export const formatFileSize = (bytes: number): string => {
+  if (bytes === 0) return '0 B';
+  const k = 1024;
+  const sizes = ['B', 'KB', 'MB', 'GB'];
+  const i = Math.floor(Math.log(bytes) / Math.log(k));
+  return Math.round((bytes / Math.pow(k, i)) * 100) / 100 + ' ' + sizes[i];
 };
 
 /**
@@ -69,7 +127,7 @@ export const isValidImageFile = (file: File): boolean => {
     'video/x-matroska', // .mkv files
     'video/webm'
   ];
-  return validTypes.includes(file.type.toLowerCase()) && /\.(jpe?g|png|gif|webp|mp4|mov|avi|mkv|webm)$/i.test(file.name);
+  return validTypes.includes(file.type.toLowerCase());
 };
 
 /**

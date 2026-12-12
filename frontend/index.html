@@ -7,6 +7,12 @@
     <!-- Primary Meta Tags -->
     <title>Galleria</title>
     <meta name="title" content="__RUNTIME_SITE_NAME__ - Galleria" />
+    <script>
+      // Set title immediately to avoid flash of placeholder text
+      if (document.title === 'Galleria') {
+        // Title will be updated by runtime config injection
+      }
+    </script>
     <meta name="description" content="Photography portfolio by __RUNTIME_SITE_NAME__." />
     <meta name="keywords" content="__RUNTIME_SITE_NAME__, photography, portfolio, photographer, landscape photography, portrait photography" />
     <meta name="author" content="__RUNTIME_SITE_NAME__" />
@@ -47,6 +53,10 @@
     
     <!-- Theme Color -->
     <meta name="theme-color" content="#000000" />
+    
+    <!-- Preconnect to API -->
+    <link rel="preconnect" href="%VITE_API_URL_FULL%" />
+    <link rel="dns-prefetch" href="%VITE_API_URL_FULL%" />
     
     <!-- Critical CSS -->
     <style>

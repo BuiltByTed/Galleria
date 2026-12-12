@@ -5,10 +5,17 @@ use tempfile::{TempDir, tempdir};
 
 const TEMPLATE: &str = r#"<!doctype html>
 <html lang="en"><head><title>Galleria</title>
+<script>
+  // Set title immediately to avoid flash of placeholder text
+  if (document.title === 'Galleria') {}
+</script>
+<meta name="description" content="Photography portfolio by __RUNTIME_SITE_NAME__." />
 <meta name="robots" content="index, follow" />
 <meta property="og:title" content="__RUNTIME_SITE_NAME__ - Galleria" />
 <meta property="og:image" content="__RUNTIME_SITE_URL____RUNTIME_AVATAR_PATH__" />
 <link rel="canonical" href="__RUNTIME_SITE_URL__/" />
+<link rel="preconnect" href="%VITE_API_URL_FULL%" />
+<link rel="dns-prefetch" href="%VITE_API_URL_FULL%" />
 <script type="module" src="/assets/main.js"></script>
 </head><body></body></html>"#;
 
@@ -35,6 +42,8 @@ fn fixture() -> (TempDir, App, Router) {
         "branding": {
             "siteName":"Sky $& </script><script>bad</script>", "language":"fr",
             "customCSS":"html { --example: blue; }", "shuffleHomepage":false,
+            "headerTheme":"custom", "headerBlur":9, "headerOpacity":0,
+            "headerBackgroundColor":"#ee55dd", "gridColumns900":4,
             "secret":"private-key"
         },
         "analytics": {"openobserve":{"enabled":true, "password":"private-key"}},
@@ -62,7 +71,7 @@ async fn fetch(web: &Router, path: &str) -> (StatusCode, axum::http::HeaderMap, 
 
 #[tokio::test]
 async fn runtime_injection_is_scoped_escaped_and_nonce_bound() {
-    let (_dir, _app, web) = fixture();
+    let (_dir, app, web) = fixture();
     let mut nonces = std::collections::HashSet::new();
     for path in [
         "/",
@@ -85,6 +94,18 @@ async fn runtime_injection_is_scoped_escaped_and_nonce_bound() {
             .unwrap();
         assert!(nonces.insert(nonce.to_string()));
         assert!(html.contains(&format!("<script nonce=\"{nonce}\">")));
+        assert!(!html.contains("<script>"));
+        assert!(!html.contains("%VITE_API_URL_FULL%"));
+        for hint in ["preconnect", "dns-prefetch"] {
+            assert!(html.contains(&format!(
+                r#"<link rel="{hint}" href="{}" />"#,
+                app.api_url()
+            )));
+        }
+        assert!(html.contains(r##""secondaryColor":"#3b82f6""##));
+        assert!(html.contains(r#""headerBlur":9"#));
+        assert!(html.contains(r#""headerOpacity":0"#));
+        assert!(html.contains(r#""gridColumns900":4"#));
         assert!(html.contains("Sky $&amp; &lt;/script&gt;"));
         assert!(html.contains("window.__GALLERIA_ANALYTICS_ENABLED__ = true;"));
         assert!(html.contains("<html lang=\"fr\">"));
@@ -94,6 +115,12 @@ async fn runtime_injection_is_scoped_escaped_and_nonce_bound() {
         assert!(!html.contains("__RUNTIME_SITE_URL__"));
         if path == "/" {
             assert!(html.contains("<style id=\"custom-css\">"));
+            assert!(
+                html.contains(
+                    r#""externalLinks":{"externalLinks":[{"title":"Blog","url":"/blog"}]}"#
+                )
+            );
+            assert!(html.contains("Photography portfolio by Sky $&amp;"));
         } else if path != "/index.html" {
             assert_eq!(headers[header::REFERRER_POLICY], "no-referrer");
             assert_eq!(headers["x-robots-tag"], "noindex, nofollow");
@@ -125,6 +152,11 @@ async fn public_data_follows_live_visibility_and_video_scope() {
     let preview = fetch(&web, "/album/At%20sea?photo=boat.jpg").await.2;
     assert!(preview.contains("Light &amp; water - At sea"));
     assert!(preview.contains("/optimized/thumbnail/At%20sea/boat.jpg"));
+    let album = fetch(&web, "/album/At%20sea").await.2;
+    assert!(album.contains(r#"<meta property="og:title" content="At sea - Album" />"#));
+    let home = fetch(&web, "/").await.2;
+    assert!(home.contains(r#"<meta property="og:image:alt" content="Photography by Sky $&amp;"#));
+    assert!(home.contains(r#"["boat.jpg","Light & water","At sea",0,null,1]"#));
     let shared = fetch(&web, &format!("/shared/{key}")).await.2;
     assert!(shared.contains("Only this video"));
     assert!(!shared.contains("Outtakes"));

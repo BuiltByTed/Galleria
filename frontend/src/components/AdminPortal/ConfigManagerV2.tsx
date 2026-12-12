@@ -29,7 +29,7 @@ const ConfigManagerV2: React.FC<ConfigManagerProps> = ({
   setExternalLinks,
 }) => {
   return (
-    <section className="admin-section settings-manager">
+    <section className="admin-section">
       <Routes>
         {/* Settings Home with Icon Grid */}
         <Route index element={<SettingsHome />} />

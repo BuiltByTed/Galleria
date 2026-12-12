@@ -9,11 +9,11 @@ import type { VisitorLocation } from '../components/AdminPortal/Metrics/types';
  * Calculate marker radius based on visit count and maximum visits
  */
 export const getMarkerRadius = (visitCount: number, maxVisits: number): number => {
-  if (!(maxVisits > 0) || !Number.isFinite(visitCount)) return 8;
+  if (maxVisits === 0) return 8;
   // Scale between 6 and 30 pixels based on visit count for more dramatic difference
   const minRadius = 6;
   const maxRadius = 30;
-  const normalized = Math.max(0, Math.min(1, visitCount / maxVisits));
+  const normalized = visitCount / maxVisits;
   return minRadius + (normalized * (maxRadius - minRadius));
 };
 
@@ -21,9 +21,9 @@ export const getMarkerRadius = (visitCount: number, maxVisits: number): number =
  * Calculate marker opacity based on visit count and maximum visits
  */
 export const getMarkerOpacity = (visitCount: number, maxVisits: number): number => {
-  if (!(maxVisits > 0) || !Number.isFinite(visitCount)) return 0.6;
+  if (maxVisits === 0) return 0.6;
   // Scale between 0.4 and 0.9
-  const normalized = Math.max(0, Math.min(1, visitCount / maxVisits));
+  const normalized = visitCount / maxVisits;
   return 0.4 + (normalized * 0.5);
 };
 

@@ -42,9 +42,7 @@
   background-repeat: no-repeat;
   background-position: right 0.75rem center;
   background-size: 1rem;
-  width: auto;
-  max-width: 100%;
-  min-height: 44px;
+  width: 155px;
 }
 
 .time-range-select:hover {
@@ -97,8 +95,6 @@
 }
 
 .metric-content {
-  min-width: 0;
-  overflow-wrap: anywhere;
   flex: 1;
 }
 
@@ -119,14 +115,13 @@
 /* Grid Layout for Side-by-Side Sections */
 .metrics-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(2, 1fr);
   gap: 1.5rem;
   margin-bottom: 1.5rem;
 }
 
 /* Sections */
 .metrics-section {
-  min-width: 0;
   background: rgba(255, 255, 255, 0.02);
   border: 1px solid rgba(255, 255, 255, 0.05);
   border-radius: 8px;
@@ -147,9 +142,12 @@
 
 .metrics-section h3 {
   margin: 0 0 1rem 0;
-  color: #f3f4f6;
+  font-size: 1.1rem;
+  color: var(--primary-color);
   font-weight: 600;
-  font-size: 1.05rem;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  font-size: 0.875rem;
 }
 
 /* Chart Styles */
@@ -166,14 +164,20 @@
 
 /* Table Container with Scrolling */
 .metrics-table-container {
-  overflow-x: auto;
+  max-height: 400px;
+  overflow-y: auto;
+  overflow-x: hidden;
   border-radius: 8px;
   margin-bottom: 0;
 }
 
+.metrics-table-container.expanded {
+  max-height: none;
+}
+
 /* View More Button */
 .view-more-btn {
-  display: block;
+  display: none;
   width: 100%;
   padding: 0.75rem;
   margin-top: 0.75rem;
@@ -428,53 +432,46 @@
 .metrics-footer {
   text-align: center;
   padding: 1rem;
-  color: #b8bec8;
-  font-size: 0.875rem;
+  color: #6b7280;
+  font-size: 0.8rem;
 }
 
-.metric-description {
-  color: #b8bec8;
-  font-size: 0.9375rem;
-  margin-bottom: 0.75rem;
+/* Loading & Error States */
+.loading-container,
+.error-message {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 4rem 2rem;
+  text-align: center;
+  color: #f9fafb;
 }
 
-.metrics-table :is(th, td) {
-  overflow-wrap: anywhere;
-  padding: 0.625rem;
+.loading-spinner {
+  width: 48px;
+  height: 48px;
+  border: 4px solid rgba(255, 255, 255, 0.1);
+  border-top-color: var(--primary-color);
+  border-radius: 50%;
+  animation: spin 0.8s linear infinite;
+  margin-bottom: 1rem;
 }
 
-.metrics-table th {
-  color: #d1d5db;
-  text-transform: none;
-  letter-spacing: normal;
-  font-size: 0.875rem;
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
 }
 
-.metric-row-toggle {
-  display: block;
-  color: inherit;
-  text-align: start;
-  font: inherit;
-  width: 100%;
-  min-height: 2.25rem;
-  border: none;
-  padding: 0;
-  background: transparent;
-  cursor: pointer;
-  overflow: hidden;
-  text-overflow: ellipsis;
+.error-message {
+  color: #ef4444;
 }
 
-.metric-row-toggle[aria-expanded='true'] {
-  color: var(--primary-color);
-}
-
-.metrics-table .photo-thumbnail-cell .metric-row-toggle {
-  overflow: visible;
-}
-
-.metrics-table .expanded-detail {
-  overflow-wrap: anywhere;
+.error-message p {
+  margin-bottom: 1rem;
+  font-size: 1.1rem;
+  color: #f9fafb;
 }
 
 .no-data {
@@ -494,6 +491,29 @@
     gap: 1rem;
   }
 
+  /* Show view more button on mobile */
+  .view-more-btn {
+    display: block;
+  }
+
+  /* Table container on mobile - fixed height when not expanded */
+  .metrics-table-container:not(.expanded) {
+    max-height: 400px;
+    overflow-y: hidden;
+    position: relative;
+  }
+
+  .metrics-table-container:not(.expanded)::after {
+    content: '';
+    position: absolute;
+    bottom: 0;
+    left: 0;
+    right: 0;
+    height: 60px;
+    background: linear-gradient(to bottom, transparent, rgba(45, 45, 45, 0.95));
+    pointer-events: none;
+  }
+
   .metrics-header-wrapper {
     gap: 1rem;
   }
@@ -505,12 +525,15 @@
   .metrics-time-range {
     width: 100%;
     justify-content: flex-start;
-    flex-wrap: wrap;
+  }
+
+  .metrics-time-range label {
+    display: none;
   }
 
   .time-range-select {
-    font-size: 1rem;
-    padding-block: 0.5rem;
+    font-size: 0.85rem;
+    padding: 0.4rem 0.75rem;
   }
 
   /* Reduce section padding for more space */
@@ -520,39 +543,36 @@
   }
 
   .metrics-section h3 {
-    font-size: 1rem;
+    font-size: 0.8rem;
     margin-bottom: 0.75rem;
   }
 
+  /* Keep three columns on mobile */
   .metrics-summary {
-    grid-template-columns: 1fr;
+    grid-template-columns: repeat(3, 1fr);
     gap: 0.5rem;
+    margin-bottom: 1rem;
   }
 
   .metric-card {
-    padding: 0.75rem 1rem;
-  }
-
-  .metric-content {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
+    padding: 0.75rem;
+    flex-direction: column;
+    text-align: center;
     gap: 0.5rem;
   }
 
   .metric-icon {
-    width: 36px;
-    height: 36px;
-    flex-shrink: 0;
+    font-size: 1.5rem;
+    width: 40px;
+    height: 40px;
   }
 
   .metric-value {
-    font-size: 1.1rem;
-    font-variant-numeric: tabular-nums;
+    font-size: 1.25rem;
   }
 
   .metric-label {
-    font-size: 0.875rem;
+    font-size: 0.7rem;
   }
 
   /* Make charts full-width on mobile */
@@ -563,15 +583,37 @@
     padding-right: 0.25rem;
   }
 
-  .metrics-table th,
-  .metrics-table td,
-  .metrics-table :is(th, td):first-child,
-  .metrics-table :is(th, td):last-child {
-    padding: 0.5rem 0.35rem;
+  .line-chart {
+    height: 200px;
   }
 
-  .metrics-table .photo-thumbnail-cell {
-    padding: 0.5rem 0.25rem !important;
+  .bar-label {
+    font-size: 0.6rem;
+  }
+
+  /* Make tables full-width on mobile */
+  .metrics-table {
+    font-size: 0.85rem;
+    margin-left: -1rem;
+    margin-right: -1rem;
+    border-left: none;
+    border-right: none;
+    border-radius: 0;
+  }
+
+  .metrics-table th,
+  .metrics-table td {
+    padding: 0.5rem 0.75rem;
+  }
+
+  .metrics-table th:first-child,
+  .metrics-table td:first-child {
+    padding-left: 1.5rem;
+  }
+
+  .metrics-table th:last-child,
+  .metrics-table td:last-child {
+    padding-right: 1.5rem;
   }
 
   /* Adjust photo thumbnails on mobile */
@@ -592,18 +634,79 @@
 }
 
 @media (max-width: 480px) {
+  .time-range-select {
+    font-size: 0.8rem;
+    padding: 0.35rem 0.6rem;
+  }
+
   /* Further reduce padding on small mobile */
   .metrics-section {
     padding: 0.75rem;
   }
 
-  .metric-icon {
-    display: none;
+  /* Keep three columns even on small mobile */
+  .metrics-summary {
+    grid-template-columns: repeat(3, 1fr);
+    gap: 0.4rem;
   }
 
-  .metrics-time-range select {
+  .metric-card {
+    padding: 0.5rem;
+    flex-direction: column;
+    text-align: center;
+    gap: 0.4rem;
+  }
+
+  .metric-icon {
+    font-size: 1.25rem;
+    width: 35px;
+    height: 35px;
+  }
+
+  .metric-value {
     font-size: 1rem;
-    width: 100%;
-    padding: 0.5rem 2.25rem 0.5rem 0.75rem;
+  }
+
+  .metric-label {
+    font-size: 0.65rem;
+  }
+
+  /* Maximize chart space */
+  .chart-container {
+    margin-left: -0.75rem;
+    margin-right: -0.75rem;
+    padding-left: 0.125rem;
+    padding-right: 0.125rem;
+  }
+
+  /* Maximize table space */
+  .metrics-table {
+    margin-left: -0.75rem;
+    margin-right: -0.75rem;
+  }
+
+  .metrics-table th,
+  .metrics-table td {
+    padding: 0.4rem 0.5rem;
+    font-size: 0.8rem;
+  }
+
+  .metrics-table th:first-child,
+  .metrics-table td:first-child {
+    padding-left: 1.5rem;
+  }
+
+  .metrics-table th:last-child,
+  .metrics-table td:last-child {
+    padding-right: 1.5rem;
+  }
+
+  .line-chart {
+    gap: 2px;
+  }
+
+  .bar-label {
+    display: none;
   }
 }
+
