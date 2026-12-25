@@ -14,14 +14,15 @@ import pLimit from "p-limit";
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-// Load config
-const CONFIG_PATH = path.join(__dirname, "../data/config.json");
+// Use the same data directory as the backend, including Docker volume mounts.
+const dataDir = process.env.DATA_DIR || path.join(__dirname, "../data");
+const CONFIG_PATH = path.join(dataDir, "config.json");
 
 // Database setup
 import { createRequire } from "module";
 const require = createRequire(import.meta.url);
 const Database = require("better-sqlite3");
-const DB_PATH = path.join(__dirname, "../data/gallery.db");
+const DB_PATH = path.join(dataDir, "gallery.db");
 
 let processedCount = 0;
 let skippedCount = 0;
@@ -255,7 +256,7 @@ async function scanAndGenerateTitles() {
   }
 
   // Scan optimized/thumbnail directory
-  const thumbnailDir = path.join(__dirname, "../data/optimized/thumbnail");
+  const thumbnailDir = path.join(dataDir, "optimized", "thumbnail");
 
   if (!fs.existsSync(thumbnailDir)) {
     console.error("ERROR: Thumbnail directory not found:", thumbnailDir);
